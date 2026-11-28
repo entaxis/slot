@@ -1168,6 +1168,53 @@ fn eviction_touches_only_target_dirs_jobs_built_into() {
     assert!(std::fs::symlink_metadata(&link).is_ok());
 }
 
+/// A target directory the job log last saw 3 h ago is kept by an eviction
+/// pass when it was built on disk a minute ago (a cargo that a script job
+/// ran, which the log does not record); one last built on disk 3 h ago is
+/// deleted as before.
+#[test]
+fn eviction_keeps_a_target_dir_built_on_disk_within_the_idle_keep() {
+    let d = tempfile::tempdir().unwrap();
+    let set = |p: &Path, ms: i64| {
+        let t = std::time::UNIX_EPOCH + Duration::from_millis(u64::try_from(ms).unwrap());
+        std::fs::File::open(p).unwrap().set_modified(t).unwrap();
+    };
+    let now = now_ms();
+    let h = 3_600_000;
+    let build = |t: &Path, deps_ms: i64| {
+        std::fs::create_dir_all(t.join("debug/deps")).unwrap();
+        std::fs::write(
+            t.join("CACHEDIR.TAG"),
+            format!("{}\n", crate::evict::CACHEDIR_SIGNATURE),
+        )
+        .unwrap();
+        std::fs::write(t.join("debug/deps/tool"), vec![0u8; 4096]).unwrap();
+        set(&t.join("debug/deps"), deps_ms);
+        set(&t.join("debug"), now - 3 * h);
+    };
+    let stale = d.path().join("w/stale/target");
+    let fresh = d.path().join("w/fresh/target");
+    build(&stale, now - 3 * h);
+    build(&fresh, now - 60_000);
+    let seen = HashMap::from([
+        (stale.clone(), ("stale".to_string(), now - 3 * h)),
+        (fresh.clone(), ("fresh".to_string(), now - 3 * h)),
+    ]);
+    let s = crate::evict::Settings {
+        floor: u64::MAX / 4,
+        margin: 0,
+        min_idle: Duration::from_secs(7200),
+        dry_run: false,
+    };
+    let (_, planned) = evict_pass(&seen, &HashSet::new(), &HashSet::new(), now, s);
+    let paths: Vec<&Path> = planned.iter().map(|(c, _)| c.path.as_path()).collect();
+    assert_eq!(
+        paths,
+        [stale.as_path()],
+        "the one built on disk a minute ago stays"
+    );
+}
+
 #[test]
 fn a_job_logs_the_project_of_its_directory() {
     let f = start(2);

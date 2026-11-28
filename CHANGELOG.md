@@ -6,6 +6,15 @@
   queue and every 10 minutes after that (`slot: job N still queued after 3m 00s: place 2 of 5,
   0 slot(s) free`; under admission by share the free CPUs). Before, the client printed nothing
   between `queued` and the start, so a shell that waited 30 minutes looked hung.
+- Eviction keeps a target directory built on disk within the idle keep. Before, it knew only the
+  job log's time, and a script job records no target directory for the cargo it runs: a target
+  directory a `slot task …` job had built into a minute earlier was deleted as "last built 1h51m
+  ago", and the job's binary vanished. Now it also reads the newest modification time of the
+  directory's profile directories (`debug`, `release`, `<triple>/debug`), their `deps`, `build`,
+  `.fingerprint` and `incremental` and the files directly in them (stat calls only), keeps the
+  directory when that is within the idle keep (journal: `slot: disk: kept <path>: built on disk
+  1m00s ago`, in a dry run too), checks it again just before the removal, and orders the
+  candidates and names "last built" by the later of the two times.
 
 ## 0.45.0 — 2026-11-28
 

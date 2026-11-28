@@ -4678,7 +4678,7 @@ impl Server {
                 let action = if s.dry_run {
                     "would delete".to_string()
                 } else {
-                    self.evict_one(&c).await
+                    self.evict_one(&c, s.min_idle).await
                 };
                 if action.starts_with("failed") {
                     eprintln!(
@@ -4744,8 +4744,9 @@ impl Server {
     }
 
     /// Deletes one target directory unless a job that builds into it or
-    /// runs in its checkout started meanwhile; returns what happened.
-    async fn evict_one(&self, c: &crate::evict::Candidate) -> String {
+    /// runs in its checkout started meanwhile, or it was built on disk
+    /// within the idle keep `min_idle`; returns what happened.
+    async fn evict_one(&self, c: &crate::evict::Candidate, min_idle: Duration) -> String {
         {
             let g = self.inner.lock().expect("server lock");
             let busy = g.active.values().any(|l| {
@@ -4769,14 +4770,19 @@ impl Server {
                 .insert(c.path.clone());
         }
         let path = c.path.clone();
-        let r = tokio::task::spawn_blocking(move || crate::evict::remove(&path))
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
+        // Read the build on disk once more: a cargo that a script job runs
+        // may have built there since the pass planned it.
+        let r = tokio::task::spawn_blocking(move || {
+            let disk = crate::evict::built_on_disk_ms(&path);
+            if let Some(why) = crate::evict::built_on_disk_keeps(disk, now_ms(), min_idle) {
+                return Ok(format!("kept: {why}"));
+            }
+            crate::evict::remove(&path).map(String::from)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
         self.evicting.lock().expect("evicting lock").remove(&c.path);
-        match r {
-            Ok(a) => a.to_string(),
-            Err(e) => format!("failed: {e}"),
-        }
+        r.unwrap_or_else(|e| format!("failed: {e}"))
     }
 
     /// Watches for calls and moves the headroom: up when one starts, back
@@ -5503,6 +5509,12 @@ fn evict_pass_with(
         for c in group {
             if have >= goal {
                 break;
+            }
+            // A cargo that a script job ran is not in the job log: a
+            // directory built on disk within the idle keep is kept.
+            if let Some(why) = evict::built_on_disk_keeps(c.disk_ms, now, s.min_idle) {
+                eprintln!("slot: disk: kept {}: {why}", c.path.display());
+                continue;
             }
             if let Some(why) = used.why(&c.path) {
                 eprintln!("slot: disk: kept {}: {why}", c.path.display());
