@@ -728,6 +728,24 @@ impl Pool {
             .count()
     }
 
+    /// Where `w` stands among the queued requests in the order they are
+    /// served ([`WaiterState::rank`]), from 1, and how many are queued;
+    /// `None` once it is granted or cancelled.
+    pub fn place(&self, w: &Waiter) -> Option<(usize, usize)> {
+        let inner = self.inner.lock().expect("jobserver lock");
+        let mut queued: Vec<_> = inner
+            .queue
+            .iter()
+            .filter_map(|q| {
+                let s = q.lock().expect("waiter lock");
+                (!s.cancelled && !s.granted).then(|| (s.rank(), Arc::ptr_eq(q, &w.state)))
+            })
+            .collect();
+        queued.sort_unstable_by_key(|(rank, _)| *rank);
+        let at = queued.iter().position(|(_, own)| *own)?;
+        Some((at + 1, queued.len()))
+    }
+
     /// Serves the queue from the tokens at hand: every token the queued
     /// requests gathered, and `incoming` that the reader just took. Tokens
     /// lent out of the held-back set are not at hand: they stay with their
@@ -1482,6 +1500,27 @@ mod tests {
         assert_eq!(p.waiting_before(Priority::High), 1);
         assert_eq!(p.waiting_before(Priority::Normal), 2);
         assert_eq!(p.waiting_before(Priority::Low), 3);
+    }
+
+    #[tokio::test]
+    async fn a_waiter_reads_its_place_in_the_served_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Pool::new(&dir.path().join("fifo"), 1).unwrap();
+        let mut running = p.acquire(1);
+        assert!(ready_within(&mut running, 1000).await);
+        assert_eq!(p.place(&running), None, "a granted request is not queued");
+        let low = p.acquire_at(1, Priority::Low);
+        let normal = p.acquire_at(1, Priority::Normal);
+        let high = p.acquire_at(1, Priority::High);
+        assert_eq!(p.place(&high), Some((1, 3)));
+        assert_eq!(p.place(&normal), Some((2, 3)));
+        assert_eq!(p.place(&low), Some((3, 3)));
+        assert!(!p.cancel(&normal), "a queued request held no grant");
+        assert_eq!(
+            p.place(&low),
+            Some((2, 2)),
+            "a cancelled request is not counted"
+        );
     }
 
     /// Running jobs are never preempted: a granted request keeps its tokens

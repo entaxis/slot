@@ -66,8 +66,10 @@ group and returns its slots.
 ## Waiting and reading the queue
 
 A job that has to wait prints one line on stderr before it starts:
-`slot: job N queued for K slot(s): F free, A request(s) ahead`. Until its output begins it is
-waiting, not hung. Queue wait
+`slot: job N queued for K slot(s): F free, A request(s) ahead`. At 1, 3, 7 and 15 minutes in
+the queue and every 10 minutes after that it prints
+`slot: job N still queued after Mm SSs: place P of Q, F slot(s) free`. Until its output begins it
+is waiting, not hung. Queue wait
 adds to the wall time: give a build through slot the same generous timeout as a long build, or run
 it in the background. To see where it stands, run `slot status` (the pool and every queued and
 running job, one line each), open <http://127.0.0.1:7411/> (live timeline, slot usage, cores per

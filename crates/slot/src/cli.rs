@@ -1011,6 +1011,7 @@ impl ServeArgs {
             clock: crate::server::now_ms,
             target_poll: crate::server::TARGET_POLL,
             target_settle: crate::server::TARGET_SETTLE,
+            queue_note: crate::server::QUEUE_NOTE,
             token_watch: crate::server::TOKEN_WATCH,
             resource_poll: crate::server::RESOURCE_POLL,
             cpu_busy: None,
