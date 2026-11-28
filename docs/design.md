@@ -613,7 +613,14 @@ Before a job takes slots, `Server::short_of` checks, in this order:
   job, so the toolchain cannot tell a build from a job that writes next to nothing; its own
   record can. Risk: a script that starts compiling after 5 runs without writes fills the disk
   down to the light floor before its record shows the compile; the light floor is the hard
-  floor no job starts below.
+  floor no job starts below. `slot min-free-disk [<GB>|default] [--light <GB>|default]` (`GET`
+  and `PUT /api/min-free-disk`, `{"min_free_disk_gb": …, "min_free_disk_light_gb": …}`, a field
+  left out kept, `null` forgets it, 0 to 100000 GB) replaces either floor on the running daemon
+  and keeps it in `limits.json`; `Server::admission_limits` reads the floors in force at every
+  admission decision, cache eviction and eviction look. The light floor in force is at most the
+  build floor; with neither `--light` nor `--min-free-disk-light` given it follows the build
+  floor. Why: a floor that is a `serve` option changes only at a full restart (a reload re-execs
+  with the old arguments), and a restart drains the pool.
 - **Memory.** `MemAvailable` less a reservation must cover the job's expected peak plus
   `--min-free-memory` (GB, default 4, 0 off). The reservation is, for each job that started in the
   last 30 s, its expected peak less its sampled memory: a burst of jobs admitted together would

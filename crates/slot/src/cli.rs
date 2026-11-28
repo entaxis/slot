@@ -121,6 +121,9 @@ pub enum Cmd {
     /// Show or set the eviction mark: the free space below which the daemon
     /// deletes idle Cargo target directories, without a restart.
     EvictBelow(EvictBelowArgs),
+    /// Show or set the disk floors: the free space below which a job waits
+    /// to start, without a restart.
+    MinFreeDisk(MinFreeDiskArgs),
     /// Show or set the CPU limit: the start of a queued job is held while
     /// the pool's jobs and the compile cache use more CPUs than a mark.
     CpuLimit(CpuLimitArgs),
@@ -231,14 +234,16 @@ pub struct ServeArgs {
     pub sccache_watch: bool,
     /// A job waits while the filesystem of its directory or of
     /// `CARGO_TARGET_DIR` has less free space than this, GB; 0 turns it off.
-    /// Above `--evict-below`, eviction starts here instead.
+    /// Above `--evict-below`, eviction starts here instead. `slot
+    /// min-free-disk` replaces it at run time.
     #[arg(long, default_value_t = 25.0, value_name = "GB")]
     pub min_free_disk: f64,
     /// The disk floor of a job whose last 5 runs of the same command in the
     /// same repository used no compile server and built into no target
     /// directory, GB; at most `--min-free-disk`, and no job starts below it.
     /// A first run waits at `--min-free-disk`. 0 lets such a job start on
-    /// any free space. Default: the value of `--min-free-disk`.
+    /// any free space. Default: the value of `--min-free-disk`. `slot
+    /// min-free-disk --light` replaces it at run time.
     #[arg(long, value_name = "GB")]
     pub min_free_disk_light: Option<f64>,
     /// A job waits while available memory, less what jobs that started in
@@ -710,6 +715,29 @@ pub struct EvictBelowArgs {
     /// `limits.json` like the mark; applies at the next look.
     #[arg(long, value_name = "DURATION", value_parser = crate::evict::parse_idle)]
     pub idle: Option<u64>,
+    /// The daemon's web address.
+    #[arg(long, env = "SLOT_HTTP", default_value = "127.0.0.1:7411")]
+    pub http: String,
+}
+
+/// `slot min-free-disk` arguments. Without any, prints the disk floors in
+/// force and where each comes from.
+#[derive(Debug, Clone, Args)]
+pub struct MinFreeDiskArgs {
+    /// Free space, GB, below which a job waits to start, from 0 (the disk
+    /// hold off) to 100000; `default` forgets it and the light floor, and
+    /// `serve --min-free-disk` and `--min-free-disk-light` apply again. It
+    /// replaces `--min-free-disk` from the next admission decision; the
+    /// eviction mark is raised to it when it is larger. Kept in
+    /// `limits.json` in the state directory across reloads and restarts.
+    #[arg(value_name = "GB|default")]
+    pub floor: Option<crate::min_free_disk::Setting>,
+    /// The floor of a job whose last 5 runs compiled nothing, GB, from 0 to
+    /// 100000, at most the build floor; `default` forgets it. It replaces
+    /// `--min-free-disk-light`; while neither names one, it follows the
+    /// build floor. Kept in `limits.json` like the build floor.
+    #[arg(long, value_name = "GB|default")]
+    pub light: Option<crate::min_free_disk::Setting>,
     /// The daemon's web address.
     #[arg(long, env = "SLOT_HTTP", default_value = "127.0.0.1:7411")]
     pub http: String,
@@ -1304,6 +1332,49 @@ mod tests {
         }
         let cli = parse(&["evict-below", "80", "--http", "127.0.0.1:9"]).unwrap();
         assert!(matches!(cli.command, Cmd::EvictBelow(ref a) if a.http == "127.0.0.1:9"));
+    }
+
+    #[test]
+    fn min_free_disk_takes_gb_or_default_and_a_light_floor() {
+        use crate::min_free_disk::Setting;
+        let args = |args: &[&str]| {
+            let mut argv = vec!["min-free-disk"];
+            argv.extend(args);
+            parse(&argv).map(|cli| {
+                let Cmd::MinFreeDisk(a) = cli.command else {
+                    panic!("not min-free-disk")
+                };
+                (a.floor, a.light)
+            })
+        };
+        assert_eq!(
+            args(&[]).unwrap(),
+            (None, None),
+            "prints the floors in force"
+        );
+        assert_eq!(args(&["40"]).unwrap(), (Some(Setting::At(40.0)), None));
+        assert_eq!(args(&["0"]).unwrap(), (Some(Setting::At(0.0)), None));
+        assert_eq!(args(&["default"]).unwrap(), (Some(Setting::Default), None));
+        assert_eq!(
+            args(&["40", "--light", "10"]).unwrap(),
+            (Some(Setting::At(40.0)), Some(Setting::At(10.0)))
+        );
+        assert_eq!(
+            args(&["--light", "default"]).unwrap(),
+            (None, Some(Setting::Default))
+        );
+        for bad in [
+            &["-1"][..],
+            &["200000"],
+            &["lots"],
+            &["1", "2"],
+            &["--light", "-3"],
+            &["--light"],
+        ] {
+            assert!(args(bad).is_err(), "{bad:?}");
+        }
+        let cli = parse(&["min-free-disk", "8", "--http", "127.0.0.1:9"]).unwrap();
+        assert!(matches!(cli.command, Cmd::MinFreeDisk(ref a) if a.http == "127.0.0.1:9"));
     }
 
     #[test]

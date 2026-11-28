@@ -56,6 +56,10 @@ pub(super) async fn serve(s: Arc<Server>, addr: SocketAddr) -> Result<()> {
             "/api/evict-below",
             get(evict_below_get).put(evict_below_put),
         )
+        .route(
+            "/api/min-free-disk",
+            get(min_free_disk_get).put(min_free_disk_put),
+        )
         .route("/api/cpu-limit", get(cpu_limit_get).put(cpu_limit_put))
         .route("/api/admission", get(admission_get).put(admission_put))
         .fallback(fallback)
@@ -261,6 +265,29 @@ pub(super) async fn evict_below_put(
         Err(e) => return (StatusCode::BAD_REQUEST, format!("slot: {e}\n")).into_response(),
     };
     match s.set_evict_below(&req) {
+        Ok(v) => axum::Json(v).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, format!("{e}\n")).into_response(),
+    }
+}
+
+pub(super) async fn min_free_disk_get(State(s): State<Arc<Server>>) -> impl IntoResponse {
+    axum::Json(s.min_free_disk_view())
+}
+
+pub(super) async fn min_free_disk_put(
+    State(s): State<Arc<Server>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let port = s.cfg.http.map_or(0, |a| a.port());
+    if let Some(r) = refuse_change(&headers, port) {
+        return r.into_response();
+    }
+    let req: crate::min_free_disk::Request = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("slot: {e}\n")).into_response(),
+    };
+    match s.set_min_free_disk(&req) {
         Ok(v) => axum::Json(v).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, format!("{e}\n")).into_response(),
     }
