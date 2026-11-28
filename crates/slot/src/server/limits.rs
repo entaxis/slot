@@ -87,6 +87,14 @@ pub struct Saved {
     /// and absent from the file: [`crate::evict::DEFAULT_MIN_IDLE`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evict_idle_s: Option<u64>,
+    /// The disk floor of builds, GB, 0 = the disk hold off (`slot
+    /// min-free-disk`); `None`, and absent from the file: `--min-free-disk`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_disk_gb: Option<f64>,
+    /// The light disk floor, GB (`slot min-free-disk --light`); `None`, and
+    /// absent from the file: `--min-free-disk-light`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_disk_light_gb: Option<f64>,
 }
 
 // serde hands `skip_serializing_if` a reference.
@@ -96,6 +104,14 @@ fn is_slots(m: &crate::shares::Mode) -> bool {
 }
 
 impl Saved {
+    /// The disk floors saved here (`slot min-free-disk`).
+    pub fn disk_floors(&self) -> crate::min_free_disk::Set {
+        crate::min_free_disk::Set {
+            min_free_disk_gb: self.min_free_disk_gb,
+            min_free_disk_light_gb: self.min_free_disk_light_gb,
+        }
+    }
+
     /// The admission settings saved here.
     pub fn shares(&self) -> crate::shares::Settings {
         crate::shares::Settings::loaded(
@@ -141,6 +157,12 @@ pub fn load(dir: &Path) -> Saved {
                 evict_idle_s: s
                     .evict_idle_s
                     .filter(|&i| crate::evict::idle_refused(i).is_none()),
+                min_free_disk_gb: s
+                    .min_free_disk_gb
+                    .filter(|&g| crate::min_free_disk::refused(g).is_none()),
+                min_free_disk_light_gb: s
+                    .min_free_disk_light_gb
+                    .filter(|&g| crate::min_free_disk::refused(g).is_none()),
             }
         })
         .unwrap_or_default()
@@ -464,6 +486,78 @@ mod tests {
             )
             .unwrap();
             assert_eq!(load(dir.path()).evict_below_gb, None, "{bad} is dropped");
+        }
+    }
+
+    /// `slot min-free-disk` keeps both disk floors beside the headroom: a
+    /// file from before has none, a saved floor is read back by the daemon
+    /// that starts next, an unset one is absent, and a bad value written by
+    /// hand is dropped.
+    #[test]
+    fn the_disk_floors_are_kept_beside_the_headroom_and_bad_ones_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        let before = r#"{"headroom_percent":30,"base":"machine","run_limit_s":600}"#;
+        std::fs::write(&file, before).unwrap();
+        let old = load(dir.path());
+        assert_eq!(
+            (old.min_free_disk_gb, old.min_free_disk_light_gb),
+            (None, None),
+            "a file from before the setting"
+        );
+        save(dir.path(), old).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        for (build, light) in [
+            (Some(10.0), Some(2.5)),
+            (Some(0.0), None),
+            (None, Some(0.0)),
+        ] {
+            save(
+                dir.path(),
+                Saved {
+                    min_free_disk_gb: build,
+                    min_free_disk_light_gb: light,
+                    ..old
+                },
+            )
+            .unwrap();
+            let s = load(dir.path());
+            assert_eq!(
+                (s.min_free_disk_gb, s.min_free_disk_light_gb),
+                (build, light)
+            );
+            assert_eq!((s.headroom_percent, s.run_limit_s), (30, Some(600)));
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.ends_with(r#","min_free_disk_light_gb":0.0}"#)
+                && !text.contains(r#""min_free_disk_gb""#),
+            "{text}"
+        );
+        save(dir.path(), old).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        for bad in ["-5", "1e9", "\"9\""] {
+            std::fs::write(
+                &file,
+                format!(
+                    r#"{{"headroom_percent":30,"min_free_disk_gb":{bad},"min_free_disk_light_gb":{bad}}}"#
+                ),
+            )
+            .unwrap();
+            let s = load(dir.path());
+            if bad.starts_with('"') {
+                assert_eq!(s, Saved::default(), "a file that does not parse");
+                continue;
+            }
+            assert_eq!(
+                (
+                    s.min_free_disk_gb,
+                    s.min_free_disk_light_gb,
+                    s.headroom_percent
+                ),
+                (None, None, 30),
+                "{bad} is dropped, the rest kept"
+            );
         }
     }
 

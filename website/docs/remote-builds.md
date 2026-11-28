@@ -32,7 +32,8 @@ slot cargo test -p foo
    private git dependencies or Go modules.
 5. Check the disk floor. A job waits while its filesystem has less than `--min-free-disk`
    (default 25 GB) free, and the client prints why. A server with a smaller disk needs a lower
-   value, for example `slot serve --min-free-disk 5`. The memory floor works the same way:
+   value, for example `slot serve --min-free-disk 5`, or `slot min-free-disk 5` on the running
+   daemon. The memory floor works the same way:
    `--min-free-memory` (default 4 GB) plus a job's expected peak must be available, so on an 8 GB
    server a second large build waits for the first; lower it there.
 

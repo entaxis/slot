@@ -565,6 +565,10 @@ pub struct Server {
     /// in `limits.json`; `None` = [`crate::evict::Settings::min_idle`] of
     /// the config.
     evict_idle: Mutex<Option<u64>>,
+    /// The disk floors set with `slot min-free-disk`, as saved in
+    /// `limits.json`; unset ones are the serve options
+    /// ([`Server::admission_limits`]).
+    disk_floors: Mutex<crate::min_free_disk::Set>,
     /// Target directories whose removal failed, with the time (Unix
     /// milliseconds): eviction leaves them out for
     /// [`crate::evict::FAILED_KEEP`], so a pass plans the next ones.
@@ -850,6 +854,7 @@ impl Server {
             evict_set: tokio::sync::Notify::new(),
             evict_below: Mutex::new(saved.evict_below_gb),
             evict_idle: Mutex::new(saved.evict_idle_s),
+            disk_floors: Mutex::new(saved.disk_floors()),
             evict_failed: Mutex::new(HashMap::new()),
             own_cgroup: std::fs::read_to_string("/proc/self/cgroup")
                 .ok()
@@ -2803,7 +2808,7 @@ impl Server {
         let cache = cache::Cache::new(&self.cfg.cache_root, &self.cfg.ws_root);
         let busy = self.busy_workspaces();
         let budget = self.cfg.cache_budget;
-        let floor = self.cfg.admission.min_free_disk;
+        let floor = self.admission_limits().min_free_disk;
         let (ws, repo) = (ws.to_string(), repo.to_string());
         // A same-path job builds at its tree's own path; another tree's target
         // carries freshness records and build-script output made for that
@@ -2858,7 +2863,7 @@ impl Server {
     /// of space, memory is short and another job runs, or the host is
     /// busier than the mark of `slot cpu-limit`. `(kind, text)`.
     fn short_of(&self, id: i64, disks: &[PathBuf]) -> Option<(&'static str, String)> {
-        let limits = self.cfg.admission;
+        let limits = self.admission_limits();
         let disk_free = self.cfg.disk_free.unwrap_or(admission::disk_free);
         let free: Vec<(String, u64)> = disks
             .iter()
@@ -2873,7 +2878,7 @@ impl Server {
         };
         if let Some(r) = admission::disk_wait(&free, limits, light) {
             // Eviction starts where the disk hold starts: its mark is at
-            // least `--min-free-disk`.
+            // least the disk floor in force.
             self.evict_wake.notify_one();
             return Some(("disk", r));
         }
@@ -2894,7 +2899,7 @@ impl Server {
     /// Why job `id` may not start now as far as memory goes: it is short
     /// and another job runs.
     fn short_of_memory(&self, id: i64) -> Option<String> {
-        let limits = self.cfg.admission;
+        let limits = self.admission_limits();
         if limits.min_free_memory == 0 {
             return None;
         }
@@ -3526,6 +3531,7 @@ impl Server {
         let job_parallel = *self.job_parallel.lock().expect("job parallel lock");
         let cpu = self.cpu_limits();
         let shares = *self.shares.lock().expect("shares lock");
+        let floors = *self.disk_floors.lock().expect("disk floors lock");
         let saved = {
             let h = self.headroom.lock().expect("headroom lock");
             limits::Saved {
@@ -3545,6 +3551,8 @@ impl Server {
                 share_min_budget: shares.min_budget,
                 evict_below_gb: *self.evict_below.lock().expect("evict below lock"),
                 evict_idle_s: *self.evict_idle.lock().expect("evict idle lock"),
+                min_free_disk_gb: floors.min_free_disk_gb,
+                min_free_disk_light_gb: floors.min_free_disk_light_gb,
             }
         };
         if let Err(e) = limits::save(&self.cfg.state_dir, saved) {
@@ -3777,7 +3785,7 @@ impl Server {
         crate::evict::BelowView::of(
             *self.evict_below.lock().expect("evict below lock"),
             self.cfg.evict.floor,
-            self.cfg.admission.min_free_disk,
+            self.admission_limits().min_free_disk,
         )
         .with_idle(
             *self.evict_idle.lock().expect("evict idle lock"),
@@ -3802,6 +3810,42 @@ impl Server {
         self.save_limits();
         self.evict_set.notify_one();
         Ok(self.evict_below_view())
+    }
+
+    /// The admission limits in force: the serve options with the disk
+    /// floors `slot min-free-disk` set. Read at every admission decision
+    /// and eviction look, so a new floor needs no reload.
+    fn admission_limits(&self) -> admission::Limits {
+        self.disk_floors
+            .lock()
+            .expect("disk floors lock")
+            .in_force(self.cfg.admission)
+    }
+
+    /// The disk floors in force and where they come from, as `GET
+    /// /api/min-free-disk` answers.
+    pub fn min_free_disk_view(&self) -> crate::min_free_disk::View {
+        crate::min_free_disk::View::of(
+            *self.disk_floors.lock().expect("disk floors lock"),
+            self.cfg.admission,
+        )
+    }
+
+    /// Sets or forgets the disk floors (`slot min-free-disk`), the ones the
+    /// request names, and saves them. A held job looks again at its next
+    /// poll; eviction looks at once, since its mark follows the floor.
+    pub fn set_min_free_disk(
+        &self,
+        req: &crate::min_free_disk::Request,
+    ) -> Result<crate::min_free_disk::View, String> {
+        let req = req.checked()?;
+        {
+            let mut floors = self.disk_floors.lock().expect("disk floors lock");
+            *floors = floors.apply(req);
+        }
+        self.save_limits();
+        self.evict_set.notify_one();
+        Ok(self.min_free_disk_view())
     }
 
     /// The mark and the floor of the CPU limit in force.
@@ -4592,9 +4636,10 @@ impl Server {
     /// has less free space than the mark, deletes the least recently built
     /// ones until it has the mark plus the margin; in a dry run it only
     /// says which. The mark is the larger of `--evict-below` (or the mark
-    /// `slot evict-below` set, read at every look) and `--min-free-disk`
-    /// ([`crate::evict::mark`]), so eviction runs whenever the disk hold
-    /// holds builds. A job held for disk wakes the watch at once when its
+    /// `slot evict-below` set, read at every look) and the disk floor in
+    /// force (`--min-free-disk` or `slot min-free-disk`, read at every look;
+    /// [`crate::evict::mark`]), so eviction runs whenever the disk hold holds
+    /// builds. A job held for disk wakes the watch at once when its
     /// last look found enough free space or deleted something; a look that
     /// found too little and could delete nothing waits for the minute. A
     /// new mark always wakes it. See [`crate::evict`].
@@ -4615,7 +4660,7 @@ impl Server {
                 *self.evict_below.lock().expect("evict below lock"),
                 self.cfg.evict.floor,
             );
-            let floor = crate::evict::mark(below, self.cfg.admission.min_free_disk);
+            let floor = crate::evict::mark(below, self.admission_limits().min_free_disk);
             let raised_from = if floor > below { below } else { 0 };
             if floor == 0 {
                 let mut r = self.evict.lock().expect("evict lock");
