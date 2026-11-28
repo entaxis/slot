@@ -909,6 +909,11 @@ spill = true
 
 - `spill` (default `true`): `false` keeps the node out of it.
 - `spill_after_s` (default 0): seconds a job waits in the local queue first.
+- `spill_sync_ignored` (default `true`): a handed job whose caller set no `SLOT_SYNC_IGNORED`
+  gets `SLOT_SYNC_IGNORED=1`, so its sync sends what git ignores, as a job of the node route
+  does. Without it, a node would read an ignored file (a generated input) from an earlier sync of
+  its mirror. A caller's `SLOT_SYNC_IGNORED=0` keeps every `.gitignore` applied. The job's record
+  names the mode in `sync_ignored`.
 
 A node takes at most its free slots from its last answer, less the jobs handed to it in the last
 15 s, and none while it has a queue of its own. Every job goes but a job nested in another, one

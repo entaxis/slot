@@ -274,7 +274,14 @@ warm?: boolean,
  * empty when its client or `slot cancel` ended it, and for a job that
  * was not cancelled.
  */
-cancel_reason?: string, };
+cancel_reason?: string, 
+/**
+ * A job this daemon handed to a node: whether its sync sent what git
+ * ignores (`SLOT_SYNC_IGNORED`, from the caller or the host's
+ * `spill_sync_ignored`). Absent for a job that ran here and from an
+ * older daemon.
+ */
+sync_ignored?: boolean, };
 
 export type Unit = { 
 /**

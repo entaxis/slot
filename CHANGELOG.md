@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Spill: a job the daemon hands to a node whose caller set no `SLOT_SYNC_IGNORED` gets
+  `SLOT_SYNC_IGNORED=1`, so its sync sends what git ignores, as a job of the node route does.
+  Before, a caller that was not the node route (a script calling the real binary) left ignored
+  files out, and the node read them from an earlier sync of its mirror: a generated input from
+  before its rebuild. `spill_sync_ignored = false` in `cluster.toml` leaves the choice to the
+  caller; a caller's `SLOT_SYNC_IGNORED=0` keeps every `.gitignore` applied. The job record names
+  the mode (`sync_ignored`).
+
 - `task architecture` generates the systemd units of both scopes from slot's cloudspec
   architecture (`docs/design/cloudspec/slot.architecture.yaml`, cloudspec 59129eb or later) and
   compares the workstation's with `contrib/slot.service` and

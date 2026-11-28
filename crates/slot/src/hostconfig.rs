@@ -78,10 +78,23 @@ pub struct RemoteNodeTable {
 }
 
 /// What the file says about handing local jobs to remote nodes.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpillConf {
     /// Seconds a job waits in the local queue before it may go to a node.
     pub after_s: u64,
+    /// A handed job whose caller set no `SLOT_SYNC_IGNORED` syncs what git
+    /// ignores too, as a job of the node route does; `spill_sync_ignored`,
+    /// true when absent.
+    pub sync_ignored: bool,
+}
+
+impl Default for SpillConf {
+    fn default() -> Self {
+        Self {
+            after_s: 0,
+            sync_ignored: true,
+        }
+    }
 }
 
 /// The whole file (`slot.hostconfig.ClusterFile`). Every table is closed:
@@ -105,6 +118,10 @@ pub struct ClusterFile {
     /// remote node; 0 when absent.
     #[serde(default)]
     pub spill_after_s: Option<u64>,
+    /// Whether a job this machine hands to a node syncs what git ignores
+    /// when its caller set no `SLOT_SYNC_IGNORED`; true when absent.
+    #[serde(default)]
+    pub spill_sync_ignored: Option<bool>,
     /// The never-sync list of remote mode (`never_sync.rs`), an absolute
     /// path; `$XDG_CONFIG_HOME/slot/remote-deny` when absent.
     #[serde(default)]
@@ -206,6 +223,7 @@ pub fn parse_registry(text: &str) -> Result<Registry, String> {
     let file: ClusterFile = toml::from_str(text).map_err(|e| e.to_string())?;
     let spill = SpillConf {
         after_s: file.spill_after_s.unwrap_or(0),
+        sync_ignored: file.spill_sync_ignored.unwrap_or(true),
     };
     let mut out = Vec::new();
     let mut routed: BTreeMap<&str, &str> = BTreeMap::new();
