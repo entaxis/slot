@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A job that waits for its slots prints its place in the queue at 1, 3, 7 and 15 minutes in the
+  queue and every 10 minutes after that (`slot: job N still queued after 3m 00s: place 2 of 5,
+  0 slot(s) free`; under admission by share the free CPUs). Before, the client printed nothing
+  between `queued` and the start, so a shell that waited 30 minutes looked hung.
+
 ## 0.45.0 — 2026-11-28
 
 - Spill: a job the daemon hands to a node whose caller set no `SLOT_SYNC_IGNORED` gets

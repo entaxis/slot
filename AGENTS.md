@@ -354,8 +354,6 @@ Open, one line each, with where the design lives. A session starts with (e).
   ran over 5 minutes. One sample had every slot of 17 taken, 59 jobs queued and the pool at
   7.8 CPUs. The same cause as (i). 100 of the 256 named no repository, so no priority rule and
   no usage row matched them.
-- (w) After `slot: job N queued` the client prints nothing until the job starts, so a shell that
-  waits 30 minutes looks hung. It should print the place in the queue from time to time.
 - (x) Priority rules that put the busiest repositories on `high` make every other job wait for
   the promotion delay: in 40 minutes 55 of 62 `normal` jobs started only promoted, median wait
   1,841 s, while `high` jobs waited 204 s. The delay is a setting now
