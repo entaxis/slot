@@ -14,7 +14,15 @@
 //! more recently than the idle keep (2 h, or the one `slot evict-below
 //! --idle` set; never less than an hour), one a process or a service uses
 //! or whose `.cargo-lock` a process holds locked, one whose removal failed
-//! in the last hour, or a path that no job of the log built into. The mark is
+//! in the last hour, or a path that no job of the log built into. "Built"
+//! is the later of two times: when a job of the log last built into it, and
+//! when it was last built on disk (the newest modification time of its
+//! profile directories, their `deps`, `build`, `.fingerprint` and
+//! `incremental`, and the files directly in them: [`built_on_disk_ms`]),
+//! because a cargo that a script job runs is not in the log. That time
+//! orders the candidates and is the "last built" of the journal line; one
+//! kept for its build on disk says so (`kept <path>: built on disk 1m00s
+//! ago`), in a dry run too, and the removal reads it once more. The mark is
 //! `--evict-below`, or the one `slot evict-below` set at run time. A path
 //! must carry Cargo's `CACHEDIR.TAG` to count as a target directory. A dry
 //! run (`--evict-dry-run`, or [`FILE`]) only says what it would delete.
@@ -660,8 +668,103 @@ pub struct Candidate {
     pub path: PathBuf,
     /// Repository name of its last job.
     pub repo: String,
-    /// When a job last built into it, Unix milliseconds.
+    /// When it was last built: the later of the job log's time and
+    /// [`built_on_disk_ms`], Unix milliseconds.
     pub last_ms: i64,
+    /// When it was last built on disk ([`built_on_disk_ms`]), Unix
+    /// milliseconds; `None` when no profile directory was found.
+    pub disk_ms: Option<i64>,
+}
+
+/// The directories in a profile directory whose modification time says a
+/// cargo built there.
+const BUILD_DIRS: [&str; 4] = ["deps", "build", ".fingerprint", "incremental"];
+
+/// Whether `dir` is a profile directory of a target directory: it holds a
+/// `.fingerprint` or `deps` directory.
+fn is_profile(dir: &Path) -> bool {
+    [".fingerprint", "deps"]
+        .iter()
+        .any(|d| std::fs::symlink_metadata(dir.join(d)).is_ok_and(|m| m.is_dir()))
+}
+
+/// The modification time of `m`, Unix milliseconds.
+fn mtime_ms(m: &std::fs::Metadata) -> i64 {
+    m.mtime()
+        .saturating_mul(1000)
+        .saturating_add(m.mtime_nsec() / 1_000_000)
+}
+
+/// The subdirectories directly in `dir`, not following symlinks.
+fn subdirs(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+}
+
+/// When target directory `dir` was last built on disk, Unix milliseconds:
+/// the newest modification time among its profile directories (each
+/// subdirectory, or subdirectory of one such as a target triple, that holds
+/// `.fingerprint` or `deps`: `debug`, `<triple>/release`), their
+/// [`BUILD_DIRS`] and the regular files directly in them (the binaries
+/// cargo links again). A cargo that a script job runs is not in the job
+/// log; this sees its build. Stat calls only: `deps` is not walked. `None`
+/// when `dir` holds no profile directory.
+pub fn built_on_disk_ms(dir: &Path) -> Option<i64> {
+    let mut profiles = Vec::new();
+    for d in subdirs(dir) {
+        if is_profile(&d) {
+            profiles.push(d);
+        } else {
+            profiles.extend(subdirs(&d).filter(|p| is_profile(p)));
+        }
+    }
+    let mut newest = None;
+    let mut see = |m: &std::fs::Metadata| {
+        let ms = mtime_ms(m);
+        newest = Some(newest.map_or(ms, |n: i64| n.max(ms)));
+    };
+    for p in &profiles {
+        if let Ok(m) = std::fs::symlink_metadata(p) {
+            see(&m);
+        }
+        for b in BUILD_DIRS {
+            if let Ok(m) = std::fs::symlink_metadata(p.join(b)) {
+                see(&m);
+            }
+        }
+        for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
+            if e.file_type().is_ok_and(|t| t.is_file())
+                && let Ok(m) = e.metadata()
+            {
+                see(&m);
+            }
+        }
+    }
+    newest
+}
+
+/// The idle keep in force as milliseconds: `min_idle`, never less than
+/// [`TREE_KEEP`].
+fn idle_keep_ms(min_idle: Duration) -> i64 {
+    i64::try_from(min_idle.max(TREE_KEEP).as_millis()).unwrap_or(i64::MAX)
+}
+
+/// Why a target directory last built on disk at `disk_ms`
+/// ([`built_on_disk_ms`]) is kept at `now_ms`: `built on disk 1m00s ago`
+/// when that is within the idle keep `min_idle` (never less than
+/// [`TREE_KEEP`]), as a build the job log records is.
+pub fn built_on_disk_keeps(
+    disk_ms: Option<i64>,
+    now_ms: i64,
+    min_idle: Duration,
+) -> Option<String> {
+    let at = disk_ms?;
+    (now_ms - at < idle_keep_ms(min_idle))
+        .then(|| format!("built on disk {} ago", crate::status::secs(now_ms - at)))
 }
 
 /// Target directories eligible now, least recently built first: not
@@ -671,6 +774,10 @@ pub struct Candidate {
 /// the tree of one of `busy_cwds` (the working directories of queued and
 /// running jobs and of jobs that ran within [`TREE_KEEP`],
 /// [`job_keeps`]). Another directory of the same repository may go.
+/// A candidate's age is the later of the job log's time and the time it
+/// was last built on disk ([`built_on_disk_ms`]). One built on disk within
+/// the idle keep stays in the list, ordered by that time, so the pass that
+/// reaches it says why it keeps it ([`built_on_disk_keeps`]).
 #[allow(clippy::implicit_hasher)]
 pub fn candidates(
     seen: &HashMap<PathBuf, (String, i64)>,
@@ -679,7 +786,7 @@ pub fn candidates(
     now_ms: i64,
     min_idle: Duration,
 ) -> Vec<Candidate> {
-    let idle_ms = i64::try_from(min_idle.max(TREE_KEEP).as_millis()).unwrap_or(i64::MAX);
+    let idle_ms = idle_keep_ms(min_idle);
     let trees: Vec<(&PathBuf, PathBuf)> = busy_cwds.iter().map(|c| (c, tree_of(c))).collect();
     let mut v: Vec<Candidate> = seen
         .iter()
@@ -688,10 +795,14 @@ pub fn candidates(
                 && !busy_dirs.iter().any(|t| holds_target(p, t))
                 && !trees.iter().any(|(c, t)| runs_in_checkout(p, c, t))
         })
-        .map(|(p, (repo, last))| Candidate {
-            path: p.clone(),
-            repo: repo.clone(),
-            last_ms: *last,
+        .map(|(p, (repo, last))| {
+            let disk_ms = built_on_disk_ms(p);
+            Candidate {
+                path: p.clone(),
+                repo: repo.clone(),
+                last_ms: disk_ms.map_or(*last, |d| d.max(*last)),
+                disk_ms,
+            }
         })
         .collect();
     v.sort_by(|a, b| a.last_ms.cmp(&b.last_ms).then_with(|| a.path.cmp(&b.path)));
@@ -1618,6 +1729,7 @@ mod tests {
             path: PathBuf::from(n),
             repo: n.into(),
             last_ms: ms,
+            disk_ms: None,
         };
         let cands = vec![
             (c("a", 1), 8 * GB),
@@ -1660,5 +1772,174 @@ mod tests {
         assert_eq!(remove(&t), Ok("deleted"));
         assert!(!t.exists());
         assert!(plain.exists());
+    }
+
+    const MIN: i64 = 60_000;
+    const HOUR: i64 = 3_600_000;
+
+    fn wall_ms() -> i64 {
+        crate::server::now_ms()
+    }
+
+    /// Sets the modification time of file or directory `p` to `ms`.
+    fn set_mtime(p: &Path, ms: i64) {
+        let t = std::time::UNIX_EPOCH + Duration::from_millis(u64::try_from(ms).unwrap());
+        std::fs::File::open(p).unwrap().set_modified(t).unwrap();
+    }
+
+    /// A tagged target directory with the profile `profile` (`debug`,
+    /// `x86_64-unknown-linux-gnu/release`), its `deps`, `build`,
+    /// `.fingerprint` and `incremental` and a binary in it, everything
+    /// last changed at `ms`.
+    fn built_target(target: &Path, profile: &str, ms: i64) {
+        tagged(target);
+        let p = target.join(profile);
+        for d in ["deps", "build", ".fingerprint", "incremental"] {
+            std::fs::create_dir_all(p.join(d)).unwrap();
+            set_mtime(&p.join(d), ms);
+        }
+        std::fs::write(p.join("tool"), b"bin").unwrap();
+        set_mtime(&p.join("tool"), ms);
+        set_mtime(&p, ms);
+        if let Some(triple) = Path::new(profile)
+            .parent()
+            .filter(|t| !t.as_os_str().is_empty())
+        {
+            set_mtime(&target.join(triple), ms);
+        }
+    }
+
+    /// The disk time is the newest of the profile directories, their
+    /// `deps`, `build`, `.fingerprint` and `incremental` and the files
+    /// directly in them; a file deeper in `deps` and a directory that is no
+    /// profile (`doc`) are not read.
+    #[test]
+    fn the_disk_time_reads_profile_dirs_their_build_dirs_and_files_only() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("repo/target");
+        let now = wall_ms();
+        built_target(&t, "debug", now - 3 * HOUR);
+        let near = |got: Option<i64>, want: i64| got.is_some_and(|g| (g - want).abs() < 1000);
+        assert!(
+            near(built_on_disk_ms(&t), now - 3 * HOUR),
+            "{:?}",
+            built_on_disk_ms(&t)
+        );
+
+        std::fs::create_dir_all(t.join("debug/deps/sub")).unwrap();
+        std::fs::write(t.join("debug/deps/sub/deep.rlib"), b"x").unwrap();
+        set_mtime(&t.join("debug/deps/sub"), now - 3 * HOUR);
+        set_mtime(&t.join("debug/deps"), now - 3 * HOUR);
+        std::fs::create_dir_all(t.join("doc")).unwrap();
+        assert!(
+            near(built_on_disk_ms(&t), now - 3 * HOUR),
+            "a deep file and a doc dir do not count: {:?}",
+            built_on_disk_ms(&t)
+        );
+
+        set_mtime(&t.join("debug/incremental"), now - MIN);
+        assert!(near(built_on_disk_ms(&t), now - MIN), "incremental counts");
+        set_mtime(&t.join("debug/tool"), now - MIN / 2);
+        assert!(
+            near(built_on_disk_ms(&t), now - MIN / 2),
+            "a relinked binary counts"
+        );
+
+        let bare = d.path().join("bare/target");
+        tagged(&bare);
+        std::fs::create_dir_all(bare.join("tmp")).unwrap();
+        assert_eq!(built_on_disk_ms(&bare), None, "no profile directory");
+        assert_eq!(built_on_disk_ms(&d.path().join("absent/target")), None);
+    }
+
+    /// A target directory the job log last saw 3 h ago whose `debug/deps`
+    /// changed 1 min ago (a cargo inside a script job built there) is kept,
+    /// and says why; its age is the disk's.
+    #[test]
+    fn a_target_the_log_saw_3h_ago_built_on_disk_1m_ago_is_kept_and_says_why() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("repo/target");
+        let now = wall_ms();
+        built_target(&t, "debug", now - 3 * HOUR);
+        set_mtime(&t.join("debug/deps"), now - MIN);
+        let seen = HashMap::from([(t.clone(), ("repo".to_string(), now - 3 * HOUR))]);
+        let none = HashSet::new();
+        let c = candidates(&seen, &none, &none, now, DEFAULT_MIN_IDLE);
+        assert_eq!(c.len(), 1, "the job log alone would delete it");
+        assert!((c[0].last_ms - (now - MIN)).abs() < 1000, "{:?}", c[0]);
+        assert_eq!(
+            built_on_disk_keeps(c[0].disk_ms, now, DEFAULT_MIN_IDLE).as_deref(),
+            Some("built on disk 1m00s ago")
+        );
+        assert_eq!(
+            built_on_disk_keeps(c[0].disk_ms, now, Duration::from_secs(MIN_IDLE_S)).as_deref(),
+            Some("built on disk 1m00s ago"),
+            "an idle keep under an hour still keeps what was built in the last hour"
+        );
+    }
+
+    /// One whose newest change on disk is 3 h ago goes as before.
+    #[test]
+    fn a_target_whose_newest_disk_change_is_3h_ago_goes_as_before() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("repo/target");
+        let now = wall_ms();
+        built_target(&t, "debug", now - 3 * HOUR);
+        let seen = HashMap::from([(t.clone(), ("repo".to_string(), now - 4 * HOUR))]);
+        let none = HashSet::new();
+        let c = candidates(&seen, &none, &none, now, DEFAULT_MIN_IDLE);
+        assert_eq!(c.len(), 1);
+        assert!((c[0].last_ms - (now - 3 * HOUR)).abs() < 1000, "{:?}", c[0]);
+        assert_eq!(
+            built_on_disk_keeps(c[0].disk_ms, now, DEFAULT_MIN_IDLE),
+            None
+        );
+    }
+
+    /// A profile under a target triple (`<triple>/debug`) counts.
+    #[test]
+    fn a_nested_triple_profile_counts_as_built_on_disk() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("repo/target");
+        let now = wall_ms();
+        built_target(&t, "x86_64-unknown-linux-gnu/debug", now - 3 * HOUR);
+        set_mtime(&t.join("x86_64-unknown-linux-gnu/debug/deps"), now - MIN);
+        let disk = built_on_disk_ms(&t);
+        assert!(
+            disk.is_some_and(|m| (m - (now - MIN)).abs() < 1000),
+            "{disk:?}"
+        );
+        assert!(built_on_disk_keeps(disk, now, DEFAULT_MIN_IDLE).is_some());
+    }
+
+    /// Candidates are ordered by the later of the job log's time and the
+    /// disk time: one the log saw 10 h ago but built on disk 3 h ago goes
+    /// after one last built 5 h ago.
+    #[test]
+    fn candidates_order_by_the_later_of_log_and_disk_time() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a/target");
+        let b = d.path().join("b/target");
+        let now = wall_ms();
+        built_target(&a, "debug", now - 3 * HOUR);
+        built_target(&b, "debug", now - 6 * HOUR);
+        let seen = HashMap::from([
+            (a.clone(), ("a".to_string(), now - 10 * HOUR)),
+            (b.clone(), ("b".to_string(), now - 5 * HOUR)),
+        ]);
+        let none = HashSet::new();
+        let c = candidates(&seen, &none, &none, now, DEFAULT_MIN_IDLE);
+        let names: Vec<&str> = c.iter().map(|c| c.repo.as_str()).collect();
+        assert_eq!(names, ["b", "a"]);
+        assert!(
+            (c[0].last_ms - (now - 5 * HOUR)).abs() < 1000,
+            "the log's: {:?}",
+            c[0]
+        );
+        assert!(
+            (c[1].last_ms - (now - 3 * HOUR)).abs() < 1000,
+            "the disk's: {:?}",
+            c[1]
+        );
     }
 }

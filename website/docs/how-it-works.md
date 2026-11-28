@@ -659,7 +659,13 @@ left out stays as it is, `null` forgets it. Eviction never deletes:
   worktree or clone of the same repository may go;
 - one in the tree of any job that ran in the last hour, so the jobs of one long task keep their
   target directories between them;
-- one built in the last 2 hours, or the idle keep set with `--idle` (never less than an hour);
+- one built in the last 2 hours, or the idle keep set with `--idle` (never less than an hour):
+  built by a job the log recorded, or built on disk. A cargo that a script runs (`slot task
+  acceptance`) is not in the job log, so eviction also reads when the directory last changed: the
+  newest modification time of its profile directories (`debug`, `release`,
+  `<triple>/debug`), their `deps`, `build`, `.fingerprint` and `incremental`, and the files
+  directly in them. The later of the two times orders the candidates and is the "last built" of
+  the journal line;
 - one with a `.cargo-lock` anywhere in it that a process holds locked;
 - one whose deletion failed in the last hour, for example a managed worktree with a live session
   lease: the next look deletes the next candidates instead (the journal says
@@ -671,8 +677,9 @@ left out stays as it is, `null` forgets it. Eviction never deletes:
   `~/.config/systemd/user` (or the runtime directory's `systemd/user` and `systemd/transient`)
   names a path inside it, whether or not the unit runs.
 
-A directory kept for a process or a unit gets a journal line, `slot: disk: kept <path>: process
-1234 runs it`.
+A directory kept for a process, a unit or a build on disk gets a journal line, `slot: disk: kept
+<path>: process 1234 runs it` or `slot: disk: kept <path>: built on disk 1m00s ago`, in a dry run
+too.
 
 A target directory inside a managed worktree is deleted with `worktree discard-cache`.
 
