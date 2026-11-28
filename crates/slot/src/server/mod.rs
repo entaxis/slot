@@ -134,6 +134,11 @@ pub struct Config {
     /// How long after its start a job counts as about to take cargo's lock
     /// on its target directory: [`TARGET_SETTLE`] outside tests.
     pub target_settle: Duration,
+    /// How long a job waits for its slots before its client is told its
+    /// place in the queue; each later note comes after twice the wait
+    /// before, at most [`QUEUE_NOTE_MAX`]. Zero: no note. [`QUEUE_NOTE`]
+    /// outside tests.
+    pub queue_note: Duration,
     /// How often the token watch looks for lost and surplus jobserver
     /// tokens: [`TOKEN_WATCH`] outside tests.
     pub token_watch: Duration,
@@ -203,6 +208,12 @@ pub const TARGET_POLL: Duration = Duration::from_secs(1);
 /// reads its configuration and resolves the workspace before it takes the
 /// lock on the build directory, so the lock is not held yet.
 pub const TARGET_SETTLE: Duration = Duration::from_secs(3);
+
+/// The first note of a queued job's place, after this long in the queue.
+pub const QUEUE_NOTE: Duration = Duration::from_secs(60);
+
+/// The longest gap between two notes of a queued job's place.
+pub const QUEUE_NOTE_MAX: Duration = Duration::from_secs(600);
 
 /// Jobs that started this recently count as still growing towards their
 /// expected peak memory.
@@ -2278,9 +2289,21 @@ impl Server {
             // after it queued cancels the running warm-ups.
             let preempt_at = tokio::time::Instant::now() + warm::PREEMPT_AFTER;
             let mut preempted = req.warm;
+            // The client hears nothing more until the job starts: it is told
+            // its place now and then, so a long wait does not look hung.
+            let queued_at = tokio::time::Instant::now();
+            let mut note_gap = self.cfg.queue_note;
+            let mut note_at = queued_at + note_gap;
             let in_use = loop {
                 tokio::select! {
                     () = waiter.ready() => break false,
+                    () = tokio::time::sleep_until(note_at), if !note_gap.is_zero() => {
+                        if let Some(msg) = self.queue_note(id, &waiter, queued_at.elapsed()) {
+                            let _ = tx.send(Frame::Info { msg });
+                        }
+                        note_gap = (note_gap * 2).min(QUEUE_NOTE_MAX.max(self.cfg.queue_note));
+                        note_at += note_gap;
+                    }
                     () = client_gone(gone.clone()) => {
                         if self.pool.cancel(&waiter) {
                             self.pool.release(waiter.take_held());
@@ -3570,6 +3593,22 @@ impl Server {
         let now = (self.cfg.clock)();
         let waited = Duration::from_millis(u64::try_from(now - job.enqueued_ms).unwrap_or(0));
         priority::place(job.predicted_ms, waited, self.cfg.pass_for)
+    }
+
+    /// The note that job `id`, queued for `waited`, stands at its place in
+    /// the queue; `None` once its request left the queue.
+    fn queue_note(&self, id: i64, waiter: &jobserver::Waiter, waited: Duration) -> Option<String> {
+        let (place, queued) = self.pool.place(waiter)?;
+        let s = waited.as_secs();
+        let free = match self.pool.shares() {
+            Some(room) => format!("{:.1} CPUs free", room.free.max(0.0)),
+            None => format!("{} slot(s) free", self.pool.free()),
+        };
+        Some(format!(
+            "slot: job {id} still queued after {}m {:02}s: place {place} of {queued}, {free}",
+            s / 60,
+            s % 60
+        ))
     }
 
     /// The level job `id` is queued at.

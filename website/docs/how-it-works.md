@@ -125,7 +125,15 @@ of its own.
 
 ## The queue
 
-A job whose slots are not free waits. While a job waits, `slot` prints nothing; when it ends
+A job whose slots are not free waits. When it queues, `slot` prints one line, and then its place
+at 1, 3, 7 and 15 minutes in the queue and every 10 minutes after that, until it starts:
+
+```text
+slot: job 3 queued for 1 slot(s): 0 free, 2 request(s) ahead
+slot: job 3 still queued after 1m 00s: place 2 of 5, 0 slot(s) free
+```
+
+Under admission by share the line names the free CPUs instead of the free slots. When the job ends
 after a wait of two seconds or more, `slot` prints one line:
 
 ```text

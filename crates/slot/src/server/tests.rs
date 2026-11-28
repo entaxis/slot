@@ -73,6 +73,7 @@ fn config(root: &Path, tokens: usize) -> Config {
         clock: now_ms,
         target_poll: Duration::from_millis(40),
         target_settle: Duration::from_millis(250),
+        queue_note: Duration::ZERO,
         token_watch: TOKEN_WATCH,
         resource_poll: RESOURCE_POLL,
         cpu_busy: None,
@@ -882,6 +883,7 @@ fn history_survives_restart() {
         clock: now_ms,
         target_poll: Duration::from_millis(40),
         target_settle: Duration::from_millis(250),
+        queue_note: Duration::ZERO,
         token_watch: TOKEN_WATCH,
         resource_poll: RESOURCE_POLL,
         cpu_busy: None,
@@ -6431,4 +6433,51 @@ fn a_warm_up_leaves_the_target_directory_new_workspaces_are_seeded_from() {
     wait_for("the warm-up's target directory to be the seed", || {
         seeded_from().as_deref() == Some("b0")
     });
+}
+
+/// A job that waits for its slots tells its client its place in the queue
+/// after `queue_note`, then after twice the wait before; it runs once a
+/// slot is free and no note comes after its start.
+#[test]
+fn a_queued_job_is_told_its_place_now_and_then() {
+    let gap = Duration::from_millis(100);
+    let f = start_cfg(1, |c| c.queue_note = gap);
+    let h = holder(&f);
+    let queued = Instant::now();
+    let c = send(&f.socket, sh(&f.root, "echo ran"));
+    let mut notes = Vec::new();
+    let mut started = false;
+    let mut code = None;
+    for line in BufReader::new(c).lines() {
+        match serde_json::from_str::<Frame>(&line.unwrap()).unwrap() {
+            Frame::Info { msg } if msg.contains("still queued") => {
+                assert!(!started, "a note after the start: {msg}");
+                notes.push((queued.elapsed(), msg));
+                if notes.len() == 2 {
+                    std::fs::write(f.root.join("go"), "").unwrap();
+                }
+            }
+            Frame::Start { .. } => started = true,
+            Frame::Exit { code: c } => {
+                code = Some(c);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(collect(h).code, 0);
+    assert_eq!(code, Some(0));
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(
+        notes[0]
+            .1
+            .starts_with("slot: job 2 still queued after 0m 00s: place 1 of 1, 0 slot(s) free"),
+        "{notes:?}"
+    );
+    assert!(notes[0].0 >= gap, "{notes:?}");
+    assert!(
+        notes[1].0.saturating_sub(notes[0].0)
+            >= (gap * 2).saturating_sub(Duration::from_millis(20)),
+        "{notes:?}"
+    );
 }

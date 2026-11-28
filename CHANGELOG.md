@@ -12,6 +12,10 @@
   absent when unset; a value out of range in the file is dropped) and served at `GET` and `PUT
   /api/min-free-disk`; a value under 0 or over 100000 GB is refused, and only the daemon's own
   page may change them. Before, a changed floor took a full restart, which drains the pool.
+- A job that waits for its slots prints its place in the queue at 1, 3, 7 and 15 minutes in the
+  queue and every 10 minutes after that (`slot: job N still queued after 3m 00s: place 2 of 5,
+  0 slot(s) free`; under admission by share the free CPUs). Before, the client printed nothing
+  between `queued` and the start, so a shell that waited 30 minutes looked hung.
 
 ## 0.45.0 — 2026-11-28
 
