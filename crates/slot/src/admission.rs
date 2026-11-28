@@ -390,6 +390,7 @@ mod tests {
             width: None,
             warm: false,
             cancel_reason: String::new(),
+            sync_ignored: None,
         }
     }
 

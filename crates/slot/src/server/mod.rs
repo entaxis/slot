@@ -2099,6 +2099,7 @@ impl Server {
                 width: None,
                 warm: req.warm,
                 cancel_reason: String::new(),
+                sync_ignored: None,
             };
             g.active.insert(
                 id,

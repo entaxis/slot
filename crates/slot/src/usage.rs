@@ -453,6 +453,7 @@ mod tests {
             width: None,
             warm: false,
             cancel_reason: String::new(),
+            sync_ignored: None,
         };
         serde_json::to_string(&j).unwrap()
     }

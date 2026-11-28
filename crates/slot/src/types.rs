@@ -270,6 +270,13 @@ pub struct Job {
     /// was not cancelled.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cancel_reason: String,
+    /// A job this daemon handed to a node: whether its sync sent what git
+    /// ignores (`SLOT_SYNC_IGNORED`, from the caller or the host's
+    /// `spill_sync_ignored`). Absent for a job that ran here and from an
+    /// older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sync_ignored: Option<bool>,
 }
 
 /// Id of the daemon's own machine as a node.

@@ -204,8 +204,12 @@ fn under_home_cache(req: &Request) -> bool {
 }
 
 /// The spilled job's environment: the job's, with the node's `SLOT_HOST`,
-/// `SLOT_SSH` and `SLOT_REMOTE`, same-path mode and [`SPILLED_ENV`].
-pub fn child_env(env: &[String], t: &Target) -> Vec<String> {
+/// `SLOT_SSH` and `SLOT_REMOTE`, same-path mode and [`SPILLED_ENV`]. A job
+/// whose caller set no `SLOT_SYNC_IGNORED` gets `SLOT_SYNC_IGNORED=1` when
+/// `sync_ignored` (the host's `spill_sync_ignored`): the node then reads
+/// what git ignores here as a job of the node route does, not what an
+/// earlier sync left in its mirror.
+pub fn child_env(env: &[String], t: &Target, sync_ignored: bool) -> Vec<String> {
     let drop = [
         "SLOT_HOST",
         "SLOT_SSH",
@@ -213,20 +217,31 @@ pub fn child_env(env: &[String], t: &Target) -> Vec<String> {
         SAME_PATH_ENV,
         super::JOB_ENV,
     ];
-    env.iter()
+    let mut out: Vec<String> = env
+        .iter()
         .filter(|e| {
             let k = e.split_once('=').map_or(e.as_str(), |(k, _)| k);
             !drop.contains(&k) && k != SPILLED_ENV
         })
         .cloned()
-        .chain([
-            format!("SLOT_HOST={}", t.host),
-            format!("SLOT_SSH={}", t.ssh.join(" ")),
-            format!("SLOT_REMOTE={}", t.slot_path),
-            format!("{SAME_PATH_ENV}=1"),
-            format!("{SPILLED_ENV}=1"),
-        ])
-        .collect()
+        .collect();
+    if sync_ignored && get(env, crate::sync::SYNC_IGNORED_ENV).is_none() {
+        out.push(format!("{}=1", crate::sync::SYNC_IGNORED_ENV));
+    }
+    out.extend([
+        format!("SLOT_HOST={}", t.host),
+        format!("SLOT_SSH={}", t.ssh.join(" ")),
+        format!("SLOT_REMOTE={}", t.slot_path),
+        format!("{SAME_PATH_ENV}=1"),
+        format!("{SPILLED_ENV}=1"),
+    ]);
+    out
+}
+
+/// Whether the sync of a job with environment `env` sends what git
+/// ignores, as the client reads `SLOT_SYNC_IGNORED`.
+pub fn sends_ignored(env: &[String]) -> bool {
+    get(env, crate::sync::SYNC_IGNORED_ENV).is_some_and(|v| v != "0")
 }
 
 /// The spilled job's command: `exe run [--warm] [--timeout <s>] -- <argv>`.
@@ -327,7 +342,8 @@ impl Server {
         out: &Arc<Ring>,
     ) -> Option<Ran> {
         let argv = child_argv(&installed_exe(), req);
-        let env = child_env(&req.env, &t);
+        let env = child_env(&req.env, &t, self.remotes.spill.sync_ignored);
+        let sync_ignored = sends_ignored(&env);
         let phases = self.phases_file(id);
         let _ = std::fs::remove_file(&phases);
         let spawned = Command::new(&argv[0])
@@ -381,6 +397,7 @@ impl Server {
                 l.job.limit_s = limit_s;
                 l.job.state = JobState::Running;
                 l.job.node.clone_from(&t.name);
+                l.job.sync_ignored = Some(sync_ignored);
                 l.job.wait_reason.clear();
             }
             let _ = tx.send(Frame::Info {
@@ -644,6 +661,46 @@ mod tests {
     }
 
     #[test]
+    fn a_handed_job_sends_what_git_ignores_unless_its_caller_said_0() {
+        let t = Target {
+            name: "node-1".into(),
+            host: "node-1".into(),
+            ssh: vec!["ssh".into()],
+            slot_path: "slot".into(),
+        };
+        // A caller that is not the node route (a script calling the real
+        // binary) set nothing: the host's default sends ignored files.
+        let plain = child_env(&["PATH=/usr/bin".into()], &t, true);
+        assert!(
+            plain.iter().any(|e| e == "SLOT_SYNC_IGNORED=1"),
+            "{plain:?}"
+        );
+        assert!(sends_ignored(&plain));
+        // The caller's 0 keeps every .gitignore applied.
+        let kept = child_env(&["SLOT_SYNC_IGNORED=0".into()], &t, true);
+        assert_eq!(
+            kept.iter()
+                .filter(|e| e.starts_with("SLOT_SYNC_IGNORED="))
+                .collect::<Vec<_>>(),
+            ["SLOT_SYNC_IGNORED=0"]
+        );
+        assert!(!sends_ignored(&kept));
+        // `spill_sync_ignored = false` on the host: the caller decides.
+        let off = child_env(&["PATH=/usr/bin".into()], &t, false);
+        assert!(!sends_ignored(&off), "{off:?}");
+        let asked = child_env(&["SLOT_SYNC_IGNORED=1".into()], &t, false);
+        assert!(sends_ignored(&asked));
+    }
+
+    #[test]
+    fn the_host_file_names_the_sync_mode_of_handed_jobs() {
+        let on = crate::hostconfig::parse_registry("").unwrap();
+        assert!(on.spill.sync_ignored);
+        let off = crate::hostconfig::parse_registry("spill_sync_ignored = false\n").unwrap();
+        assert!(!off.spill.sync_ignored);
+    }
+
+    #[test]
     fn the_client_gets_the_node_and_the_command() {
         let t = Target {
             name: "node-1".into(),
@@ -659,6 +716,7 @@ mod tests {
                 "SLOT_JOB=9".into(),
             ],
             &t,
+            false,
         );
         assert_eq!(
             env,
