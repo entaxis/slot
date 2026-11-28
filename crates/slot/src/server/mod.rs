@@ -473,6 +473,10 @@ struct Inner {
     /// Set once a handover took the job table: nothing finishes, reaps,
     /// starts or answers a client after it in this process.
     handing_over: bool,
+    /// Queued jobs a handover passed on that `run_job` has not put in
+    /// `active` yet, with their connection: a handover in that time passes
+    /// them on again with their id and place.
+    resuming: BTreeMap<i64, (handover::Queued, Option<u64>)>,
     /// Local target directories jobs built into: repository and last build,
     /// Unix milliseconds. Eviction only ever deletes one of these.
     targets: HashMap<PathBuf, (String, i64)>,
@@ -783,6 +787,7 @@ impl Server {
                 )),
                 memory,
                 handing_over: false,
+                resuming: BTreeMap::new(),
                 targets,
                 ran_in,
                 built,
@@ -1325,6 +1330,11 @@ impl Server {
                 }
             }
         }
+        // Queued jobs the last handover passed on whose task has not put
+        // them in `active` yet.
+        t.queued
+            .extend(std::mem::take(&mut g.resuming).into_values());
+        t.queued.sort_by_key(|(q, _)| q.id);
         t
     }
 
@@ -1374,8 +1384,21 @@ impl Server {
         // (by their whole share, no figure yet) before a queued job is let in.
         self.apply_saved_admission();
         let n_queued = state.queued.len();
-        for q in state.queued {
-            let conn = q.conn.and_then(|i| conns.get_mut(i).and_then(Option::take));
+        let mut queued = Vec::with_capacity(n_queued);
+        {
+            // Every queued job with a client is in `resuming` before any
+            // task runs and before "took over" is said: a reload that comes
+            // before a task put its job in `active` passes the job on again.
+            let mut g = self.inner.lock().expect("server lock");
+            for q in state.queued {
+                let conn = q.conn.and_then(|i| conns.get_mut(i).and_then(Option::take));
+                if let Some(a) = &conn {
+                    g.resuming.insert(q.id, (q.clone(), Some(a.id)));
+                }
+                queued.push((q, conn));
+            }
+        }
+        for (q, conn) in queued {
             let s = Arc::clone(self);
             tokio::spawn(async move { s.adopt_queued(q, conn).await });
         }
@@ -1482,6 +1505,16 @@ impl Server {
             return;
         };
         let stop = a.stop();
+        let id = q.id;
+        // A test seam: `SLOT_TEST_ADOPT_DELAY_MS` in the daemon's environment
+        // holds each task this long before `run_job`, so a test can reload
+        // while the jobs are outside `active`.
+        if let Some(ms) = std::env::var("SLOT_TEST_ADOPT_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
         let done = self
             .run_job(
                 q.req,
@@ -1492,6 +1525,10 @@ impl Server {
                 Some((q.id, q.enqueued_ms)),
             )
             .await;
+        // A job answered before it reached `active` (a refused request).
+        if done.is_some() {
+            self.inner.lock().expect("server lock").resuming.remove(&id);
+        }
         self.end_conn(Some(a), done.is_some()).await;
     }
 
@@ -1982,6 +2019,12 @@ impl Server {
         let (id, share) = {
             let mut g = self.inner.lock().expect("server lock");
             let (id, enqueued_ms) = if let Some(r) = resume {
+                // A handover that took the table took this job from
+                // `resuming`: the next process runs it.
+                if g.handing_over {
+                    return None;
+                }
+                g.resuming.remove(&r.0);
                 r
             } else {
                 g.next_id += 1;

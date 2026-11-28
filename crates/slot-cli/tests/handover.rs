@@ -445,13 +445,12 @@ fn reloads_keep_running_and_queued_jobs_their_output_and_slots() {
     assert_eq!(running, 20, "{log}");
     assert!(queued > 0, "nothing queued at the first reload:\n{log}");
     // No job ends before the release, so the second handover carries every
-    // running job. Its count of queued jobs varies: the image that took them
-    // over queues them again in tasks of their own, and one the reload comes
-    // before is not in the table yet. Its client sees the connection close
-    // before a start and submits again.
+    // running job and every queued one, also a queued job whose task in the
+    // image that took it over had not run yet.
     let (running2, queued2) = counts("handing ", 1);
     assert_eq!((running2, queued2), counts("took over ", 1), "{log}");
     assert_eq!(running2, 20, "the second handover:\n{log}");
+    assert!(queued2 >= queued, "the second handover:\n{log}");
     assert!(!log.contains("reconciled"), "tokens went missing:\n{log}");
     for (tag, code, out, err) in &done {
         assert_eq!(*code, 7, "client {tag}: {err}");
@@ -468,6 +467,86 @@ fn reloads_keep_running_and_queued_jobs_their_output_and_slots() {
     d.wait_until("every slot back", Duration::from_secs(10), |d| {
         d.free_tokens() == 20
     });
+}
+
+/// The count of queued jobs `slot status` shows, read from the daemon's
+/// web address.
+fn queued(addr: SocketAddr) -> usize {
+    let o = Command::new(SLOT)
+        .args(["status", "--http", &addr.to_string()])
+        .output()
+        .unwrap();
+    let s = String::from_utf8_lossy(&o.stdout);
+    s.lines()
+        .next()
+        .unwrap_or_default()
+        .split(',')
+        .find_map(|p| p.trim().strip_suffix(" queued")?.parse().ok())
+        .unwrap_or(0)
+}
+
+#[test]
+fn a_second_reload_right_after_a_handover_keeps_every_queued_job() {
+    let bind = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = bind.local_addr().unwrap();
+    drop(bind);
+    let d = Daemon::start_with_http(
+        4,
+        &[("SLOT_TEST_ADOPT_DELAY_MS", "1500")],
+        &addr.to_string(),
+    );
+    let mut clients = Vec::new();
+    for i in 0..28 {
+        let tag = format!("q{i}-");
+        clients.push((tag.clone(), d.client(&counter(&tag, 5))));
+    }
+    d.wait_until("4 running and 24 queued", Duration::from_secs(30), |d| {
+        d.children() == 4 && started(d) == 4 && queued(addr) == 24
+    });
+    d.reload();
+    d.wait_until("the first handover", Duration::from_secs(20), |d| {
+        d.log().contains("took over")
+    });
+    // No pause: the queued jobs' tasks in the new image may not have run.
+    d.reload();
+    d.wait_until("the second handover", Duration::from_secs(20), |d| {
+        d.log().matches("took over").count() >= 2
+    });
+    let log = d.log();
+    let counts = |prefix: &str, nth: usize| {
+        let (at, _) = log
+            .match_indices(prefix)
+            .nth(nth)
+            .unwrap_or_else(|| panic!("{prefix} #{}:\n{log}", nth + 1));
+        let n: Vec<usize> = log[at + prefix.len()..]
+            .split_whitespace()
+            .take(4)
+            .filter_map(|w| w.parse().ok())
+            .collect();
+        (n[0], n[1])
+    };
+    assert_eq!(counts("handing ", 0), (4, 24), "{log}");
+    assert_eq!(
+        counts("handing ", 1),
+        (4, 24),
+        "the second handover:\n{log}"
+    );
+    release(&d);
+    let done = wait_all(clients, Duration::from_secs(40));
+    for (tag, code, out, err) in &done {
+        assert_eq!(*code, 5, "client {tag}: {err}");
+        assert!(
+            !err.contains("resubmitting"),
+            "client {tag} resubmitted: {err}"
+        );
+        if let Err(e) = counted(tag, out) {
+            panic!("client {tag}: {e}:\n{out}\nstderr:\n{err}");
+        }
+    }
+    // Every job keeps the id it was queued with: 28 ids, the first 28.
+    let ids: BTreeSet<i64> = d.logged("echo q").iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids.len(), 28, "{ids:?}");
+    assert_eq!(ids.last().copied(), ids.first().map(|f| f + 27), "{ids:?}");
 }
 
 #[test]

@@ -314,12 +314,6 @@ Open, one line each, with where the design lives. A session starts with (e).
   in `server/mod.rs`), so a changed `ExecStart` option such as `--min-free-disk` takes effect only
   at a full restart. Options that should change on reload belong in `limits.json`, like the
   headroom, or in `priority.json`, like the promotion delay (`slot priority promote-after`).
-- (h) A reload sent right after a handover can drop the queued jobs: the second handover carried
-  20 running and 0 queued jobs where the first carried 20 queued (1 of 10 runs beside 20 busy
-  loops). `resume` re-queues handed-over jobs in tasks through `run_job`, and a reload before
-  they run hands over their connections without the jobs; the clients resubmit them with a new
-  id at the back of the queue (inferred from `client.rs`):
-  `story:a-quick-second-reload-keeps-queued-jobs`.
 - (i) Admission by share (`slot admission shares`, built, off by default) admits by CPU share and
   lends the share of idle jobs, answering (v) and (z). Its budget rule fell to 1 CPU when
   replayed on this host's job log until it got a lower bound; it is measured with shares on, on

@@ -7,6 +7,10 @@
   compares the workstation's with `contrib/slot.service` and
   `contrib/slot-toolchains-refresh@.service` key by key (`contrib/unit-keys.sh`, tested by
   `contrib/unit-keys.test.sh` in `task check`).
+- Reload: a second reload right after a handover keeps every queued job with its id and its
+  place. The image that took the jobs over holds each queued job from the moment it takes it
+  until the job is back in the table, and a handover in that time passes it on again; before, its
+  client saw the connection close and submitted it again with a new id at the back of the queue.
 
 ## 0.44.0 — 2026-11-28
 
