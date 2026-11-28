@@ -24,6 +24,7 @@ pub mod hook;
 pub mod hostconfig;
 pub mod job_parallel;
 pub mod jobserver;
+pub mod min_free_disk;
 pub mod mirror;
 pub mod never_sync;
 pub mod paths;

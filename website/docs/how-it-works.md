@@ -372,7 +372,8 @@ short:
   same repository used no compile server and built into no target directory waits at a lower
   floor, `--min-free-disk-light` (in GB, at most `--min-free-disk`; by default the same value).
   A first run waits at `--min-free-disk`. The wait reason names the floor: `builds need 25.0 GB`
-  or `this job needs 10.0 GB (no compile in its last 5 runs)`.
+  or `this job needs 10.0 GB (no compile in its last 5 runs)`. `slot min-free-disk` changes
+  both floors on the running daemon (below).
 - **Memory.** Available memory (`MemAvailable`), less what jobs that started in the last 30
   seconds are still expected to take, must cover the job's expected peak plus 4 GB
   (`--min-free-memory`, in GB; 0 turns it off). The expected peak is the 90th percentile of the
@@ -389,6 +390,25 @@ slot: job 12 waiting: 18.0 GB free on the filesystem of /srv/build/repo, builds 
 `slot status` shows the reason under the queued job, and the web UI's queue marks it `disk` or
 `memory`. The check runs again every 2 seconds, and once more after the slots are granted: a job
 that finds memory gone by then gives its slots back and waits again.
+
+`slot min-free-disk` changes the disk floors on the running daemon, without a reload or a
+restart. A held job looks again within those 2 seconds:
+
+```sh
+slot min-free-disk                 # both floors in force, and where each comes from
+slot min-free-disk 10              # builds wait below 10 GB free
+slot min-free-disk 0               # the disk hold off
+slot min-free-disk 40 --light 10   # and jobs with no compile in their last 5 runs below 10 GB
+slot min-free-disk default         # forget both: --min-free-disk and --min-free-disk-light apply again
+```
+
+The floor set this way replaces `--min-free-disk`, and `--light` replaces
+`--min-free-disk-light`. The light floor is at most the build floor; while neither `--light` nor
+`--min-free-disk-light` names one, it follows the build floor. Both are kept in `limits.json` in
+the state directory across reloads and restarts, and the eviction mark below follows the build
+floor in force. The daemon serves them at `GET` and `PUT /api/min-free-disk`
+(`{"min_free_disk_gb": 10, "min_free_disk_light_gb": 2}`; a field left out stays as it is, `null`
+forgets it).
 
 A cargo build (`cargo build`, `check`, `clippy`, `test` and the like) also waits, without a
 slot, while another job of the pool compiles in the same target directory: cargo would only
@@ -592,7 +612,7 @@ disk: no target dir known, nothing measured (eviction below 40.0 GB)
 ```
 
 Eviction starts no later than the wait for disk above: its mark is the larger of `--evict-below`
-and `--min-free-disk`. With `--min-free-disk 50` it deletes below 50 GB, until 60 GB would be
+and the disk floor in force (`--min-free-disk`, or the one `slot min-free-disk` set). With `--min-free-disk 50` it deletes below 50 GB, until 60 GB would be
 free, and `slot status` says the mark was raised:
 
 ```text

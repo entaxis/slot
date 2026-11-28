@@ -46,8 +46,8 @@ slot serve [OPTIONS]
 - `--call-off-after`: Seconds without capture after which a call counts as ended and the headroom goes back (default `120`)
 - `--call-ignore`: Applications whose capture is not a call (level meters, mixers), comma-separated; replaces the default list (default `claude,pavucontrol,pwvucontrol,easyeffects,helvum,qpwgraph,coppwr,noisetorch`)
 - `--sccache-watch`: Watch this user's sccache servers and write back the jobserver tokens a server lost, once it had none free for 60 s while compiles waited, and append each server's counters to `cache.jsonl` in the state directory once a minute; `false` turns both off (default `true`)
-- `--min-free-disk`: A job waits while the filesystem of its directory or of `CARGO_TARGET_DIR` has less free space than this, GB; 0 turns it off. Above `--evict-below`, eviction starts here instead (default `25`)
-- `--min-free-disk-light`: The disk floor of a job whose last 5 runs of the same command in the same repository used no compile server and built into no target directory, GB; at most `--min-free-disk`, and no job starts below it. A first run waits at `--min-free-disk`. 0 lets such a job start on any free space. Default: the value of `--min-free-disk`
+- `--min-free-disk`: A job waits while the filesystem of its directory or of `CARGO_TARGET_DIR` has less free space than this, GB; 0 turns it off. Above `--evict-below`, eviction starts here instead. `slot min-free-disk` replaces it at run time (default `25`)
+- `--min-free-disk-light`: The disk floor of a job whose last 5 runs of the same command in the same repository used no compile server and built into no target directory, GB; at most `--min-free-disk`, and no job starts below it. A first run waits at `--min-free-disk`. 0 lets such a job start on any free space. Default: the value of `--min-free-disk`. `slot min-free-disk --light` replaces it at run time
 - `--min-free-memory`: A job waits while available memory, less what jobs that started in the last 30 s still take, is below its expected peak (from earlier runs) plus this, GB; 0 turns it off. A job alone in the pool runs anyway (default `4`)
 - `--upgrade-hold`: After `systemctl --user reload slot`, the longest time no new job starts while jobs still run, seconds. Then jobs start again, and the next hold begins when the running jobs are expected to end within it (from earlier runs of the same command) or none runs. 0 never holds (default `60`)
 - `--promote-after`: A queued `normal` or `low` job that has waited longer than this is ordered as `high`, so no level waits forever; 0 never promotes. `slot priority promote-after` changes it at run time; a value set that way wins over this option until `slot priority promote-after default` removes it (default `1800`)
@@ -221,6 +221,18 @@ slot evict-below [OPTIONS] [GB|default]
 
 - `<MARK>`: Free space, GB, below which eviction deletes idle target directories, from 0 (eviction off) to 100000; `default` forgets the mark and the idle keep, and `serve --evict-below` and 2 h apply again. It replaces `--evict-below` and is raised to `--min-free-disk` when that is larger; the disk hold itself does not change. Eviction looks at once. The mark is kept in `limits.json` in the state directory and holds across reloads and restarts
 - `--idle`: The idle keep: eviction keeps a target directory built more recently than this, from 5m to 168h (7 days); 2h until it is set. Kept in `limits.json` like the mark; applies at the next look
+- `--http`: The daemon's web address (env `SLOT_HTTP`, default `127.0.0.1:7411`)
+
+### `slot min-free-disk`
+
+Show or set the disk floors: the free space below which a job waits to start, without a restart
+
+```text
+slot min-free-disk [OPTIONS] [GB|default]
+```
+
+- `<FLOOR>`: Free space, GB, below which a job waits to start, from 0 (the disk hold off) to 100000; `default` forgets it and the light floor, and `serve --min-free-disk` and `--min-free-disk-light` apply again. It replaces `--min-free-disk` from the next admission decision; the eviction mark is raised to it when it is larger. Kept in `limits.json` in the state directory across reloads and restarts
+- `--light`: The floor of a job whose last 5 runs compiled nothing, GB, from 0 to 100000, at most the build floor; `default` forgets it. It replaces `--min-free-disk-light`; while neither names one, it follows the build floor. Kept in `limits.json` like the build floor
 - `--http`: The daemon's web address (env `SLOT_HTTP`, default `127.0.0.1:7411`)
 
 ### `slot cpu-limit`

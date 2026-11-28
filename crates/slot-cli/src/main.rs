@@ -70,6 +70,11 @@ fn main() -> ExitCode {
                 0
             })
         }
+        Cmd::MinFreeDisk(args) => slot::status::min_free_disk(&args.http, args.floor, args.light)
+            .map(|v| {
+                print!("{}", v.render());
+                0
+            }),
         Cmd::CpuLimit(args) => args
             .request()
             .map_err(anyhow::Error::msg)

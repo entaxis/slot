@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- `slot min-free-disk [GB|default] [--light GB|default]` changes the disk floors on the running
+  daemon, without a reload or a restart: the build floor replaces `--min-free-disk`, `--light`
+  replaces `--min-free-disk-light`, 0 turns the hold off, `default` forgets them. Without
+  arguments it prints both floors in force and where each comes from. A held job looks again at
+  its next check (2 s), and the eviction mark follows the floor in force. The light floor is at
+  most the build floor; while neither `--light` nor `--min-free-disk-light` names one, it follows
+  the build floor. Both are kept in `limits.json` (`min_free_disk_gb`, `min_free_disk_light_gb`,
+  absent when unset; a value out of range in the file is dropped) and served at `GET` and `PUT
+  /api/min-free-disk`; a value under 0 or over 100000 GB is refused, and only the daemon's own
+  page may change them. Before, a changed floor took a full restart, which drains the pool.
+
 ## 0.45.0 — 2026-11-28
 
 - Spill: a job the daemon hands to a node whose caller set no `SLOT_SYNC_IGNORED` gets

@@ -311,9 +311,10 @@ Open, one line each, with where the design lives. A session starts with (e).
 - (f) Headroom base `machine` (`slot headroom --base machine`): its `set-property` path has
   not run against a live `systemctl` in a test; read `slot status` after switching a host to it.
 - (g) A reload re-execs the new binary with the old process's own arguments (`std::env::args()`
-  in `server/mod.rs`), so a changed `ExecStart` option such as `--min-free-disk` takes effect only
-  at a full restart. Options that should change on reload belong in `limits.json`, like the
-  headroom, or in `priority.json`, like the promotion delay (`slot priority promote-after`).
+  in `server/mod.rs`), so a changed `ExecStart` option such as `--min-free-memory` takes effect
+  only at a full restart. Options that should change on reload belong in `limits.json`, like the
+  headroom, the eviction mark and the disk floors (`slot min-free-disk`), or in `priority.json`,
+  like the promotion delay (`slot priority promote-after`).
 - (i) Admission by share (`slot admission shares`, built, off by default) admits by CPU share and
   lends the share of idle jobs, answering (v) and (z). Its budget rule fell to 1 CPU when
   replayed on this host's job log until it got a lower bound; it is measured with shares on, on
@@ -391,8 +392,6 @@ Open, one line each, with where the design lives. A session starts with (e).
   it saturates near 80 % at a load of 100 as the CPU figure does, and a mark under that holds
   most of the day. Every held job still starts on the 10-minute bound (40 in that window), so
   the wait is set by the bound and the queue's length, not by the mark.
-- (ab) `--min-free-disk` is an option of `slot serve`, so a change needs a full restart (g); it
-  belongs in `limits.json`. The eviction mark is there already (`slot evict-below`).
 - (ac) The compute cluster: several build nodes behind the local daemon, specified in `spec/`,
   designed in `docs/design/remote-pool.md`, planned in `epic:compute-cluster`.
 - (ad) A node's `price_per_hour_cents` in `cluster.toml` is typed by hand; after a change of

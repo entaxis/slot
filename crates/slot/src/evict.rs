@@ -111,8 +111,9 @@ pub fn dry_run(state_dir: &Path, flag: bool) -> bool {
 }
 
 /// The free space below which eviction starts: the larger of
-/// `--evict-below` and `--min-free-disk`, so eviction runs whenever the disk
-/// hold stops builds from starting. `--evict-below 0` keeps it off.
+/// `--evict-below` and the disk floor in force (`--min-free-disk`, or `slot
+/// min-free-disk`), so eviction runs whenever the disk hold stops builds from
+/// starting. `--evict-below 0` keeps it off.
 pub fn mark(evict_below: u64, min_free_disk: u64) -> u64 {
     if evict_below == 0 {
         0
@@ -233,7 +234,8 @@ pub struct BelowView {
     /// `--evict-below`, bytes.
     #[serde(default)]
     pub option: u64,
-    /// `--min-free-disk`, bytes.
+    /// The disk floor in force (`--min-free-disk`, or `slot
+    /// min-free-disk`), bytes.
     #[serde(default)]
     pub min_free_disk: u64,
     /// The mark in force, bytes, after the disk hold raised it; 0 = off.

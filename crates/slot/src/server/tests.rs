@@ -4391,6 +4391,136 @@ fn the_eviction_mark_is_set_at_run_time_saved_and_looked_at_once() {
     assert!(!saved.contains("evict_below_gb"), "{saved}");
 }
 
+/// Status and text of the answer to `PUT /api/min-free-disk` with `body`
+/// from `origin` (`None`: no `Origin` header, as from `slot`).
+fn put_min_free_disk(f: &Fixture, body: &str, origin: Option<&str>) -> (u16, String) {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        "application/json".parse().unwrap(),
+    );
+    if let Some(o) = origin {
+        headers.insert(axum::http::header::ORIGIN, o.parse().unwrap());
+    }
+    let state = axum::extract::State(Arc::clone(&f.server));
+    let body = axum::body::Bytes::from(body.to_owned());
+    answer(http::min_free_disk_put(state, headers, body))
+}
+
+/// With 20 GB free and `--min-free-disk 40`, a job is held for disk;
+/// `PUT /api/min-free-disk`, the call `slot min-free-disk 10` makes, lowers
+/// the floor on the running daemon and the held job starts, without a
+/// reload. The floor is saved beside the headroom and in force in the
+/// daemon that starts next, the eviction mark follows it, and `null`
+/// forgets it. A value out of range and a request from another origin are
+/// refused and change nothing.
+#[test]
+fn a_job_held_for_disk_starts_after_the_floor_is_lowered_without_a_reload() {
+    const GB: u64 = crate::admission::GB;
+    #[allow(clippy::unnecessary_wraps, reason = "the type of Config::disk_free")]
+    fn free(_: &Path) -> Option<u64> {
+        Some(20 * GB)
+    }
+    let f = start_cfg(2, |c| {
+        c.disk_free = Some(free);
+        c.admission.min_free_disk = 40 * GB;
+        c.admission.min_free_disk_light = 40 * GB;
+        c.resource_poll = Duration::from_millis(20);
+    });
+    let view = |(status, text): (u16, String)| {
+        assert_eq!(status, 200, "{text}");
+        serde_json::from_str::<crate::min_free_disk::View>(&text).unwrap()
+    };
+    let get = || {
+        use axum::response::IntoResponse;
+        let state = axum::extract::State(Arc::clone(&f.server));
+        view(answer(async move {
+            http::min_free_disk_get(state).await.into_response()
+        }))
+    };
+    let before = get();
+    assert_eq!(
+        (before.min_free_disk_gb, before.option, before.floor),
+        (None, 40 * GB, 40 * GB)
+    );
+
+    let (c, id) = submit(&f, sh(&f.root, "echo freed"));
+    wait_for_jobs(&f, "the job to be held for disk", || {
+        reason_of(&f, id).contains("builds need 40.0 GB")
+    });
+
+    for bad in [
+        "{}",
+        r#"{"min_free_disk_gb":-1}"#,
+        r#"{"min_free_disk_gb":100001}"#,
+        r#"{"min_free_disk_light_gb":-1}"#,
+        "",
+    ] {
+        let (status, text) = put_min_free_disk(&f, bad, None);
+        assert_eq!(status, 400, "{bad}: {text}");
+        assert!(text.starts_with("slot: "), "{bad}: {text}");
+    }
+    let (status, text) = put_min_free_disk(
+        &f,
+        r#"{"min_free_disk_gb":10}"#,
+        Some("https://example.com"),
+    );
+    assert_eq!(status, 403, "{text}");
+    assert_eq!(
+        get().min_free_disk_gb,
+        None,
+        "a refused request changed nothing"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(state_of(&f, id), JobState::Queued, "still held");
+
+    let v = view(put_min_free_disk(&f, r#"{"min_free_disk_gb":10}"#, None));
+    assert_eq!(
+        (v.min_free_disk_gb, v.floor, v.light_floor),
+        (Some(10.0), 10 * GB, 10 * GB)
+    );
+    c.set_read_timeout(Some(WAIT)).unwrap();
+    let ran = collect(c);
+    assert_eq!(
+        (ran.code, ran.out.as_str()),
+        (0, "freed\n"),
+        "job {id}: {ran:?}"
+    );
+    assert_eq!(
+        f.server.evict_below_view().min_free_disk,
+        10 * GB,
+        "the eviction mark reads the floor in force"
+    );
+    let saved = std::fs::read_to_string(f.root.join("state").join(limits::FILE)).unwrap();
+    assert!(saved.contains(r#""min_free_disk_gb":10.0"#), "{saved}");
+    let next = Server::new(Config {
+        socket: f.root.join("s2"),
+        admission: crate::admission::Limits {
+            min_free_memory: 0,
+            min_free_disk: 40 * GB,
+            min_free_disk_light: 40 * GB,
+        },
+        ..config(&f.root, 2)
+    })
+    .unwrap();
+    let again = next.min_free_disk_view();
+    assert_eq!((again.min_free_disk_gb, again.floor), (Some(10.0), 10 * GB));
+
+    let v = view(put_min_free_disk(&f, r#"{"min_free_disk_gb":null}"#, None));
+    assert_eq!(
+        (v.min_free_disk_gb, v.floor),
+        (None, 40 * GB),
+        "the option again"
+    );
+    let (c, id) = submit(&f, sh(&f.root, "echo held"));
+    wait_for_jobs(&f, "the next job to be held at the option", || {
+        reason_of(&f, id).contains("builds need 40.0 GB")
+    });
+    drop(c);
+    let saved = std::fs::read_to_string(f.root.join("state").join(limits::FILE)).unwrap();
+    assert!(!saved.contains("min_free_disk_gb"), "{saved}");
+}
+
 /// The view a `PUT /api/evict-below` answers with.
 fn evict_view((status, text): (u16, String)) -> crate::evict::BelowView {
     assert_eq!(status, 200, "{text}");

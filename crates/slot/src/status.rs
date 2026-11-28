@@ -276,6 +276,31 @@ pub fn evict_below(
     serde_json::from_str(&answer).with_context(|| format!("{addr}: {path}"))
 }
 
+/// Reads the disk floors (`slot min-free-disk`), or first sets or forgets
+/// them.
+pub fn min_free_disk(
+    addr: &str,
+    floor: Option<crate::min_free_disk::Setting>,
+    light: Option<crate::min_free_disk::Setting>,
+) -> Result<crate::min_free_disk::View> {
+    let path = "/api/min-free-disk";
+    let answer = match crate::min_free_disk::Request::of(floor, light) {
+        None => request(addr, "GET", path, None),
+        Some(r) => {
+            let body = serde_json::to_string(&r)?;
+            request(addr, "PUT", path, Some(&body))
+        }
+    };
+    let answer = answer.map_err(|e| {
+        if e.to_string().contains(" 404") {
+            e.context("the daemon is older than this slot and has no run-time disk floor")
+        } else {
+            e
+        }
+    })?;
+    serde_json::from_str(&answer).with_context(|| format!("{addr}: {path}"))
+}
+
 /// `slot job-parallel`: the value in force.
 pub fn render_job_parallel(v: &JobParallelView) -> String {
     match v.job_parallel {
