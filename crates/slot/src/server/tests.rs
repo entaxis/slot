@@ -728,8 +728,8 @@ fn gpu_jobs_get_the_device_in_the_order_they_queued() {
         reason_of(&f, c) == format!("device gpu: in use by job {a}")
     });
     {
-        let g = f.server.inner.lock().unwrap();
-        let line: Vec<DeviceSeat<'_>> = device_seats(&g.active).filter(|s| s.id != a).collect();
+        let table = f.server.inner.lock().unwrap();
+        let line: Vec<DeviceSeat<'_>> = device_seats(&table.active).filter(|s| s.id != a).collect();
         assert_eq!(
             device_verdict(line.clone(), &devices, (Priority::Normal, b), &gpu),
             None,
