@@ -716,8 +716,11 @@ fn mirror_path(top: &Path, req: &Request, s: &Settings) -> String {
 }
 
 /// Copies every `--fetch` path back from `host`, where the job's tree is
-/// `mirror`, into the repository at `top`. Returns 0, or 1 after printing
-/// which path failed.
+/// `mirror`, into the repository at `top`. An entry that is there already
+/// takes the node's content and type: `--force` lets rsync remove a local
+/// directory that is not empty where the node has a file or a link. Local
+/// entries the node lacks stay. Returns 0, or 1 after printing which path
+/// failed.
 fn fetch(host: &str, top: &Path, mirror: &str, s: &Settings) -> i32 {
     let target_dir = JOB_TARGET.lock().map(|t| t.clone()).unwrap_or_default();
     let mut code = 0;
@@ -733,7 +736,7 @@ fn fetch(host: &str, top: &Path, mirror: &str, s: &Settings) -> i32 {
         let dst = top.join(path);
         let parent = dst.parent().unwrap_or(top);
         let st = Command::new("rsync")
-            .args(["-a", "--mkpath", "-e"])
+            .args(["-a", "--mkpath", "--force", "-e"])
             .arg(s.ssh.join(" "))
             .arg(format!("{host}:{src}"))
             .arg(format!("{}/", parent.display()))
@@ -1909,6 +1912,73 @@ mod tests {
         }
         let old = fetch_source("target/debug/ess", m, "").unwrap_err();
         assert!(old.contains("0.8.0"), "{old}");
+    }
+
+    /// `slot --fetch run` over a local `run/` from an earlier fetch: every
+    /// entry takes the node's content and type, a non-empty local directory
+    /// that is a link or a file on the node included (rsync refused those
+    /// with "cannot delete non-empty directory", exit 23).
+    #[test]
+    fn a_fetched_directory_replaces_local_entries_of_another_type() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let home = root.join("node");
+        let run = home.join("ws/abc/run");
+        std::fs::create_dir_all(run.join("2")).unwrap();
+        std::fs::create_dir_all(run.join("was-file")).unwrap();
+        std::fs::write(run.join("2/out"), "two").unwrap();
+        std::fs::write(run.join("was-file/x"), "dir now").unwrap();
+        std::fs::write(run.join("was-dir"), "file now").unwrap();
+        std::fs::write(run.join("same"), "new content").unwrap();
+        std::os::unix::fs::symlink("2", run.join("fresh")).unwrap();
+        let script = root.join("ssh.sh");
+        std::fs::write(
+            &script,
+            "home=$1; shift 2; cd \"$home\" || exit 1\nexec \"$@\"\n",
+        )
+        .unwrap();
+        let top = root.join("tree");
+        let local = top.join("run");
+        for d in ["fresh", "was-dir", "1"] {
+            std::fs::create_dir_all(local.join(d)).unwrap();
+            std::fs::write(local.join(d).join("old"), "old").unwrap();
+        }
+        std::fs::write(local.join("was-file"), "old").unwrap();
+        std::fs::write(local.join("same"), "old").unwrap();
+        let s = Settings {
+            ssh: vec![
+                "sh".into(),
+                script.display().to_string(),
+                home.display().to_string(),
+            ],
+            fetch: vec!["run".into()],
+            ..Settings::default()
+        };
+        assert_eq!(fetch("node", &top, "ws/abc", &s), 0);
+        assert_eq!(
+            std::fs::read_link(local.join("fresh")).unwrap(),
+            Path::new("2")
+        );
+        assert_eq!(
+            std::fs::read_to_string(local.join("fresh/out")).unwrap(),
+            "two"
+        );
+        assert_eq!(
+            std::fs::read_to_string(local.join("was-dir")).unwrap(),
+            "file now"
+        );
+        assert_eq!(
+            std::fs::read_to_string(local.join("was-file/x")).unwrap(),
+            "dir now"
+        );
+        assert_eq!(
+            std::fs::read_to_string(local.join("same")).unwrap(),
+            "new content"
+        );
+        assert!(
+            local.join("1/old").is_file(),
+            "a local entry the node lacks stays"
+        );
     }
 
     /// A fake daemon: for each script, accepts one connection, reads the

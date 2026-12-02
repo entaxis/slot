@@ -651,7 +651,9 @@ slot --fetch target/debug/mytool cargo build -p mytool
 `PATH` is relative to the repository root. A path under `target/` is read from the job's target
 directory on the server (the server sets `CARGO_TARGET_DIR` per workspace); any other path from
 the server's copy of the repository, for output a build writes into the source tree. Repeat
-`--fetch` for more paths. A failed copy prints `slot: fetch …` and makes the exit code 1. With no
+`--fetch` for more paths. A fetched directory takes the server's content over what is already
+here, an entry that changed from a directory to a file or a link (or back) included; local entries
+the server lacks stay. A failed copy prints `slot: fetch …` and makes the exit code 1. With no
 `SLOT_HOST`, or for a command `.slot.toml` keeps local, the output is already here and `--fetch`
 does nothing. Fetching from `target/` needs slot 0.8.0 or later on the server, which reports the
 target directory when the job starts.
@@ -904,6 +906,16 @@ word is the host, the words before it the ssh command) and `slot_path`, and
 its output and exit code reach the caller as before, `slot status` prints `spill: N jobs to
 <node>`, and the job's record in `GET /api/state` has `node` set to the node. The node's own
 row of the same job appears beside it, with the node's id and `from_node: true`.
+
+`slot cancel` reaches the jobs of the nodes too. With no id it lists the queued and running jobs,
+here and on the nodes, each with the call that cancels it. `slot cancel 12` cancels a local job,
+a handed one included: the daemon ends its client, the connection to the node closes and the node
+ends the job. `slot cancel 7089 --node build-1` cancels the job the node `build-1` gave the id
+7089, through `<ssh> <slot_path> cancel 7089` from the host configuration file (a step the
+node's `slot shell` admits); the node's daemon ends the job's process group. `slot cancel --tree
+<dir>` and `slot cancel --session [<id>]` cancel every job of a directory (and below it) or of an
+agent session, here and on the nodes; `--node <name>` keeps them to one node. A node's row of a
+handed job is cancelled through the handed job.
 
 ```toml
 spill_after_s = 0
