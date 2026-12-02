@@ -342,11 +342,12 @@ default; before 0.8.0 the command ran directly, outside the pool. If the connect
 the job runs, `slot` prints `slot: connection to daemon lost` and exits with 3; the daemon
 cancels the job.
 
-A slow link gets the same treatment. A sync whose rsync reads and writes no byte for
-`SLOT_SYNC_STALL` (default 60 s), or that runs longer than `SLOT_SYNC_LIMIT` (default 5 min), is
-killed with its ssh, with `(sync killed: no byte moved for 60 s)` or `(sync killed: ran over
-300 s)` in the line above. An rsync that someone else kills ends the same way. The job is never
-sent to the server after a sync that did not finish.
+A slow link gets the same treatment. A sync whose rsync, with the processes it started (its
+ssh, its receiver), reads and writes no byte for `SLOT_SYNC_STALL` (default 60 s), or that runs
+longer than `SLOT_SYNC_LIMIT` (default 5 min), is killed with its ssh, with
+`(sync killed: no byte moved for 60 s)` or `(sync killed: ran over 300 s)` in the line above. An
+rsync that someone else kills ends the same way. The job is never sent to the server after a sync
+that did not finish. A fetch and the return sync are watched the same way.
 
 ## When the server's daemon does not answer
 
