@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `slot cargo clean` (and `slot go clean`) runs here and is no job. In remote mode, and in node
+  mode through the `slot` wrapper, it went to the build node, cleaned the node's copy and left
+  the local `target/`, so freeing this machine's disk needed `SLOT_SHIM_OFF=1`. The client now
+  runs a command that only deletes build output directly and says so on stderr. A plain
+  `cargo clean` through the PATH shim already ran here.
+
 ## 0.47.0 — 2026-12-02
 
 - A large deletion in a tree whose other job runs on a build node no longer stops every new job

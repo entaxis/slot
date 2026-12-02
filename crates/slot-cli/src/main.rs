@@ -140,6 +140,13 @@ fn build(
     if local {
         return client::run_local(argv);
     }
+    if slot::runs_here::deletes_output_only(argv) {
+        eprintln!(
+            "slot: `{}` deletes build output: it runs here, not as a job",
+            argv.join(" ")
+        );
+        return client::run_local(argv);
+    }
     let mut s = Settings::from_env();
     s.here = here;
     s.fetch = fetch.to_vec();
