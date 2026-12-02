@@ -306,6 +306,11 @@ the unit. `check` names a running unit whose loaded definition or process enviro
 unit file's, one whose soft core limit is not 0, and a `slot-node` that runs another slot version
 than `SLOT_VERSION`.
 
+`slot-node.service` has `OOMPolicy=continue`: when the kernel kills a process of a job for
+memory, that job ends, and the daemon and the other jobs keep running. systemd's default
+(`stop`) stops the unit and ends every job on the node with 143. A drop-in with the same line,
+written by hand before, can be removed.
+
 `SLOT_TARGET` names which archive of the release is installed:
 `slot-<SLOT_VERSION>-x86_64-unknown-linux-gnu.tar.gz`, the default and the one a node has
 installed so far, or `slot-<SLOT_VERSION>-x86_64-unknown-linux-musl.tar.gz`, the static build,

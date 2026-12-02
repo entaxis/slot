@@ -189,6 +189,9 @@ if [ $st -eq 0 ] && grep -q '^0 drift$' "$W/out"; then ok "after one apply: 0 dr
 for u in slot-node.service sccache-node.service; do
   grep -qx 'LimitCORE=0:infinity' "$R/etc/systemd/system/$u" && [ "$(grep -c '^LimitCORE=' "$R/etc/systemd/system/$u")" -eq 1 ] && ok "$u: LimitCORE=0:infinity, soft 0 and hard unlimited" || bad "$u limits: $(grep '^Limit' "$R/etc/systemd/system/$u")"
 done
+# The kernel killing one process of a job for memory leaves the unit and every other job running:
+# with systemd's default OOMPolicy=stop it stops slot-node.service and every job ends with 143.
+grep -qx 'OOMPolicy=continue' "$R/etc/systemd/system/slot-node.service" && [ "$(grep -c '^OOMPolicy=' "$R/etc/systemd/system/slot-node.service")" -eq 1 ] && ok "slot-node.service: OOMPolicy=continue, an out-of-memory kill of a job's process does not stop the pool" || bad "slot-node.service OOMPolicy: '$(grep '^OOMPolicy=' "$R/etc/systemd/system/slot-node.service")'"
 # The CPU limit of the pool is set once slot-node runs.
 grep -qx 'slot cpu-limit 51.2 --pressure 20' "$R/.calls" && grep -qx 'changed: cpu-limit: a queued job is held from 51.2 busy CPUs and 20 % CPU pressure (slot cpu-limit 51.2 --pressure 20)' "$W/first-apply.out" && ok "64 CPUs: the first apply sets slot cpu-limit 51.2 --pressure 20" || bad "cpu-limit: $(grep cpu-limit "$R/.calls" "$W/first-apply.out")"
 # The run-time limit of the pool too: 10m, and 30m as the most a job names.

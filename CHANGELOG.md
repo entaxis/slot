@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A build node keeps running when the kernel kills a process of one job for memory: the unit
+  that `contrib/node/provision.sh` writes for `slot-node.service` has `OOMPolicy=continue`.
+  Before, systemd's default (`stop`) stopped the unit, and every job on the node ended with 143.
 - `slot min-free-disk [GB|default] [--light GB|default]` changes the disk floors on the running
   daemon, without a reload or a restart: the build floor replaces `--min-free-disk`, `--light`
   replaces `--min-free-disk-light`, 0 turns the hold off, `default` forgets them. Without

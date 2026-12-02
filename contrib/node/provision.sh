@@ -1030,6 +1030,8 @@ go_env() {
 # slot-node.service runs one step as root before each start (ExecStartPre with `+`; `-`: a step
 # that fails does not keep the pool down): the mode start-pre, which ends a drain (gap_step). Its
 # environment is emptied first: the unit's PATH begins with a directory of the build user.
+# OOMPolicy=continue: the kernel killing one process of a job for memory ends that job only;
+# systemd's default (stop) stops the unit and ends every job on the node with 143.
 gen_unit() {
   case $1 in
     slot-storage.service)
@@ -1062,6 +1064,7 @@ ExecStartPre=-+/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh $LIBEX
 ExecStart=$(serve_args)
 ExecReload=/bin/kill -HUP \$MAINPID
 KillMode=control-group
+OOMPolicy=continue
 LimitNOFILE=65536
 LimitCORE=0:infinity
 Restart=always
