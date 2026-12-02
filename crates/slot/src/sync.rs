@@ -64,6 +64,46 @@ pub const BY_CONTENT: [&str; 2] = ["--checksum", "--no-times"];
 /// How often a running sync is looked at.
 const POLL: Duration = Duration::from_millis(100);
 
+#[cfg(test)]
+thread_local! {
+    /// A test's rsync in place of the one on `PATH`, on its own thread.
+    pub(crate) static TEST_RSYNC: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The rsync of a tree's sync and its listing.
+fn rsync_command() -> Command {
+    #[cfg(test)]
+    if let Some(p) = TEST_RSYNC.with(|r| r.borrow().clone()) {
+        return Command::new(p);
+    }
+    Command::new("rsync")
+}
+
+/// Bytes `pid` and every process below it read so far (`rchar`), with
+/// those of each child it reaped; `None` when `pid` cannot be read.
+pub fn tree_read_bytes(pid: u32) -> Option<u64> {
+    let rchar = |p: u32| {
+        std::fs::read_to_string(format!("/proc/{p}/io"))
+            .ok()?
+            .lines()
+            .find_map(|l| l.strip_prefix("rchar:"))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    };
+    let mut total = rchar(pid)?;
+    let mut todo = children(pid);
+    let mut seen = 0;
+    while let Some(p) = todo.pop() {
+        seen += 1;
+        if seen > 256 {
+            break;
+        }
+        total += rchar(p).unwrap_or(0);
+        todo.extend(children(p));
+    }
+    Some(total)
+}
+
 /// Where a sync goes.
 #[derive(Debug, Clone, Copy)]
 pub struct Remote<'a> {
@@ -1039,7 +1079,7 @@ pub fn preflight(
     b: &Bounds,
     deadline: Instant,
 ) -> Result<(usize, Vec<String>)> {
-    let mut rsync = Command::new("rsync");
+    let mut rsync = rsync_command();
     rsync
         .args(["-a", "-8", "--list-only"])
         .args(filters)
@@ -1151,7 +1191,7 @@ pub fn sync(
     let sent = crate::return_sync::Sent::record(top, files);
     let key = mirror::repo_key(top);
     let siblings = ask_siblings(r, top, id, &key, b.stall.min(b.limit));
-    let mut rsync = Command::new("rsync");
+    let mut rsync = rsync_command();
     // `-a` keeps every symlink a link: a link that leaves the tree is never
     // sent as the file it points to.
     rsync
@@ -1836,5 +1876,174 @@ mod tests {
         )
         .unwrap();
         assert_eq!(st.code(), Some(3));
+    }
+
+    /// An rsync on this thread that adds what it and every process below
+    /// it read (`rchar` of `/proc/<pid>/io`, which takes in each child it
+    /// reaped) to the file it returns.
+    fn counted_rsync(dir: &Path) -> PathBuf {
+        let log = dir.join("read-bytes");
+        let script = dir.join("rsync-counted.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "rsync \"$@\"\nst=$?\nsed -n 's/^rchar: //p' /proc/$$/io >> '{}'\nexit $st\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let wrapper = dir.join("rsync-counted");
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\nexec sh '{}' \"$@\"\n", script.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &wrapper,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        TEST_RSYNC.with(|r| *r.borrow_mut() = Some(wrapper));
+        log
+    }
+
+    /// The bytes the counted rsync read since the last call, and clears it.
+    fn read_bytes(log: &Path) -> u64 {
+        let n = std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse::<u64>().ok())
+            .sum();
+        let _ = std::fs::remove_file(log);
+        n
+    }
+
+    /// A tree of 16 files of 256 KiB each (`a`, `b`, `sub/c`, `sub/d` and
+    /// 12 more), bytes no compression shrinks.
+    fn tree_of_4_mib(top: &Path) -> u64 {
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let more = (0..12).map(|i| format!("sub/more/{i}"));
+        let names = ["a", "b", "sub/c", "sub/d"].map(String::from);
+        for f in names.into_iter().chain(more) {
+            let bytes: Vec<u8> = (0..256 << 10)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
+            std::fs::create_dir_all(top.join(&f).parent().unwrap()).unwrap();
+            std::fs::write(top.join(&f), bytes).unwrap();
+        }
+        4 << 20
+    }
+
+    #[test]
+    fn a_second_sync_of_an_unchanged_tree_reads_no_file_contents() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let top = root.join("tree");
+        let size = tree_of_4_mib(&top);
+        let log = counted_rsync(&root);
+        let m = sync_to_node(&root, &top, None, &test_bounds());
+        let first = read_bytes(&log);
+        assert!(first >= size, "the first sync reads the tree: {first}");
+        assert_eq!(
+            std::fs::read(m.join("sub/d")).unwrap(),
+            std::fs::read(top.join("sub/d")).unwrap()
+        );
+        sync_to_node(&root, &top, None, &test_bounds());
+        let second = read_bytes(&log);
+        assert!(
+            second < 256 << 10,
+            "a repeat sync of an unchanged tree read {second} bytes; the tree has {size}"
+        );
+        // That sync was the dry run alone, which a node's `slot shell`
+        // admits as it admits a sync.
+        let line = std::fs::read_to_string(root.join("server-line")).unwrap();
+        let flags = line.split_whitespace().nth(2).unwrap_or_default();
+        assert!(
+            flags.split('.').next().is_some_and(|f| f.contains('n')),
+            "not the dry run: {line}"
+        );
+        let home = root.join("node");
+        let roots = crate::shell::Roots {
+            ws: &home.join("ws"),
+            cache: &home.join("cache"),
+            same_path: &[],
+            cargo_git_db: &home.join(crate::git_deps::NODE_DB),
+        };
+        assert!(
+            matches!(
+                crate::shell::plan(line.trim(), &home, &roots),
+                Ok(crate::shell::Plan::Rsync(_))
+            ),
+            "the node refuses the dry run: {line}"
+        );
+        // A file changed here at the same size and time goes, and only it
+        // is read.
+        let before = std::fs::metadata(top.join("a")).unwrap();
+        let mut a = std::fs::read(top.join("a")).unwrap();
+        a[7] ^= 0xff;
+        std::fs::write(top.join("a"), &a).unwrap();
+        let f = std::fs::File::options()
+            .write(true)
+            .open(top.join("a"))
+            .unwrap();
+        f.set_modified(before.modified().unwrap()).unwrap();
+        drop(f);
+        // One file goes from the server and one from here.
+        std::fs::remove_file(m.join("sub/c")).unwrap();
+        std::fs::remove_file(top.join("b")).unwrap();
+        sync_to_node(&root, &top, None, &test_bounds());
+        let third = read_bytes(&log);
+        assert_eq!(
+            std::fs::read(m.join("a")).unwrap(),
+            a,
+            "the change reached the node"
+        );
+        assert!(
+            m.join("sub/c").is_file(),
+            "a file the node lost is sent again"
+        );
+        assert!(
+            !m.join("b").exists(),
+            "a file deleted here is deleted there"
+        );
+        assert!(
+            third < size,
+            "a sync of two files read {third} bytes; the tree has {size}"
+        );
+        TEST_RSYNC.with(|r| *r.borrow_mut() = None);
+    }
+
+    #[test]
+    fn two_syncs_of_one_tree_at_once_read_it_once() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let top = root.join("tree");
+        let size = tree_of_4_mib(&top);
+        let logs: Vec<PathBuf> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..2)
+                .map(|i| {
+                    let (root, top) = (root.clone(), top.clone());
+                    s.spawn(move || {
+                        let dir = root.join(format!("counter-{i}"));
+                        std::fs::create_dir_all(&dir).unwrap();
+                        let log = counted_rsync(&dir);
+                        sync_to_node(&root, &top, None, &test_bounds());
+                        log
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let reads: Vec<u64> = logs.iter().map(|l| read_bytes(l)).collect();
+        // The one that waited finds the tree sent and reads no file.
+        assert!(
+            reads.iter().min().is_some_and(|&n| n < 256 << 10),
+            "two syncs of a tree of {size} bytes read {reads:?}: each read it"
+        );
     }
 }

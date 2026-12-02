@@ -6528,3 +6528,64 @@ fn a_queued_job_is_told_its_place_now_and_then() {
         "{notes:?}"
     );
 }
+
+/// Polls `f`'s state until `want` holds for a job of command `argv`, for at
+/// most 5 s; that job.
+fn wait_for_job(f: &Fixture, argv: &[&str], want: impl Fn(&Job) -> bool) -> Option<Job> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = f.server.state();
+        let hit = st
+            .active
+            .iter()
+            .chain(&st.done)
+            .find(|j| j.argv == argv && want(j))
+            .cloned();
+        if hit.is_some() || Instant::now() > deadline {
+            return hit;
+        }
+        // The poll interval of a bounded wait.
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A remote-mode client registers its job before it scans its tree: while
+/// the scan runs the job is listed as `syncing`, then as queued on the
+/// server, running, and ended with its code; one whose client goes away
+/// ends as cancelled.
+#[test]
+fn a_job_in_a_slow_scan_is_listed_as_syncing() {
+    let f = start(2);
+    let req = Request {
+        argv: vec!["cargo".into(), "test".into()],
+        repo: "tree".into(),
+        session: "s-1".into(),
+        ..Request::default()
+    };
+    let argv = ["cargo", "test"];
+    let t = crate::track::Tracker::start(&f.socket, &req, &f.root, "build-1", None);
+    let j = wait_for_job(&f, &argv, |j| j.phase == "syncing");
+    let j = j.expect("a job in its scan is not listed");
+    assert_eq!(
+        (j.state, j.direct, j.node.as_str(), j.repo.as_str()),
+        (JobState::Queued, true, "build-1", "tree")
+    );
+    assert_eq!(
+        f.server.nodes()[0].queued_jobs,
+        0,
+        "it waits for no slot here"
+    );
+    t.phase(&crate::track::queued_on("build-1"));
+    assert!(wait_for_job(&f, &argv, |j| j.phase == "queued on build-1").is_some());
+    t.started();
+    assert!(wait_for_job(&f, &argv, |j| j.state == JobState::Running).is_some());
+    t.ended(101);
+    let j = wait_for_job(&f, &argv, |j| j.state.ended()).expect("not ended");
+    assert_eq!((j.state, j.exit), (JobState::Failed, 101));
+    assert_eq!(f.server.state().active.len(), 0, "no job is left active");
+    let gone = crate::track::Tracker::start(&f.socket, &req, &f.root, "build-1", None);
+    assert!(wait_for_job(&f, &argv, |j| j.state == JobState::Queued).is_some());
+    drop(gone);
+    let j = wait_for_job(&f, &argv, |j| j.state == JobState::Cancelled).expect("not cancelled");
+    assert_eq!(j.cancel_reason, "its client ended while syncing");
+}

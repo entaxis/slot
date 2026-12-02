@@ -409,7 +409,12 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
                 .zip(sync::tree_jobs_dir())
                 .and_then(|(top, dir)| sync::TreeJob::register(&dir, top))
         };
+        // Shown on this machine's daemon from before the scan of the tree to
+        // the job's end (`track`).
+        let track =
+            crate::track::Tracker::start(&s.socket, &req, &cwd, host, crate::track::handed_job());
         let sent = remote(host, top.as_deref(), &cwd, &declared, &mut req, s).and_then(|files| {
+            track.phase(&crate::track::queued_on(host));
             sent_files = files;
             if let Some(top) = top.as_deref().filter(|_| s.return_sync && !s.warm) {
                 let tree = mirror_path(top, &req, s);
@@ -441,6 +446,7 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
                     talk_with(c, &req, collector.as_mut(), &mut || {
                         if tree_job.is_none() {
                             tree_job = register();
+                            track.started();
                         }
                     })
                 },
@@ -508,12 +514,15 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
                 };
                 let back_ms = came_back.then(|| millis(back.elapsed()));
                 record_phases(host, s, &req, argv, back_ms);
+                track.ended(code);
                 return code;
             }
             Err(e) => format!("{e:#}"),
         };
-        // The job did not run on the node: it names no tree there.
+        // The job did not run on the node: it names no tree there, and its
+        // row there ends.
         drop(tree_job);
+        drop(track);
         // A job the daemon handed to a node goes back to the daemon's queue.
         if std::env::var_os(crate::server::spill::SPILLED_ENV).is_some_and(|v| !v.is_empty()) {
             eprintln!("slot: remote build on {host} did not start ({why})");

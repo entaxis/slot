@@ -583,11 +583,33 @@ fn on_this_machine(j: &Job) -> bool {
     j.node.is_empty() || j.node == crate::types::LOCAL_NODE
 }
 
+/// What the client of a remote job does, for its line: the phase, the
+/// server a sync goes to and the bytes read so far.
+fn phase_text(j: &Job) -> String {
+    let mut s = j.phase.clone();
+    if j.phase == crate::track::SYNCING && !j.node.is_empty() {
+        s.push_str(" to ");
+        s.push_str(&j.node);
+    }
+    if let Some(b) = j.read_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(s, ", {:.1} MB read", b as f64 / 1e6);
+    }
+    s
+}
+
 fn line(j: &Job, now: i64) -> String {
     let (state, since) = match j.state {
         JobState::Queued => ("queued", j.enqueued_ms),
         _ => ("running", j.started_ms),
     };
+    // A remote job's client names what it does: `syncing`, `waiting`.
+    let state = j
+        .phase
+        .split([' ', ':'])
+        .next()
+        .filter(|w| !w.is_empty())
+        .unwrap_or(state);
     let mut cmd = j.argv.join(" ");
     if cmd.chars().count() > 60 {
         cmd = cmd.chars().take(59).collect::<String>() + "…";
@@ -634,6 +656,10 @@ fn line(j: &Job, now: i64) -> String {
             use std::fmt::Write as _;
             let _ = write!(s, ", holds {} of {}", j.collected, j.tokens);
         }
+    }
+    if !j.phase.is_empty() {
+        s.push_str("\n       ");
+        s.push_str(&phase_text(j));
     }
     // The daemon names a reason only while a remote node is configured.
     if on_this_machine(j) && !j.local_reason.is_empty() {
@@ -750,15 +776,17 @@ fn served_class(j: &Job) -> u8 {
 /// daemon handed it: its own jobs with a node, not the rows a node reports.
 fn spill_lines(s: &State) -> String {
     use std::fmt::Write as _;
-    let mut by: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    let mut by: std::collections::BTreeMap<(bool, &str), usize> = std::collections::BTreeMap::new();
     for j in &s.active {
         if !j.from_node && !on_this_machine(j) {
-            *by.entry(j.node.as_str()).or_default() += 1;
+            *by.entry((j.direct, j.node.as_str())).or_default() += 1;
         }
     }
     let mut out = String::new();
-    for (n, c) in by {
-        let _ = writeln!(out, "spill: {c} jobs to {n}");
+    for ((direct, n), c) in by {
+        // A job its client sent to a server itself is shown, not handed.
+        let what = if direct { "direct" } else { "spill" };
+        let _ = writeln!(out, "{what}: {c} jobs to {n}");
     }
     out
 }
@@ -896,6 +924,9 @@ mod tests {
             warm: false,
             cancel_reason: String::new(),
             sync_ignored: None,
+            phase: String::new(),
+            read_bytes: None,
+            direct: false,
         }
     }
 
@@ -1505,6 +1536,27 @@ mod tests {
             ..State::default()
         };
         assert_eq!(spill_lines(&s), "spill: 1 jobs to build-1d\n");
+    }
+
+    #[test]
+    fn a_remote_job_in_its_sync_shows_the_phase_and_what_it_read() {
+        let mut j = job(31, JobState::Queued, 0);
+        j.direct = true;
+        j.node = "build-1".into();
+        j.phase = "syncing".into();
+        j.read_bytes = Some(1_500_000);
+        let s = State {
+            active: vec![j],
+            ..State::default()
+        };
+        let out = render(&s);
+        assert!(out.contains("#31    syncing "), "{out}");
+        assert!(
+            out.contains("\n       syncing to build-1, 1.5 MB read"),
+            "{out}"
+        );
+        assert!(out.contains("direct: 1 jobs to build-1\n"), "{out}");
+        assert!(!out.contains("spill:"), "{out}");
     }
 
     #[test]

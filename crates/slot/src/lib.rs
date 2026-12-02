@@ -48,6 +48,7 @@ pub mod shell;
 pub mod status;
 pub mod sync;
 pub mod toolchain;
+pub mod track;
 pub mod types;
 pub mod usage;
 pub mod width;
