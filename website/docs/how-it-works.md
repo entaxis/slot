@@ -144,9 +144,9 @@ slot: job 3 waited 5s for a build slot, ran 0s
 
 Every job has a level: `urgent`, `high`, `normal` (the default) or `low`. Queued `urgent` jobs get
 free slots first, then `high`, `normal` and `low` ones; inside a level, jobs are admitted in the
-order they arrived. A `normal` or `low` job that has waited more than 30 minutes (a delay that
-`slot priority promote-after` changes, see below) counts as `high`, ahead of every `high` job that
-arrived after it, so no level waits forever. A running job is never stopped for a queued one.
+order they arrived. A queued job goes up a level for each 30 minutes it waits (see `promote-after`
+below), up to `high`: `low` becomes `normal`, then `high`, ahead of the jobs of that level that
+came after it. A running job is never stopped for a queued one.
 
 `urgent` is for repair work on the pool itself. When no slot is free, an `urgent` job starts at
 once on a slot the [headroom](headroom.md) holds back, instead of waiting for a running job to
@@ -167,13 +167,16 @@ slot priority list
 
 A pattern matches the repository name `slot status` shows. An exact name wins over a glob, a
 longer glob over a shorter one. The rule table starts empty, changes without a restart, re-ranks
-the queued jobs at once, and is kept in `priority.json` in the state directory. `GET` and `PUT`
-`/api/priority` read and change it (`{"pattern": "repo-a", "level": "high"}`; a `null` level
-removes the rule). `slot status` ends each queued line with the job's level, and `high (waited)`
-for a job raised because it waited; the web UI's queue has a `level` column. Both list the queue
-in the order it is served.
+the queued jobs at once, and is kept in `priority.json` in the state directory. On an endpoint
+with build nodes ([Remote builds](remote-builds.md)) a rule also goes to every node at once, and
+again at the next poll to a node that lacks it, so the jobs queued there are re-ranked too; a node
+whose `slot` predates this keeps its own rules. A rule set on a node itself stays there. `GET`
+and `PUT` `/api/priority` read and change it (`{"pattern": "repo-a", "level": "high"}`; a `null`
+level removes the rule). `slot status` ends each queued line with the job's level, and `(waited)`
+after the level of a job raised because it waited; the web UI's queue has a `level` column. Both
+list the queue in the order it is served.
 
-The delay before a waiting job counts as `high` starts as the daemon's option `slot serve
+The delay after which a waiting job goes up a level starts as the daemon's option `slot serve
 --promote-after` (seconds, 1800 by default; 0 never raises a job). Change it without a restart:
 
 ```sh
@@ -182,7 +185,7 @@ slot priority promote-after 0        # never raise a job for waiting
 slot priority promote-after default  # back to the daemon's --promote-after
 ```
 
-Each prints the delay now in force, such as `a job queued longer than 5m00s goes as high`. The
+Each prints the delay now in force, such as `a job queued longer than 5m00s goes up a level`. The
 new delay applies to the jobs already queued, within a second. It is kept in `priority.json`
 beside the rules and wins over `--promote-after` after a reload or a restart, until `default`
 removes it from the file. `slot priority list` and `GET /api/priority` (`promote_after_s`) show
@@ -197,7 +200,23 @@ collected takes them and starts. With 4 slots, one running job on 1 and a job qu
 three 1-slot jobs of its level that queue behind it start at once. A job of a lower level never
 starts while it waits. Once it has waited 5 minutes, no job that came after it starts before it: it
 keeps every slot that comes free until it has all it asked for. A later job of a higher level still
-goes first; after 30 minutes the waiting job is `high` itself.
+goes first; after 30 minutes the waiting job is a level higher itself.
+
+### Fair share per repository
+
+A slot bounds the jobs, not their CPUs: a job of kind `other` holds one slot and may use many
+CPUs. When the running jobs of one repository use its fair share of the host's CPUs or more (the
+CPUs over the repositories with a queued or running job) while a job of a repository under its
+share waits, that repository's queued jobs stand behind the other jobs of their level. A job of a
+higher level still goes first. With nobody else waiting a repository may use the whole host.
+`slot status` says so under such a job:
+
+```text
+       behind other repositories: bulk uses 31.8 CPUs, its fair share 10.7
+```
+
+and the job's `repo_cpus` and `repo_fair_cpus` in `/api/state` carry the two figures. The order is
+recomputed every second from what the running jobs use.
 
 Inside a level, a job that is predicted to run 5 seconds or less starts ahead of the others. The
 prediction is the 90th percentile of the last 20 runs of the same command in the same repository,

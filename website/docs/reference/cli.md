@@ -50,7 +50,7 @@ slot serve [OPTIONS]
 - `--min-free-disk-light`: The disk floor of a job whose last 5 runs of the same command in the same repository used no compile server and built into no target directory, GB; at most `--min-free-disk`, and no job starts below it. A first run waits at `--min-free-disk`. 0 lets such a job start on any free space. Default: the value of `--min-free-disk`. `slot min-free-disk --light` replaces it at run time
 - `--min-free-memory`: A job waits while available memory, less what jobs that started in the last 30 s still take, is below its expected peak (from earlier runs) plus this, GB; 0 turns it off. A job alone in the pool runs anyway (default `4`)
 - `--upgrade-hold`: After `systemctl --user reload slot`, the longest time no new job starts while jobs still run, seconds. Then jobs start again, and the next hold begins when the running jobs are expected to end within it (from earlier runs of the same command) or none runs. 0 never holds (default `60`)
-- `--promote-after`: A queued `normal` or `low` job that has waited longer than this is ordered as `high`, so no level waits forever; 0 never promotes. `slot priority promote-after` changes it at run time; a value set that way wins over this option until `slot priority promote-after default` removes it (default `1800`)
+- `--promote-after`: A queued `normal` or `low` job goes up one level for each time it has waited this long, up to `high`, so no level waits forever; 0 never promotes. `slot priority promote-after` changes it at run time; a value set that way wins over this option until `slot priority promote-after default` removes it (default `1800`)
 - `--pass-for`: A queued job may be passed by later jobs of its own level only until it has waited this long: by a job predicted to run 5 s or less, and by a job that fits in the slots a larger request collected and cannot use yet. From then on it starts before every job that came after it. A job of a lower level never passes it. 0: nobody passes; the queue is served by level, then arrival (default `300`)
 - `--cache-budget`: For remote clients: GB the target directories of synced workspaces may take together. Before a remote job starts, the least recently used target directories and their source copies are deleted while the total is over this, or while the disk has less than `--min-free-disk` free; a workspace with a queued or running job is kept. 0: no budget, only the disk floor evicts (default `0`)
 - `--seed-copy`: For remote clients: how the first job of a new worktree copies the target directory of another worktree of the same repository. `reflink`: only a reflink copy, none where the filesystem has no reflinks (a byte copy of a large target directory can take longer than the build it saves). `copy`: a reflink where the filesystem has them, else a byte copy. Never hard links (default `reflink`)
@@ -179,7 +179,7 @@ slot priority list [OPTIONS]
 
 #### `slot priority promote-after`
 
-Set how long a queued `normal` or `low` job waits before it is ordered as `high`, while the daemon runs
+Set how long a queued `normal` or `low` job waits before it goes up one level, while the daemon runs
 
 ```text
 slot priority promote-after [OPTIONS] <SECONDS>

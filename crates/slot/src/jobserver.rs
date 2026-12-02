@@ -323,7 +323,7 @@ impl WaiterState {
             (true, true) => 1,
             (true, false) => 2,
         };
-        (self.level, false, class, self.seq)
+        (self.level, self.place.behind, class, self.seq)
     }
 
     /// Where plain priority, then arrival would put the request.

@@ -161,10 +161,16 @@ pub fn level(
     if promote_after.is_zero() {
         return (set, false);
     }
-    if set > Priority::High && waited > promote_after {
-        return (Priority::High, true);
+    let mut now = set;
+    let mut delays = 1u32;
+    while now > Priority::High && waited > promote_after.saturating_mul(delays) {
+        now = match now {
+            Priority::Low => Priority::Normal,
+            _ => Priority::High,
+        };
+        delays += 1;
     }
-    (set, false)
+    (now, now != set)
 }
 
 /// A job predicted to run this long or less, ms, is short: inside its level
@@ -219,10 +225,6 @@ pub struct RepoShare {
 /// slot and use several CPUs would otherwise take the host while every
 /// other repository waits.
 pub fn over_share(jobs: &[JobUse<'_>], cpus: f64) -> BTreeMap<String, RepoShare> {
-    if jobs.len() < usize::MAX {
-        let _ = cpus;
-        return BTreeMap::new();
-    }
     let mut used: BTreeMap<&str, f64> = BTreeMap::new();
     let mut waiting: BTreeSet<&str> = BTreeSet::new();
     for j in jobs {

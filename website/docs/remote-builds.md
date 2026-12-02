@@ -970,7 +970,10 @@ symbolic link, and `-l`, `-L`, `-k`, `-K`, `-R`, `--copy-unsafe-links`, `--safe-
 [node poll](#show-the-server-in-the-web-view)) and the read-only `output` step (`slot output <id>
 [<from>]`: the kept output of one job from its chunk `<from>` on, read from `--http`) and the
 `forget` step (`slot forget <path>`: removes one mirror or same-path tree, [Remove a tree from a
-node](#remove-a-tree-from-a-node)). Anything else
+node](#remove-a-tree-from-a-node)) and the `priority-rule` step (`slot priority-rule <pattern>
+<level|unset>`: sets or removes one priority rule through `--http`, as the endpoint passes its
+rules on, [Priority](how-it-works.md#priority); a pattern of letters, digits, `._-+@/` and `*`).
+Anything else
 exits 126 with `slot shell: refused: …`. rsync options that name another file or program (`-e`,
 `--rsync-path`, `--log-file`, `--files-from`, `-T`, `--write-batch`) are refused, and
 `--copy-dest` is taken only as `../<id>`, a sibling mirror in the workspace root. Also refused:

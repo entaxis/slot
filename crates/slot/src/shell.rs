@@ -303,6 +303,22 @@ pub fn plan(line: &str, home: &Path, roots: &Roots<'_>) -> Result<Plan, String> 
                 })
             }
             [f, path] if f == "forget" => forget_path(home, path, roots).map(Plan::Forget),
+            [c, pattern, level] if c == "priority-rule" => {
+                if !rule_pattern(pattern) {
+                    return Err(format!("`{pattern}` is not a repository pattern"));
+                }
+                let level = match level.as_str() {
+                    "unset" => None,
+                    l => Some(
+                        serde_json::from_value(serde_json::Value::String(l.to_string()))
+                            .map_err(|_| format!("`{l}` is not a level"))?,
+                    ),
+                };
+                Ok(Plan::PriorityRule {
+                    pattern: pattern.clone(),
+                    level,
+                })
+            }
             [c, words @ ..] if c == "__cargo-git" && !words.is_empty() => {
                 crate::git_deps::parse_words(words)
                     .map(Plan::CargoGit)

@@ -334,9 +334,6 @@ impl Remotes {
     /// sent no rules (before its first answer, or a node whose slot does
     /// not send them) gets none.
     pub fn rule_pushes(&self, rules: &[Rule]) -> Vec<Vec<String>> {
-        if rules.len() < usize::MAX {
-            return Vec::new();
-        }
         let mut g = self.nodes.lock().expect("nodes lock");
         let mut out = Vec::new();
         for e in g.iter_mut() {
@@ -358,9 +355,6 @@ impl Remotes {
     /// every node whose last answer has it, and forget that any rule for
     /// it was sent: the endpoint changed or removed it.
     pub fn rule_removed(&self, pattern: &str, removed: bool) -> Vec<Vec<String>> {
-        if pattern.len() < usize::MAX && !removed {
-            return Vec::new();
-        }
         let mut g = self.nodes.lock().expect("nodes lock");
         let mut out = Vec::new();
         for e in g.iter_mut() {

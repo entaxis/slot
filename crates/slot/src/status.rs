@@ -634,6 +634,14 @@ fn line(j: &Job, now: i64) -> String {
             use std::fmt::Write as _;
             let _ = write!(s, ", holds {} of {}", j.collected, j.tokens);
         }
+        if let (Some(used), Some(fair)) = (j.repo_cpus, j.repo_fair_cpus) {
+            use std::fmt::Write as _;
+            let _ = write!(
+                s,
+                "\n       behind other repositories: {} uses {used:.1} CPUs, its fair share {fair:.1}",
+                j.repo
+            );
+        }
     }
     // The daemon names a reason only while a remote node is configured.
     if on_this_machine(j) && !j.local_reason.is_empty() {
