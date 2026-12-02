@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- A job keeps what held it in the queue (#187). Before, `wait_reason` was cleared when the job
+  started, so an ended job's record, the job log and `slot usage` could not say why it had
+  waited (such as several seconds under the CPU limit while slots were free). Every job now
+  carries `waits`: one entry per kind of reason (`host busy` for the CPU limit, `disk`,
+  `memory`, `target directory`, `share`) with the milliseconds it held in all and its last full
+  text, in `/api/state` (queued, running and ended jobs), `/api/events` and `jobs.jsonl`. A job
+  cancelled while held keeps the hold too, and a queued job's history goes with it across a
+  reload. `slot usage` prints a second table, `wait s by reason`, when something besides slots
+  held a job: the queue wait of all jobs and of each group split by reason, with `slots` for the
+  rest, so the split adds up to the wait; `--json` and `GET /api/usage` have it per row as
+  `wait_by_reason_s`.
+
 ## 0.48.0 — 2026-12-02
 
 - A job's workspace is one root or several, and every root is synced alike. `slot --root <path>`

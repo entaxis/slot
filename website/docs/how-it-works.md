@@ -730,9 +730,10 @@ do, and `warnings` when they switch the cache off or name an sccache server of i
 
 The record says where a job's time went: a cargo `test`, `nextest` or `bench` job's compile and
 test time (`compile_ms`, `test_ms`), a remote job's sync of its tree (`sync_ms`, `sync_bytes`)
-and copy of its products and fetches back (`back_ms`), and a remote cargo job's target directory
-on the node and what that held when the job queued (`node_target_dir`, `seeded_from`): see
-[Environment variables](reference/environment.md#recorded-phases-of-a-job).
+and copy of its products and fetches back (`back_ms`), a remote cargo job's target directory on
+the node and what that held when the job queued (`node_target_dir`, `seeded_from`), and what
+held any job in the queue besides slots (`waits`: each kind of reason with the time it held):
+see [Environment variables](reference/environment.md#recorded-phases-of-a-job).
 
 The daemon reads the log back at start, so the web UI shows recent jobs across restarts.
 
@@ -757,6 +758,11 @@ team-b                         189    26.2  23.6%   21.1  23.6%      60s
 - **CPU time** is the measured CPU of the group's jobs. It can be far below the slot time when
   jobs hold slots while they wait on something else (a cluster, a network call).
 - **wait p50** is the median queue wait of the group's jobs.
+- **wait s by reason**, a second table that `slot usage` prints when something besides slots held a
+  job: the queue wait in seconds of all jobs and of each group, split by what held the jobs
+  (`host busy` for the CPU limit, `disk`, `memory`, `target directory`, `share`) and `slots` for
+  the rest, longest first. The split adds up to the queue wait; `--json` has it as
+  `wait_by_reason_s`. A job logged before jobs carried `waits` counts all its wait as `slots`.
 
 `--by project` (default), `--by repo`, `--by session` or `--by node` (the build node a job ran
 on: `local` for this host's own); `--since 90m`, `24h` (default) or `7d`;

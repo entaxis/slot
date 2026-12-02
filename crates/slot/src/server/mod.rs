@@ -313,6 +313,9 @@ struct Live {
     cpu_wait: bool,
     /// When the job was first held for the host's CPUs, Unix ms.
     cpu_wait_since: Option<i64>,
+    /// The reason that holds it in the queue now, counted into
+    /// `job.waits` when it stops holding ([`crate::waits`]).
+    holding: Option<crate::waits::Holding>,
     /// How `slot cancel` stops the job.
     stop: Option<Stop>,
     /// The request, while queued: a handover queues it again.
@@ -1334,12 +1337,16 @@ impl Server {
                     self.pool.release(w.take());
                 }
                 if let Some(req) = l.req.clone() {
+                    // What held it so far goes with it; the next process
+                    // counts on from its own first look.
+                    crate::waits::count(&mut l.job, &mut l.holding, now_ms());
                     t.queued.push((
                         handover::Queued {
                             id: *id,
                             enqueued_ms: l.job.enqueued_ms,
                             req,
                             conn: None,
+                            waits: l.job.waits.clone(),
                         },
                         l.conn,
                     ));
@@ -1497,6 +1504,7 @@ impl Server {
                     recent: cpu_limit::Recent::default(),
                     cpu_wait: false,
                     cpu_wait_since: None,
+                    holding: None,
                     stop,
                     req: None,
                     waiter: None,
@@ -1538,7 +1546,7 @@ impl Server {
                 a.gone_rx.clone(),
                 Some(stop),
                 Some(a.id),
-                Some((q.id, q.enqueued_ms)),
+                Some((q.id, q.enqueued_ms, q.waits)),
             )
             .await;
         // A job answered before it reached `active` (a refused request).
@@ -1934,8 +1942,8 @@ impl Server {
         ))
     }
 
-    /// Queues, runs and supervises one job. `resume` keeps the id and queue
-    /// time of a job a handover passed on. `None` when a handover took the
+    /// Queues, runs and supervises one job. `resume` keeps the id, queue
+    /// time and wait history of a job a handover passed on. `None` when a handover took the
     /// job: the client is answered by the next process.
     async fn run_job(
         self: &Arc<Self>,
@@ -1944,7 +1952,7 @@ impl Server {
         gone: watch::Receiver<bool>,
         stop: Option<Stop>,
         conn: Option<u64>,
-        resume: Option<(i64, i64)>,
+        resume: Option<(i64, i64, Vec<crate::types::Wait>)>,
     ) -> Option<()> {
         if req.argv.is_empty() {
             return self.reply(&tx, 2, Some("slot: empty command".into()));
@@ -2034,7 +2042,7 @@ impl Server {
         let out = Arc::new(Ring::new(OUTPUT_KEEP));
         let (id, share) = {
             let mut g = self.inner.lock().expect("server lock");
-            let (id, enqueued_ms) = if let Some(r) = resume {
+            let (id, enqueued_ms, waits) = if let Some(r) = resume {
                 // A handover that took the table took this job from
                 // `resuming`: the next process runs it.
                 if g.handing_over {
@@ -2044,7 +2052,7 @@ impl Server {
                 r
             } else {
                 g.next_id += 1;
-                (g.next_id, now_ms())
+                (g.next_id, now_ms(), Vec::new())
             };
             let expect_rss = g.memory.expected(&req.repo, &shown, tc.name());
             let expect_cores = self.expected_cores(&g.memory, &req.repo, &shown);
@@ -2079,6 +2087,7 @@ impl Server {
                 compile_server_cpu_s: 0.0,
                 peak_rss: 0,
                 wait_reason: String::new(),
+                waits,
                 local_reason: spill::local_reason(&req, self.remotes.spills()),
                 target_dir: target_dir
                     .as_ref()
@@ -2133,6 +2142,7 @@ impl Server {
                     recent: cpu_limit::Recent::default(),
                     cpu_wait: false,
                     cpu_wait_since: None,
+                    holding: None,
                     stop,
                     req: Some(req.clone()),
                     waiter: None,
@@ -2381,7 +2391,7 @@ impl Server {
                         }
                         // By share the job waited in the queue with a
                         // reason; by slots it has none here.
-                        l.job.wait_reason.clear();
+                        crate::waits::clear(&mut l.job, &mut l.holding, now_ms());
                         if l.spillable && l.job.local_reason.is_empty() {
                             l.job.local_reason = spill::HERE_FIRST.into();
                         }
@@ -2939,12 +2949,16 @@ impl Server {
             let short = self.short_of(id, disks);
             let reason = short.as_ref().map(|(_, r)| r.clone()).unwrap_or_default();
             let cpu = short.as_ref().is_some_and(|(kind, _)| *kind == "cpu");
+            let wait_kind = match short.as_ref().map(|(kind, _)| *kind) {
+                Some("disk") => crate::waits::DISK,
+                Some("memory") => crate::waits::MEMORY,
+                _ => crate::waits::HOST_BUSY,
+            };
             let now = now_ms();
             let (changed, first_cpu) = {
                 let mut g = self.inner.lock().expect("server lock");
                 g.active.get_mut(&id).map_or((false, false), |l| {
-                    let c = l.job.wait_reason != reason;
-                    l.job.wait_reason.clone_from(&reason);
+                    let c = crate::waits::set(&mut l.job, &mut l.holding, wait_kind, &reason, now);
                     // Let through after a hold, it stays weighed until it
                     // claims its slots; held for something else, it is not.
                     l.cpu_wait = cpu || (l.cpu_wait && short.is_none());
@@ -3045,8 +3059,13 @@ impl Server {
             let changed = {
                 let mut g = self.inner.lock().expect("server lock");
                 g.active.get_mut(&id).is_some_and(|l| {
-                    let c = l.job.wait_reason != reason;
-                    l.job.wait_reason.clone_from(&reason);
+                    let c = crate::waits::set(
+                        &mut l.job,
+                        &mut l.holding,
+                        crate::waits::TARGET,
+                        &reason,
+                        now_ms(),
+                    );
                     // It waits outside the queue: the jobs held for the
                     // host's CPUs behind it do not wait for it.
                     l.cpu_wait &= wait.is_none();
@@ -3101,6 +3120,9 @@ impl Server {
             live.job.state = end.state;
             live.job.exit = end.code;
             live.job.ended_ms = now_ms();
+            // A job that ends while held keeps its reason and the time.
+            let at = live.job.ended_ms;
+            crate::waits::count(&mut live.job, &mut live.holding, at);
             if live.job.started_ms > 0 && crate::phases::runs_tests(&live.job.argv) {
                 (live.job.compile_ms, live.job.test_ms) = crate::phases::split(
                     live.job.started_ms,
@@ -4047,7 +4069,7 @@ impl Server {
                     // by slots.
                     let queued = l.waiter.is_some() && !l.job.wait_reason.is_empty();
                     if queued {
-                        l.job.wait_reason.clear();
+                        crate::waits::clear(&mut l.job, &mut l.holding, now);
                     }
                     // A job that started by share keeps its share: it is
                     // counted and charged by share until it ends.
@@ -4178,8 +4200,13 @@ impl Server {
                 &left,
                 &g.share_view,
             );
-            if l.job.wait_reason != reason {
-                l.job.wait_reason = reason;
+            if crate::waits::set(
+                &mut l.job,
+                &mut l.holding,
+                crate::waits::SHARE,
+                &reason,
+                now,
+            ) {
                 changed.push(*id);
             }
         }

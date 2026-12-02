@@ -403,7 +403,8 @@ impl Server {
                 l.job.state = JobState::Running;
                 l.job.node.clone_from(&t.name);
                 l.job.sync_ignored = Some(sync_ignored);
-                l.job.wait_reason.clear();
+                let at = l.job.started_ms;
+                crate::waits::clear(&mut l.job, &mut l.holding, at);
             }
             let _ = tx.send(Frame::Info {
                 msg: format!("slot: job {id} runs on node {}", t.name),
