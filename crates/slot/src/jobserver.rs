@@ -3,7 +3,8 @@
 //! cargo, rustc and make read and write the FIFO directly. The daemon takes
 //! tokens for jobs through one reader thread and serves the queue from the
 //! tokens at hand (`Pool::distribute`). The queue is ordered by
-//! [`Priority`], then inside a level by [`Place`], then by arrival (a
+//! [`Priority`], then inside a level by whether its repository uses its fair
+//! share of the CPUs ([`Place::behind`]), then by [`Place`], then by arrival (a
 //! request that left the queue and comes back keeps its arrival number:
 //! [`Pool::acquire_arrived`]).
 //!
@@ -214,6 +215,10 @@ pub struct Place {
     /// waited the bound: from then on no later request of its level or below
     /// starts before it.
     pub passable: bool,
+    /// Its repository uses its fair share of the CPUs or more while another
+    /// repository's job waits (`server::priority::over_share`): it stands
+    /// behind every request of its level that is not, passable or not.
+    pub behind: bool,
 }
 
 /// Admission by CPU share ([`Pool::set_shares`]): what the daemon computed
@@ -269,9 +274,16 @@ impl WaiterHandle {
 
     /// Where the request stands inside its level: 0 may no longer be
     /// passed, 1 short, 2 the other passable ones. The queue serves level,
-    /// then this, then arrival.
+    /// then the requests not behind their repository's share, then this,
+    /// then arrival.
     pub fn class(&self) -> u8 {
-        self.0.lock().expect("waiter lock").rank().1
+        self.0.lock().expect("waiter lock").rank().2
+    }
+
+    /// Whether the request stands behind the others of its level: its
+    /// repository uses its fair share or more ([`Place::behind`]).
+    pub fn behind(&self) -> bool {
+        self.0.lock().expect("waiter lock").place.behind
     }
 
     /// Whether the request was granted: it may start.
@@ -302,15 +314,16 @@ struct WaiterState {
 
 impl WaiterState {
     /// Where the request stands in the queue: level first; inside a level
-    /// the requests that may no longer be passed, then the short passable
-    /// ones, then the other passable ones; arrival last.
-    fn rank(&self) -> (Priority, u8, u64) {
+    /// the requests not behind their repository's share before those that
+    /// are; then the requests that may no longer be passed, then the short
+    /// passable ones, then the other passable ones; arrival last.
+    fn rank(&self) -> (Priority, bool, u8, u64) {
         let class = match (self.place.passable, self.place.short) {
             (false, _) => 0,
             (true, true) => 1,
             (true, false) => 2,
         };
-        (self.level, class, self.seq)
+        (self.level, self.place.behind, class, self.seq)
     }
 
     /// Where plain priority, then arrival would put the request.
@@ -702,7 +715,10 @@ impl Pool {
             let place = if st.place.passable {
                 place
             } else {
-                Place::default()
+                Place {
+                    behind: place.behind,
+                    ..Place::default()
+                }
             };
             if (st.level == level && st.place == place) || st.granted {
                 return;
@@ -1805,14 +1821,17 @@ mod tests {
     const PASS: Place = Place {
         short: false,
         passable: true,
+        behind: false,
     };
     const SHORT: Place = Place {
         short: true,
         passable: true,
+        behind: false,
     };
     const FIXED: Place = Place {
         short: false,
         passable: false,
+        behind: false,
     };
 
     /// A request for every slot that may still be passed keeps no token from
@@ -1942,6 +1961,35 @@ mod tests {
     /// With passing off a request predicted short waits its turn: priority,
     /// then arrival.
     #[tokio::test]
+    async fn a_request_behind_its_repositorys_share_is_served_after_its_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Pool::new(&dir.path().join("fifo"), 1).unwrap();
+        let mut a = p.acquire(1);
+        assert!(ready_within(&mut a, 1000).await);
+        a.take_held();
+        let behind = Place {
+            behind: true,
+            ..FIXED
+        };
+        let mut bulk = p.acquire_placed(1, Priority::Normal, 10, behind);
+        let mut web = p.acquire_placed(1, Priority::Normal, 11, FIXED);
+        let mut low = p.acquire_placed(1, Priority::Low, 12, FIXED);
+        assert!(bulk.handle().behind());
+        let mut ws = [("bulk", &mut bulk), ("web", &mut web), ("low", &mut low)];
+        assert_eq!(
+            next_ready(&p, &mut ws).await,
+            "web",
+            "the earlier one stands behind"
+        );
+        assert_eq!(
+            next_ready(&p, &mut ws).await,
+            "bulk",
+            "but not behind a lower level"
+        );
+        assert_eq!(next_ready(&p, &mut ws).await, "low");
+    }
+
+    #[tokio::test]
     async fn with_passing_off_a_short_request_waits_its_turn() {
         let dir = tempfile::tempdir().unwrap();
         let p = Pool::new(&dir.path().join("fifo"), 1).unwrap();
@@ -1951,6 +1999,7 @@ mod tests {
         let off = Place {
             short: true,
             passable: false,
+            behind: false,
         };
         let mut long = p.acquire_placed(1, Priority::Normal, 10, Place::default());
         let mut short = p.acquire_placed(1, Priority::Normal, 11, off);

@@ -288,8 +288,9 @@ pub struct ServeArgs {
     /// (from earlier runs of the same command) or none runs. 0 never holds.
     #[arg(long, default_value_t = 60, value_name = "SECONDS")]
     pub upgrade_hold: u64,
-    /// A queued `normal` or `low` job that has waited longer than this is
-    /// ordered as `high`, so no level waits forever; 0 never promotes.
+    /// A queued `normal` or `low` job goes up one level for each time it
+    /// has waited this long, up to `high`, so no level waits forever; 0
+    /// never promotes.
     /// `slot priority promote-after` changes it at run time; a value set
     /// that way wins over this option until `slot priority promote-after
     /// default` removes it.
@@ -555,8 +556,8 @@ pub enum PriorityCmd {
     Unset(PriorityUnsetArgs),
     /// List the rules.
     List(PriorityListArgs),
-    /// Set how long a queued `normal` or `low` job waits before it is
-    /// ordered as `high`, while the daemon runs.
+    /// Set how long a queued `normal` or `low` job waits before it goes up
+    /// one level, while the daemon runs.
     PromoteAfter(PriorityPromoteAfterArgs),
 }
 
