@@ -50,6 +50,7 @@ fn row(id: i64, req: &Request, t: &Track, now: i64) -> Job {
         compile_server_cpu_s: 0.0,
         peak_rss: 0,
         wait_reason: String::new(),
+        waits: Vec::new(),
         target_dir: String::new(),
         priority: req.priority.unwrap_or_default(),
         promoted: false,

@@ -103,6 +103,14 @@ pub struct Job {
     /// its target directory); empty otherwise.
     #[serde(default)]
     pub wait_reason: String,
+    /// What the job waited for besides slots before it started (or ended
+    /// without starting): one entry per kind of reason, in the order each
+    /// first held, with the time it held in all. The rest of its queue wait
+    /// (`started_ms - enqueued_ms`) was for slots. A queued job's current
+    /// reason is added when it stops holding. Absent when nothing else held
+    /// the job, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits: Vec<Wait>,
     /// Cargo target directory a local Rust job builds into; empty otherwise.
     #[serde(default)]
     pub target_dir: String,
@@ -293,6 +301,24 @@ pub struct Job {
     /// nothing of it. `node` is the server's ssh host.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub direct: bool,
+}
+
+/// The time a job waited for one kind of reason ([`Job::waits`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct Wait {
+    /// The kind of reason, a short key that stays the same while the text
+    /// changes: `host busy` (the CPU limit, `slot cpu-limit`), `disk`,
+    /// `memory`, `target directory` (another job builds in its target
+    /// directory) or `share` (admission by share).
+    #[serde(default)]
+    pub reason: String,
+    /// Milliseconds the reason held, summed over every time it held.
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub ms: u64,
+    /// The reason's last full text, as `wait_reason` showed it.
+    #[serde(default)]
+    pub text: String,
 }
 
 /// Id of the daemon's own machine as a node.
