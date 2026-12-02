@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- The `PreToolUse` hook refuses `cargo run` (and `cargo r`) outside the pool and names
+  `slot cargo build` with the same options followed by the binary, so no slot is held while the
+  program runs. It also refuses a cargo, go or ignite named by its path
+  (`~/.cargo/bin/cargo rustc --lib`) where the PATH shim is installed: such a call never passes
+  the shim, and the hook let it through. `contrib/slot-shim.test.sh` pins that the shim sends
+  `cargo rustc` and `cargo r` through slot.
+- The `slot:building` skill names `slot --fetch target/release/<bin> cargo build --release` for a
+  binary that runs here in remote mode, where it said `slot --local`, which left the build node
+  idle. It says that parallel agents need one worktree each (jobs of one tree share one target
+  directory on the node and run one after the other), and that `cargo run` and `cargo rustc`
+  compile too.
 - A `--fetch` of a large file over a slow link is no longer killed with "no byte moved for 60 s"
   while the file is still coming. The stall watch read the bytes of the rsync process alone; when
   rsync receives, its forked receiver and its ssh move the bytes and rsync itself waits. It now

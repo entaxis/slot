@@ -227,6 +227,8 @@ fn check_command(command: &Command, env: &Env, depth: usize) -> Verdict {
     }
     let args = &cmd[1..];
     let line = command.raw[i..].join(" ");
+    // A tool named by its path does not pass the PATH shim.
+    let by_path = cmd[0].contains('/');
     // `slot …` itself falls through to Allow.
     match prog {
         "bash" | "sh" | "zsh" | "dash" if depth < 3 => {
@@ -238,15 +240,16 @@ fn check_command(command: &Command, env: &Env, depth: usize) -> Verdict {
             }
         }
         "eval" if depth < 3 => check_script(&args.join(" "), env, depth + 1),
-        "cargo" if !env.cargo_shim => match cargo_sub(args) {
+        "cargo" if !env.cargo_shim || by_path => match cargo_sub(args) {
+            Some("run" | "r") => refuse_cargo_run(&command.raw[i..], args),
             Some(sub) if CARGO_BUILD.contains(&sub) => refuse(&line, None),
             _ => Verdict::Allow,
         },
-        "go" if !env.go_shim => match args.first().map(String::as_str) {
+        "go" if !env.go_shim || by_path => match args.first().map(String::as_str) {
             Some("build" | "test" | "vet" | "install") => refuse(&line, None),
             _ => Verdict::Allow,
         },
-        "ignite" if !env.ignite_shim => match first_word(args) {
+        "ignite" if !env.ignite_shim || by_path => match first_word(args) {
             Some("build" | "test" | "conformance") => refuse(&line, None),
             _ => Verdict::Allow,
         },
@@ -392,8 +395,13 @@ const CARGO_BUILD: &[&str] = &[
 
 /// cargo's subcommand: the first word that is not a global flag or its value.
 pub(crate) fn cargo_sub(args: &[String]) -> Option<&str> {
+    cargo_sub_at(args).map(|k| args[k].as_str())
+}
+
+/// The index in `args` of cargo's subcommand ([`cargo_sub`]).
+fn cargo_sub_at(args: &[String]) -> Option<usize> {
     let mut skip = false;
-    for a in args {
+    for (k, a) in args.iter().enumerate() {
         if skip {
             skip = false;
             continue;
@@ -401,7 +409,7 @@ pub(crate) fn cargo_sub(args: &[String]) -> Option<&str> {
         match a.as_str() {
             "--color" | "--config" | "-Z" | "-C" | "--manifest-path" => skip = true,
             s if s.starts_with('+') || s.starts_with('-') => {}
-            s => return Some(s),
+            _ => return Some(k),
         }
     }
     None
@@ -560,6 +568,31 @@ fn refuse(line: &str, add_flag: Option<&str>) -> Verdict {
         } else {
             ""
         }
+    ))
+}
+
+/// `cargo run`: build the same target through slot, then run the binary,
+/// so no slot is held while the program runs. `raw` is the command as
+/// written (`cargo` first), `args` its words after `cargo`; the program's
+/// own arguments after `--` are left out of the build.
+fn refuse_cargo_run(raw: &[String], args: &[String]) -> Verdict {
+    let sub = cargo_sub_at(args);
+    let mut build = vec![raw[0].as_str()];
+    for (k, w) in raw.iter().skip(1).enumerate() {
+        if args.get(k).is_some_and(|a| a == "--") {
+            break;
+        }
+        build.push(if Some(k) == sub { "build" } else { w });
+    }
+    let build = build.join(" ");
+    let line = raw.join(" ");
+    let short = if line.chars().count() > 60 {
+        line.chars().take(59).collect::<String>() + "…"
+    } else {
+        line
+    };
+    Verdict::Refuse(format!(
+        "slot: `{short}` compiles outside the shared build pool. Run `slot {build}`, then run the binary from target/ (`slot cargo run …` would hold a slot while the program runs)."
     ))
 }
 
@@ -907,7 +940,6 @@ mod tests {
             "cargo --version",
             "cargo fmt --all",
             "cargo metadata --format-version 1",
-            "cargo run -- --help",
             "go version",
             "go mod tidy",
             "go run ./cmd/x",
@@ -936,6 +968,54 @@ mod tests {
             "",
         ] {
             assert_eq!(verdict(cmd, &bare()), Verdict::Allow, "should allow: {cmd}");
+        }
+    }
+
+    /// `cargo run` and `cargo rustc` compile before anything else.
+    #[test]
+    fn refuses_cargo_run_and_rustc_outside_the_pool() {
+        for cmd in [
+            "cargo run -- --help",
+            "cargo run --release --bin x",
+            "cargo r -p x",
+            "cargo +nightly run --bin x -- serve",
+            "cargo rustc --release --lib -- -C target-cpu=native",
+        ] {
+            assert!(refused(cmd, &bare()), "should refuse: {cmd}");
+        }
+    }
+
+    /// The advice for `cargo run` builds the same target and runs the
+    /// binary afterwards, so no slot is held while the program runs.
+    #[test]
+    fn cargo_run_is_advised_as_a_build_and_then_the_binary() {
+        let Verdict::Refuse(m) = verdict("cargo run --release --bin x -- serve --port 1", &bare())
+        else {
+            panic!("allowed")
+        };
+        assert!(m.contains("`slot cargo build --release --bin x`"), "{m}");
+        assert!(m.contains("then run the binary"), "{m}");
+        let run = &m[m.find("Run `").unwrap()..];
+        assert!(
+            !run[..run.find(", then").unwrap()].contains("serve"),
+            "the program's arguments are not built: {m}"
+        );
+    }
+
+    /// A cargo, go or ignite named by its path does not pass the PATH shim:
+    /// refused even where the shim is installed.
+    #[test]
+    fn a_tool_named_by_its_path_skips_the_shim_and_is_refused() {
+        for cmd in [
+            "~/.cargo/bin/cargo rustc --release --lib",
+            "/usr/bin/cargo build",
+            "$HOME/.cargo/bin/cargo run --release --bin x",
+            "/usr/local/go/bin/go test ./...",
+        ] {
+            assert!(refused(cmd, &shimmed()), "should refuse: {cmd}");
+        }
+        for cmd in ["/usr/bin/cargo --version", "~/.cargo/bin/cargo fmt"] {
+            assert_eq!(verdict(cmd, &shimmed()), Verdict::Allow, "{cmd}");
         }
     }
 

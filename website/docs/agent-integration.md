@@ -149,7 +149,12 @@ command outside the pool and names the `slot` command to run instead, and `slot 
 - `zig build`, `zig test`, `zig build-exe|lib|obj`, also behind a repository's `zig.sh`;
 - `pytest` and `python -m pytest`;
 - maven and gradle goals that compile or test (`mvn package`, `./gradlew test`);
-- `ignite build|test|conformance` when the `ignite` shim is not installed.
+- `ignite build|test|conformance` when the `ignite` shim is not installed;
+- cargo subcommands that compile (`build`, `check`, `test`, `clippy`, `rustc`, `run` and the
+  like) and `go build|test|vet|install` when the shim is not installed, or when the command names
+  the tool by its path (`~/.cargo/bin/cargo build`), which the shim never sees. For `cargo run`
+  it names `slot cargo build` with the same options, then the binary, so no slot is held while
+  the program runs.
 
 It lets a command through when it watches, serves or only prints (`--watch`, `serve`, `dev`,
 `start`, `--version`). `docker build` and `helm template` are not refused:

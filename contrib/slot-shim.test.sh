@@ -30,6 +30,8 @@ check pool cargo build
 check pool cargo test --workspace
 check pool cargo nextest run
 check pool cargo run -p xtask
+check pool cargo r --release --bin x
+check pool cargo rustc --release --lib
 check pool cargo xtask render-bundle
 check pool cargo +1.99 run -p x
 check pool cargo --color never run
