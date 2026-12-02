@@ -17,6 +17,12 @@
   not cancelled a second time. Before, `slot cancel` took a local id only, and a node's job
   (`#7089 on build-1` in `slot status`) could be stopped only by killing its client.
 
+- `slot cargo clean` (and `slot go clean`) runs here and is no job. In remote mode, and in node
+  mode through the `slot` wrapper, it went to the build node, cleaned the node's copy and left
+  the local `target/`, so freeing this machine's disk needed `SLOT_SHIM_OFF=1`. The client now
+  runs a command that only deletes build output directly and says so on stderr. A plain
+  `cargo clean` through the PATH shim already ran here.
+
 ## 0.48.0 — 2026-12-02
 
 - A job's workspace is one root or several, and every root is synced alike. `slot --root <path>`

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use super::{Daemon, SLOT};
 
 mod allow_origins;
+mod clean;
 mod fresh;
 mod git_deps;
 mod go_products;

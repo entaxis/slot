@@ -58,8 +58,9 @@ width instead: the node's free cores at its start, split over the jobs started w
 `cargo run` and `cargo rustc` compile too. For `cargo run`, build with `slot cargo build --bin
 <bin>` and run `./target/debug/<bin>` yourself, so no slot is held while the program runs.
 
-Leave out commands that do not build: `git`, `cargo fmt`, `cargo metadata`, editors and
-rust-analyzer. When the command's own name is a slot subcommand (`serve`, `proxy`, `run`,
+Leave out commands that do not build: `git`, `cargo fmt`, `cargo metadata`, `cargo clean`,
+editors and rust-analyzer (`slot cargo clean` runs here too and cleans this machine's
+`target/`). When the command's own name is a slot subcommand (`serve`, `proxy`, `run`,
 `status`, `headroom`, `sessions`, `usage`, `priority`, `hook`), use `slot run <command…>`.
 
 The job's standard input is empty: an interactive command (a prompt, a REPL) does not work through
