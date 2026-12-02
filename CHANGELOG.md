@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.46.0 — 2026-12-02
+
 - A build node keeps running when the kernel kills a process of one job for memory: the unit
   that `contrib/node/provision.sh` writes for `slot-node.service` has `OOMPolicy=continue`.
   Before, systemd's default (`stop`) stopped the unit, and every job on the node ended with 143.

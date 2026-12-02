@@ -113,7 +113,7 @@
         },
         {
           "title": "Waits for disk and memory",
-          "description": "A job queues while its filesystem has under 25 GB free or memory would run short, and slot status says why.",
+          "description": "A job queues while its filesystem has under 25 GB free or memory would run short, and slot status says why. slot min-free-disk changes the floor without a restart.",
           "status": "shipped",
           "href": "/docs/how-it-works#waiting-for-disk-and-memory"
         },
