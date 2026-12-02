@@ -1668,6 +1668,10 @@ impl Server {
         let Ok(req) = serde_json::from_str::<Request>(&line) else {
             return;
         };
+        if req.track.is_some() {
+            drop(wr);
+            return self.track(req, rd, cred.and_then(|c| c.pid())).await;
+        }
         let short = match (req.cancel, req.amend) {
             (Some(id), _) => Some(self.cancel(id, uid).await),
             (None, Some(a)) => Some(self.amend(a)),

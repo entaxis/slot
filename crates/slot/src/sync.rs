@@ -48,7 +48,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
-use crate::{mirror, same_path};
+use crate::{manifest, mirror, same_path};
 
 /// Default stall window: a sync that moves no byte for this long is killed.
 pub const DEFAULT_STALL: Duration = Duration::from_secs(60);
@@ -78,30 +78,6 @@ fn rsync_command() -> Command {
         return Command::new(p);
     }
     Command::new("rsync")
-}
-
-/// Bytes `pid` and every process below it read so far (`rchar`), with
-/// those of each child it reaped; `None` when `pid` cannot be read.
-pub fn tree_read_bytes(pid: u32) -> Option<u64> {
-    let rchar = |p: u32| {
-        std::fs::read_to_string(format!("/proc/{p}/io"))
-            .ok()?
-            .lines()
-            .find_map(|l| l.strip_prefix("rchar:"))
-            .and_then(|v| v.trim().parse::<u64>().ok())
-    };
-    let mut total = rchar(pid)?;
-    let mut todo = children(pid);
-    let mut seen = 0;
-    while let Some(p) = todo.pop() {
-        seen += 1;
-        if seen > 256 {
-            break;
-        }
-        total += rchar(p).unwrap_or(0);
-        todo.extend(children(p));
-    }
-    Some(total)
 }
 
 /// Where a sync goes.
@@ -347,14 +323,20 @@ pub fn keep_rules(top: &Path, sent: &[String]) -> (Vec<String>, Vec<String>, usi
 /// argument list of one process. The workspace lock of the sync keeps the
 /// file its own. No rules, no file and no argument.
 fn keep_filter(list: Option<&Path>, rules: &[String]) -> Result<Vec<String>> {
+    merge_filter(list, "keep", rules)
+}
+
+/// The rsync arguments that read the rules `rules` from the file
+/// `<list>.<suffix>`, beside the sent list `list` ([`keep_filter`]).
+fn merge_filter(list: Option<&Path>, suffix: &str, rules: &[String]) -> Result<Vec<String>> {
     if rules.is_empty() {
         return Ok(Vec::new());
     }
     let Some(list) = list else {
-        bail!("no runtime directory for the filter file of the kept files");
+        bail!("no runtime directory for the filter file of the sync");
     };
     let mut file = list.as_os_str().to_owned();
-    file.push(".keep");
+    file.push(format!(".{suffix}"));
     let file = std::path::PathBuf::from(file);
     let mut body = String::new();
     for r in rules {
@@ -562,6 +544,9 @@ pub struct Synced {
     /// The regular files the sync sent, each with its size and time here
     /// when it was listed: the return sync deletes only such a copy.
     pub sent: crate::return_sync::Sent,
+    /// With the manifest of the last sync ([`manifest`]): the files that
+    /// went by content, of the files listed. `None`: every file did.
+    pub by_content: Option<(usize, usize)>,
 }
 
 /// What the checkout held when it was synced, as git sees it.
@@ -653,8 +638,14 @@ impl Synced {
             1 => ", 1 symlink leaves the tree (sent as a link)".to_string(),
             n => format!(", {n} symlinks leave the tree (sent as links)"),
         };
+        let read = match self.by_content {
+            Some((n, of)) => {
+                format!(", {n} of {of} files read (the others unchanged since the last sync)")
+            }
+            None => String::new(),
+        };
         format!(
-            "slot: synced to {host} in {:.1} s, {bytes}{sib}{waited}{links}, {}",
+            "slot: synced to {host} in {:.1} s, {bytes}{sib}{waited}{links}{read}, {}",
             self.elapsed.as_secs_f64(),
             self.sources.words()
         )
@@ -749,6 +740,30 @@ fn tree_io_bytes(pid: u32) -> Option<u64> {
             break;
         }
         total += io_bytes(p).unwrap_or(0);
+        todo.extend(children(p));
+    }
+    Some(total)
+}
+
+/// Bytes `pid` and every process below it read so far (`rchar`), with
+/// those of each child it reaped; `None` when `pid` cannot be read.
+pub fn tree_read_bytes(pid: u32) -> Option<u64> {
+    let rchar = |p: u32| {
+        std::fs::read_to_string(format!("/proc/{p}/io"))
+            .ok()?
+            .lines()
+            .find_map(|l| l.strip_prefix("rchar:"))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    };
+    let mut total = rchar(pid)?;
+    let mut todo = children(pid);
+    let mut seen = 0;
+    while let Some(p) = todo.pop() {
+        seen += 1;
+        if seen > 256 {
+            break;
+        }
+        total += rchar(p).unwrap_or(0);
         todo.extend(children(p));
     }
     Some(total)
@@ -1185,49 +1200,126 @@ pub fn sync(
         }
         None => (Vec::new(), Vec::new()),
     };
-    let listed = files.clone();
     // Stamped before rsync reads them: a file changed after this reads as
     // changed here, never as the copy that was sent.
+    let stamps = manifest::Stamps::of(top, &files);
+    let listed = files.clone();
     let sent = crate::return_sync::Sent::record(top, files);
     let key = mirror::repo_key(top);
     let siblings = ask_siblings(r, top, id, &key, b.stall.min(b.limit));
-    let mut rsync = rsync_command();
-    // `-a` keeps every symlink a link: a link that leaves the tree is never
-    // sent as the file it points to.
-    rsync
-        .arg("-a")
-        .args(BY_CONTENT)
-        .args(["--delete", "--mkpath"])
-        .args(upload_args(b))
-        .args(&ahead)
-        .args(&filters)
-        .args(&after);
-    if let Some(sibs) = &siblings {
-        rsync.arg("--stats");
-        for s in sibs {
-            if let Some(d) = r.copy_dest(s) {
-                rsync.arg(format!("--copy-dest={d}"));
+    let dest = format!("{}:{}/", r.host, r.dest(top, id));
+    let kept_at = list.as_deref().map(manifest::path_of);
+    // The files that changed, by the manifest of the last sync and a dry
+    // run that reads no file ([`manifest`]); `None`: every file goes by
+    // content.
+    let pick = match manifest::read(kept_at.as_deref(), &dest) {
+        Some(kept) => dry_run(top, &dest, r, b, [&ahead, &filters, &after], deadline)
+            .ok()
+            .and_then(|dry| manifest::dry_items(&dry))
+            .and_then(|items| manifest::pick(&stamps, &kept, &items)),
+        None => None,
+    };
+    // The sync itself; `picked`: the filter of a [`manifest::Pick`], which
+    // sends and deletes only what it names.
+    let run = |picked: Option<&[String]>, deadline: Instant| {
+        let mut rsync = rsync_command();
+        // `-a` keeps every symlink a link: a link that leaves the tree is
+        // never sent as the file it points to.
+        rsync
+            .arg("-a")
+            .args(BY_CONTENT)
+            .args(["--delete", "--mkpath"])
+            .args(upload_args(b))
+            .args(&ahead)
+            .args(picked.unwrap_or_default())
+            .args(&filters)
+            .args(&after);
+        if picked.is_some() {
+            rsync.args(manifest::AFTER);
+        }
+        if let Some(sibs) = &siblings {
+            rsync.arg("--stats");
+            for s in sibs {
+                if let Some(d) = r.copy_dest(s) {
+                    rsync.arg(format!("--copy-dest={d}"));
+                }
             }
         }
-    }
-    rsync
-        .arg("-e")
-        .arg(r.ssh.join(" "))
-        .arg(format!("{}/", top.display()))
-        .arg(format!("{}:{}/", r.host, r.dest(top, id)));
-    let (slot, deadline) = take_upload_slot(b, upload_slots_dir().as_deref(), deadline)?;
-    let out = run_watched(&mut rsync, b, deadline)?;
-    drop(slot);
+        rsync
+            .arg("-e")
+            .arg(r.ssh.join(" "))
+            .arg(format!("{}/", top.display()))
+            .arg(&dest);
+        run_watched(&mut rsync, b, deadline)
+    };
+    let (bytes, by_content) = match &pick {
+        Some(p) if p.is_empty() => (siblings.as_ref().map(|_| 0), Some((0, stamps.len()))),
+        _ => {
+            let picked = match &pick {
+                Some(p) => Some(merge_filter(
+                    list.as_deref(),
+                    "pick",
+                    &manifest::rules(p, literal_pattern),
+                )?),
+                None => None,
+            };
+            let (slot, deadline) = take_upload_slot(b, upload_slots_dir().as_deref(), deadline)?;
+            let (out, by_content) = match (&pick, picked) {
+                (Some(p), Some(picked)) => match run(Some(&picked), deadline) {
+                    Ok(out) => (out, Some((p.send.len(), stamps.len()))),
+                    Err(e) => {
+                        eprintln!(
+                            "slot: sync of the {} changed files failed ({e:#}); every file goes by content",
+                            p.send.len()
+                        );
+                        manifest::forget(kept_at.as_deref());
+                        (run(None, deadline)?, None)
+                    }
+                },
+                _ => (run(None, deadline)?, None),
+            };
+            drop(slot);
+            (
+                siblings.as_ref().and_then(|_| stats_bytes_sent(&out)),
+                by_content,
+            )
+        }
+    };
     write_sent(list.as_deref(), &listed);
+    manifest::write(kept_at.as_deref(), &dest, &stamps);
     Ok(Synced {
-        bytes: siblings.as_ref().and_then(|_| stats_bytes_sent(&out)),
+        bytes,
         elapsed: t0.elapsed(),
         siblings: siblings.map_or(0, |s| s.len()),
         waited: t0.duration_since(asked),
         sources,
         outside_links,
         sent,
+        by_content,
     })
+}
+
+/// The dry run of a sync of `top` to `dest` with the filters `filters`, in
+/// their order: the same rsync without `--checksum`, so no file is read on
+/// either side, which names what it would send, of which size, and what it
+/// would delete (`-i`).
+fn dry_run(
+    top: &Path,
+    dest: &str,
+    r: &Remote<'_>,
+    b: &Bounds,
+    filters: [&[String]; 3],
+    deadline: Instant,
+) -> Result<String> {
+    let mut rsync = rsync_command();
+    rsync
+        .args(["-a", "-n", "-i", "-8", "--no-times", "--delete", "--mkpath"])
+        .args(filters.iter().flat_map(|f| f.iter()))
+        .arg("-e")
+        .arg(r.ssh.join(" "))
+        .arg(format!("{}/", top.display()))
+        .arg(dest);
+    run_watched(&mut rsync, b, deadline).context("dry run of the sync")
 }
 
 #[cfg(test)]
@@ -1368,6 +1460,7 @@ mod tests {
             },
             outside_links: 0,
             sent: crate::return_sync::Sent::default(),
+            by_content: None,
         };
         assert_eq!(
             s.line("node"),
@@ -1409,6 +1502,17 @@ mod tests {
             ),
             "{}",
             nogit.line("node")
+        );
+        let picked = Synced {
+            by_content: Some((2, 900)),
+            ..s.clone()
+        };
+        assert!(
+            picked.line("node").contains(
+                ", 2 of 900 files read (the others unchanged since the last sync), at 1a2b3c4"
+            ),
+            "{}",
+            picked.line("node")
         );
         let old = Synced {
             bytes: None,
@@ -1786,98 +1890,6 @@ mod tests {
         assert!(m.join("a").is_file());
     }
 
-    #[test]
-    fn a_job_names_its_tree_while_it_runs_and_not_after() {
-        let t = tempfile::tempdir().unwrap();
-        let jobs = t.path().join("jobs");
-        let top = Path::new("/w/tree");
-        let me = std::process::id();
-        let held = TreeJob::register(&jobs, top).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(jobs.join(me.to_string())).unwrap(),
-            "/w/tree\n"
-        );
-        assert_eq!(other_tree_job(&jobs, top, me), None, "its own entry");
-        assert_eq!(other_tree_job(&jobs, top, 1), Some(me));
-        drop(held);
-        assert!(!jobs.join(me.to_string()).exists());
-    }
-
-    #[test]
-    fn an_upload_waits_for_one_of_its_slots() {
-        let t = tempfile::tempdir().unwrap();
-        let d = t.path();
-        let soon = || Instant::now() + Duration::from_millis(300);
-        let a = upload_slot(Some(d), 2, soon()).unwrap();
-        let b = upload_slot(Some(d), 2, soon()).unwrap();
-        let t0 = Instant::now();
-        let third = upload_slot(Some(d), 2, soon());
-        assert!(third.is_err(), "a third upload ran beside two");
-        assert!(t0.elapsed() >= Duration::from_millis(300), "it waited");
-        drop(a);
-        assert!(upload_slot(Some(d), 2, soon()).is_ok());
-        drop(b);
-        // No slots: no wait.
-        let _x = upload_slot(Some(d), 0, Instant::now()).unwrap();
-        let _y = upload_slot(Some(d), 0, Instant::now()).unwrap();
-        let _z = upload_slot(None, 3, Instant::now()).unwrap();
-    }
-
-    #[test]
-    fn the_upload_cap_is_a_setting_with_a_default() {
-        let b = Bounds::default();
-        assert_eq!((b.bwlimit, b.upload_slots), (2000, 3));
-        assert!(!b.send_ignored, "ignored files stay here unless asked");
-        assert_eq!(upload_args(&b), ["--bwlimit=2000", "--compress"]);
-        let off = Bounds { bwlimit: 0, ..b };
-        assert_eq!(upload_args(&off), Vec::<String>::new());
-        assert_eq!(count_of(None, 2000), 2000);
-        assert_eq!(count_of(Some(" 500 "), 2000), 500);
-        assert_eq!(count_of(Some("0"), 3), 0);
-        assert_eq!(count_of(Some("lots"), 3), 3);
-    }
-
-    #[test]
-    fn a_tree_of_a_same_path_job_gets_the_build_directory_list() {
-        let t = tempfile::tempdir().unwrap();
-        let top = t.path();
-        write(&top.join("c/Cargo.toml"), "");
-        let e = same_path::Extra {
-            path: top.to_path_buf(),
-            kind: same_path::Kind::Tree,
-        };
-        let ignored = Bounds {
-            send_ignored: true,
-            ..test_bounds()
-        };
-        let f = extra_filters(&e, &ignored);
-        assert!(f.contains(&"--exclude=/c/target".to_string()), "{f:?}");
-        assert!(f.contains(&"--exclude=/target".to_string()), "{f:?}");
-        assert!(!f.iter().any(|x| x.contains(".gitignore")), "{f:?}");
-        let f = extra_filters(&e, &test_bounds());
-        assert!(f.contains(&"--exclude=/c/target".to_string()), "{f:?}");
-        assert!(f.contains(&GITIGNORE_FILTER.to_string()), "{f:?}");
-        let g = same_path::Extra {
-            path: top.to_path_buf(),
-            kind: same_path::Kind::Git,
-        };
-        assert_eq!(extra_filters(&g, &test_bounds()), ["--exclude=*.lock"]);
-    }
-
-    #[test]
-    fn a_process_that_ends_in_time_gives_its_status() {
-        let mut c = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
-        let t0 = Instant::now();
-        let st = watch(
-            &mut c,
-            Some(Duration::from_secs(5)),
-            t0 + Duration::from_secs(5),
-            Duration::from_secs(5),
-        )
-        .unwrap();
-        assert_eq!(st.code(), Some(3));
-    }
-
     /// An rsync on this thread that adds what it and every process below
     /// it read (`rchar` of `/proc/<pid>/io`, which takes in each child it
     /// reaped) to the file it returns.
@@ -2045,5 +2057,97 @@ mod tests {
             reads.iter().min().is_some_and(|&n| n < 256 << 10),
             "two syncs of a tree of {size} bytes read {reads:?}: each read it"
         );
+    }
+
+    #[test]
+    fn a_job_names_its_tree_while_it_runs_and_not_after() {
+        let t = tempfile::tempdir().unwrap();
+        let jobs = t.path().join("jobs");
+        let top = Path::new("/w/tree");
+        let me = std::process::id();
+        let held = TreeJob::register(&jobs, top).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(jobs.join(me.to_string())).unwrap(),
+            "/w/tree\n"
+        );
+        assert_eq!(other_tree_job(&jobs, top, me), None, "its own entry");
+        assert_eq!(other_tree_job(&jobs, top, 1), Some(me));
+        drop(held);
+        assert!(!jobs.join(me.to_string()).exists());
+    }
+
+    #[test]
+    fn an_upload_waits_for_one_of_its_slots() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        let soon = || Instant::now() + Duration::from_millis(300);
+        let a = upload_slot(Some(d), 2, soon()).unwrap();
+        let b = upload_slot(Some(d), 2, soon()).unwrap();
+        let t0 = Instant::now();
+        let third = upload_slot(Some(d), 2, soon());
+        assert!(third.is_err(), "a third upload ran beside two");
+        assert!(t0.elapsed() >= Duration::from_millis(300), "it waited");
+        drop(a);
+        assert!(upload_slot(Some(d), 2, soon()).is_ok());
+        drop(b);
+        // No slots: no wait.
+        let _x = upload_slot(Some(d), 0, Instant::now()).unwrap();
+        let _y = upload_slot(Some(d), 0, Instant::now()).unwrap();
+        let _z = upload_slot(None, 3, Instant::now()).unwrap();
+    }
+
+    #[test]
+    fn the_upload_cap_is_a_setting_with_a_default() {
+        let b = Bounds::default();
+        assert_eq!((b.bwlimit, b.upload_slots), (2000, 3));
+        assert!(!b.send_ignored, "ignored files stay here unless asked");
+        assert_eq!(upload_args(&b), ["--bwlimit=2000", "--compress"]);
+        let off = Bounds { bwlimit: 0, ..b };
+        assert_eq!(upload_args(&off), Vec::<String>::new());
+        assert_eq!(count_of(None, 2000), 2000);
+        assert_eq!(count_of(Some(" 500 "), 2000), 500);
+        assert_eq!(count_of(Some("0"), 3), 0);
+        assert_eq!(count_of(Some("lots"), 3), 3);
+    }
+
+    #[test]
+    fn a_tree_of_a_same_path_job_gets_the_build_directory_list() {
+        let t = tempfile::tempdir().unwrap();
+        let top = t.path();
+        write(&top.join("c/Cargo.toml"), "");
+        let e = same_path::Extra {
+            path: top.to_path_buf(),
+            kind: same_path::Kind::Tree,
+        };
+        let ignored = Bounds {
+            send_ignored: true,
+            ..test_bounds()
+        };
+        let f = extra_filters(&e, &ignored);
+        assert!(f.contains(&"--exclude=/c/target".to_string()), "{f:?}");
+        assert!(f.contains(&"--exclude=/target".to_string()), "{f:?}");
+        assert!(!f.iter().any(|x| x.contains(".gitignore")), "{f:?}");
+        let f = extra_filters(&e, &test_bounds());
+        assert!(f.contains(&"--exclude=/c/target".to_string()), "{f:?}");
+        assert!(f.contains(&GITIGNORE_FILTER.to_string()), "{f:?}");
+        let g = same_path::Extra {
+            path: top.to_path_buf(),
+            kind: same_path::Kind::Git,
+        };
+        assert_eq!(extra_filters(&g, &test_bounds()), ["--exclude=*.lock"]);
+    }
+
+    #[test]
+    fn a_process_that_ends_in_time_gives_its_status() {
+        let mut c = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
+        let t0 = Instant::now();
+        let st = watch(
+            &mut c,
+            Some(Duration::from_secs(5)),
+            t0 + Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(st.code(), Some(3));
     }
 }

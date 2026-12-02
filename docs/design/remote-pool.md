@@ -439,6 +439,19 @@ page cache, and 2.6 to 30 s by content on a workstation at load 75 on 20 cores (
 a local directory, 8 runs each); the stall watch below counts the reads, so a long checksum pass
 is not taken for a stall.
 
+A repeat sync pays that cost only for what changed (`manifest.rs`). After a sync the client
+keeps, beside the mirror's sent-files list, each listed file's size, modification time, inode and
+change time (`<list>.stamps`, for that server and mirror only). The next sync runs the push as a
+dry run first (`-n -i`: rsync compares names and sizes and reads no file; the server's `slot
+shell` admits the `--log-format=%i` that `-i` sends) and passes only the files whose stamp
+changed here, plus the ones the dry run names as new or of another size on the server, with its
+deletions, as `R`/`S` rules of a merge filter file ahead of the tree's own filters, then `S */`,
+`H *`, `P *`. A change at the same size and time moves the change time, which no call sets back,
+so it is picked. Over 2,000 picked files, a failed dry run or a failed picked pass: the full push,
+and the manifest is dropped. Not seen: a file changed on the server at the same size while the
+return sync is off. The tests `a_second_sync_of_an_unchanged_tree_reads_no_file_contents` and
+`two_syncs_of_one_tree_at_once_read_it_once` count the bytes rsync reads on both sides.
+
 Each sync also prints `slot: synced to <host> in <s> s, <n> bytes sent[, <k> sibling mirrors as
 base], at <commit> + <n> changed files`, the bytes from rsync's `--stats`, the commit from `git
 rev-parse --short HEAD`, the changed files as the lines of `git status --porcelain` (tracked

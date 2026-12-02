@@ -281,7 +281,25 @@ cancel_reason?: string,
  * `spill_sync_ignored`). Absent for a job that ran here and from an
  * older daemon.
  */
-sync_ignored?: boolean, };
+sync_ignored?: boolean, 
+/**
+ * A remote job before it runs on its node, as its client reports it
+ * ([`crate::proto::Track`]): `syncing` while the client scans and
+ * sends the tree, `queued on <host>` once it sent the job. Empty for
+ * any other job, once the job runs, and from an older daemon or
+ * client.
+ */
+phase?: string, 
+/**
+ * With `phase` `syncing`: bytes the client and its rsync read so far.
+ */
+read_bytes?: number, 
+/**
+ * A job whose client sent it to a build server itself (`SLOT_HOST`):
+ * this daemon shows it from before the sync to its end and runs
+ * nothing of it. `node` is the server's ssh host.
+ */
+direct?: boolean, };
 
 export type Unit = { 
 /**

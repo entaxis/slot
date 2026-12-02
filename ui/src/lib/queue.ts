@@ -49,11 +49,31 @@ export function waitsFor(j: Job): 'disk space' | 'memory' | 'the CPU limit' | 'a
   return j.wait_reason.includes('filesystem') ? 'disk space' : 'memory';
 }
 
+/** The phase a remote job's client names before the job runs on its server. */
+const SYNCING = 'syncing';
+
+/**
+ * What the client of a remote job does before the job runs there: "syncing to build-1, 1.5 MB read",
+ * "queued on build-1"; empty for any other job.
+ */
+export function phaseText(j: Job): string {
+  if (!j.phase) return '';
+  const to = j.phase === SYNCING && j.node ? ` to ${j.node}` : '';
+  const read = j.read_bytes === undefined ? '' : `, ${(j.read_bytes / 1e6).toFixed(1)} MB read`;
+  return `${j.phase}${to}${read}`;
+}
+
+/** The first word of a remote job's phase (`syncing`, `queued`, `waiting`), for its state cell; empty without one. */
+export function phaseWord(j: Job): string {
+  return (j.phase ?? '').split(/[ :]/)[0];
+}
+
 /**
  * The daemon's reason as a line of text: "waits for disk space: free space … is below 25 GB",
  * "waits for its target directory: in use by job 12"; empty for a job that waits for a slot.
  */
 export function waitReasonText(j: Job): string {
+  if (j.phase) return phaseText(j);
   if (!j.wait_reason) return '';
   if (j.wait_reason.startsWith(TARGET)) return `waits for its target directory: ${j.wait_reason.slice(TARGET.length)}`;
   return `waits for ${waitsFor(j)}: ${j.wait_reason}`;
