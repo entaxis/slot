@@ -266,13 +266,18 @@ slot admission [OPTIONS] [shares|slots]
 
 ### `slot cancel`
 
-Cancel a queued or running job you submitted; a running job's processes get SIGTERM, then SIGKILL after 5 s
+Cancel a queued or running job you submitted, here or on a build node, or list the jobs to cancel; a running job's processes get SIGTERM, then SIGKILL after 5 s
 
 ```text
-slot cancel [OPTIONS] <ID>
+slot cancel [OPTIONS] [ID]
 ```
 
-- `<ID>`: Job id, as `slot status` shows it (`#12` or `12`)
+- `<ID>`: Job id, as `slot status` shows it (`#12` or `12`); a node's job with `--node`. Without an id, `--tree` or `--session`: list the queued and running jobs, here and on the nodes, each with the call that cancels it
+- `--node`: The build node that runs the job: the id is the one that node gave it (`slot status` shows `#7089 on <node>`), and the node ends it. With `--tree` or `--session`, or to list: only that node's jobs (`local` for this machine's)
+- `--tree`: Cancel every queued or running job whose directory is this one or lies below it, here and on the nodes
+- `--session`: Cancel every queued or running job of this agent session, here and on the nodes; without a value, the session of this shell (`CLAUDE_CODE_SESSION_ID`)
+- `--http`: The daemon's web address, for the jobs it and its nodes run (env `SLOT_HTTP`, default `127.0.0.1:7411`)
+- `--cluster-file`: The host configuration file, for the ssh line of a node (env `SLOT_CLUSTER_FILE`)
 
 ### `slot warm`
 

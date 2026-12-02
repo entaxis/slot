@@ -583,7 +583,7 @@ fn on_this_machine(j: &Job) -> bool {
     j.node.is_empty() || j.node == crate::types::LOCAL_NODE
 }
 
-fn line(j: &Job, now: i64) -> String {
+pub(crate) fn line(j: &Job, now: i64) -> String {
     let (state, since) = match j.state {
         JobState::Queued => ("queued", j.enqueued_ms),
         _ => ("running", j.started_ms),

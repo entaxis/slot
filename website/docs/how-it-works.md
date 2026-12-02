@@ -216,7 +216,8 @@ job was moved ahead (`ahead`).
 
 When the client goes away (Ctrl-C, a killed agent, a closed ssh connection), the daemon cancels
 the job: it kills the job's process group and returns the job's slots. `slot cancel <id>` does the
-same from another shell. Only the user who submitted the job may cancel it: the daemon compares
+same from another shell. `slot cancel --node <name> <id>` cancels a job a build node runs on that
+node, whose daemon kills the job's process group. Only the user who submitted the job may cancel it: the daemon compares
 the user id of the two socket connections (`SO_PEERCRED`).
 
 After a normal exit the daemon does not kill the process group. An sccache server that the job
