@@ -55,6 +55,9 @@ only when a suite needs a specific value; yours is kept. A job that runs on a bu
 width instead: the node's free cores at its start, split over the jobs started with it, also as
 `SLOT_WIDTH` for a Playwright or Vitest config; a lower count you set is raised to it there.
 
+`cargo run` and `cargo rustc` compile too. For `cargo run`, build with `slot cargo build --bin
+<bin>` and run `./target/debug/<bin>` yourself, so no slot is held while the program runs.
+
 Leave out commands that do not build: `git`, `cargo fmt`, `cargo metadata`, editors and
 rust-analyzer. When the command's own name is a slot subcommand (`serve`, `proxy`, `run`,
 `status`, `headroom`, `sessions`, `usage`, `priority`, `hook`), use `slot run <command…>`.
@@ -155,7 +158,12 @@ ones. If the server cannot be reached, the command runs locally and `slot` says 
   `SLOT_ENV` (comma separated) reach the server. Credentials never do; do not add them to
   `SLOT_ENV`.
 - Build output stays on the server: `slot cargo build` leaves no binary in the local `target/`.
-  Build a binary you will run here with `slot --local`.
+  For a binary you will run here, build it on the server and copy it back with `--fetch`:
+  `slot --fetch target/release/<bin> cargo build --release --bin <bin>`, then run
+  `./target/release/<bin>`. Do not build it with `slot --local`: that leaves the server idle.
+- Jobs from one tree share one target directory on the server and run one after the other, and
+  `--fetch` writes every job's output to the same path in that tree: parallel agents need one
+  worktree each.
 - Tests that need docker, a database, a kind cluster or a port on this machine fail on the server;
   run those with `slot --local`.
 
