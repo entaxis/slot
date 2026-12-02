@@ -604,9 +604,9 @@ const DB_SHORT: &str = "rt";
 const DB_LONG: &[&str] = &["--server", "--mkpath"];
 
 /// Whether a copy into the database entry `entry` with these options may
-/// run: only [`DB_SHORT`] and [`DB_LONG`], and neither the entry nor the
-/// database, `git/` or the cargo home above it is a symbolic
-/// link.
+/// run: only [`DB_SHORT`] and [`DB_LONG`], and below the cargo home,
+/// resolved once (it may be a link), neither the entry nor the database
+/// nor `git/` is a symbolic link.
 fn db_copy(entry: &Path, shorts: &str, longs: &[String]) -> Result<(), String> {
     if let Some(c) = shorts.chars().find(|c| !DB_SHORT.contains(*c)) {
         return Err(format!(
@@ -618,10 +618,22 @@ fn db_copy(entry: &Path, shorts: &str, longs: &[String]) -> Result<(), String> {
             "rsync option `{l}` is not allowed into the cargo git database"
         ));
     }
-    // The entry, the database, `git/` and the cargo home: a link at any of
-    // them would send the copy elsewhere.
-    for p in entry.ancestors().take(4) {
-        if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+    // The cargo home is resolved once: a node keeps it on its instance
+    // store behind a link. Below it, the entry, the database and `git/`: a
+    // link at any of them would send the copy elsewhere.
+    let Some(cargo_home) = entry.ancestors().nth(3) else {
+        return Err(format!(
+            "`{}` is not in a cargo git database",
+            entry.display()
+        ));
+    };
+    let below = entry.strip_prefix(cargo_home).map_err(|e| e.to_string())?;
+    let mut p = cargo_home
+        .canonicalize()
+        .unwrap_or_else(|_| cargo_home.to_path_buf());
+    for c in below.components() {
+        p.push(c);
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(format!("`{}` is a symbolic link", p.display()));
         }
     }
@@ -718,11 +730,11 @@ mod tests {
         );
     }
 
-    /// A symbolic link at the database, at `git/` or at the cargo home
-    /// would send the copy outside the database: refused.
+    /// A symbolic link at the database or at `git/` would send the copy
+    /// outside the database: refused.
     #[test]
     fn a_link_above_the_database_entry_is_refused() {
-        for linked in [".cargo/git/db", ".cargo/git", ".cargo"] {
+        for linked in [".cargo/git/db", ".cargo/git"] {
             let t = tempfile::tempdir().unwrap();
             let home = t.path().canonicalize().unwrap();
             let elsewhere = home.join("elsewhere");
@@ -747,6 +759,52 @@ mod tests {
             );
         }
     }
+
+    /// A cargo home that is itself a symbolic link to a real directory (a
+    /// node puts it on its instance store) is resolved once: the copy into
+    /// its database is admitted, and a link below it is still refused.
+    #[test]
+    fn a_cargo_home_that_is_a_link_is_resolved_and_links_below_it_are_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap();
+        let store = home.join("store/cargo");
+        std::fs::create_dir_all(store.join("git/db")).unwrap();
+        std::os::unix::fs::symlink(&store, home.join(".cargo")).unwrap();
+        let db = home.join(".cargo/git/db");
+        let roots = Roots {
+            ws: &home.join("ws"),
+            cache: &home.join("cache"),
+            same_path: &[],
+            cargo_git_db: &db,
+        };
+        let l = "rsync --server -rte.iLsfxCIvu --mkpath . .cargo/git/db/dep-00ff00ff00ff00ff/";
+        let got = plan(l, &home, &roots);
+        assert!(matches!(got, Ok(Plan::Rsync(_))), "{got:?}");
+
+        std::fs::create_dir_all(home.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(
+            home.join("elsewhere"),
+            store.join("git/db/dep-11ee11ee11ee11ee"),
+        )
+        .unwrap();
+        let entry = "rsync --server -rte.iLsfxCIvu . .cargo/git/db/dep-11ee11ee11ee11ee/";
+        let got = plan(entry, &home, &roots);
+        assert!(
+            got.as_ref()
+                .is_err_and(|e| e.contains("is a symbolic link")),
+            "an entry that is a link below a linked cargo home: {got:?}"
+        );
+
+        std::fs::rename(store.join("git/db"), home.join("elsewhere/db")).unwrap();
+        std::os::unix::fs::symlink(home.join("elsewhere/db"), store.join("git/db")).unwrap();
+        let got = plan(l, &home, &roots);
+        assert!(
+            got.as_ref()
+                .is_err_and(|e| e.contains("is a symbolic link")),
+            "a database that is a link below a linked cargo home: {got:?}"
+        );
+    }
+
     #[test]
     fn a_copy_into_the_cargo_git_database_takes_only_the_clients_flags() {
         let t = tempfile::tempdir().unwrap();

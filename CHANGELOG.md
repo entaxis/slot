@@ -5,6 +5,11 @@
 - A build node keeps running when the kernel kills a process of one job for memory: the unit
   that `contrib/node/provision.sh` writes for `slot-node.service` has `OOMPolicy=continue`.
   Before, systemd's default (`stop`) stopped the unit, and every job on the node ended with 143.
+- A build node whose cargo home is a symbolic link (a provisioned node keeps it on the instance
+  store) takes a job's git dependencies again. `slot shell` refused the copy into the cargo git
+  database when the cargo home was a link ("`<home>/.cargo` is a symbolic link", then "git
+  dependencies not copied"). It now resolves the cargo home once and refuses a link only below
+  it: at the entry, the database or `git/`.
 - `slot min-free-disk [GB|default] [--light GB|default]` changes the disk floors on the running
   daemon, without a reload or a restart: the build floor replaces `--min-free-disk`, `--light`
   replaces `--min-free-disk-light`, 0 turns the hold off, `default` forgets them. Without
