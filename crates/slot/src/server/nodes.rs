@@ -767,6 +767,22 @@ mod tests {
         assert_eq!(r.rows()[0].gone_reason, None);
     }
 
+    /// A node whose daemon drains is listed as draining, not Ready, and
+    /// gets no job handed; the next answer of its new daemon makes it
+    /// Ready again.
+    #[test]
+    fn a_draining_node_is_listed_as_draining_and_takes_no_job() {
+        let r = remotes(FILE);
+        let mut drains = answer(vec![job(7, JobState::Running)], vec![]);
+        drains.node.as_mut().unwrap()["state"] = "Draining".into();
+        r.record("build-1", Ok(drains), 10, "endpoint");
+        assert_eq!(r.rows()[0].state, NodeState::Draining);
+        assert_eq!(r.take(10), None, "no job to a node that drains");
+        r.record("build-1", Ok(answer(vec![], vec![])), 20, "endpoint");
+        assert_eq!(r.rows()[0].state, NodeState::Ready);
+        assert!(r.take(20).is_some());
+    }
+
     /// A missed poll and the Gone line name the time the poll took, the
     /// time the last answer took and the poll timeout, so a slow link is
     /// told apart from a node that is down.

@@ -234,6 +234,7 @@ fn the_local_node_counts_jobs_slots_and_sizes() {
         },
         ended: &Tally::default(),
         now: 1_763_899_200_000,
+        draining: false,
     });
     assert_eq!((n.slots_in_use, n.running_jobs, n.queued_jobs), (5, 2, 1));
     assert_eq!((n.memory_gib, n.disk_gib), (32, 1800));
@@ -269,12 +270,43 @@ fn the_local_node_reports_boot_poweroff_and_the_whole_host() {
         },
         ended: &tally,
         now: 1_763_899_200_000,
+        draining: false,
     });
     assert_eq!(n.cpu_busy_milli, Some(0));
     assert_eq!(n.host_cpu_milli, Some(4123));
     assert_eq!(n.load1, Some(5.31));
     assert_eq!(n.booted_at.as_deref(), Some("2025-11-23T11:00:00Z"));
     assert_eq!(n.poweroff_at.as_deref(), Some("2025-11-24T00:00:00Z"));
+}
+
+/// A daemon that drains says so in its own node row, the row an endpoint
+/// reads from its node.
+#[test]
+fn a_draining_daemon_is_a_draining_node() {
+    let tally = Tally::default();
+    let facts = |draining| LocalFacts {
+        cluster: "host",
+        cpus: 20,
+        slots: 16,
+        memory: 32 << 30,
+        available: 20 << 30,
+        disk_total: 1800 << 30,
+        disk_free: 604 << 30,
+        joined_ms: 1_763_899_200_000,
+        cpu_busy: 0.0,
+        jobs: &[],
+        host: HostFacts {
+            booted_ms: None,
+            poweroff_ms: None,
+            busy: 0.0,
+            load1: None,
+        },
+        ended: &tally,
+        now: 1_763_899_200_000,
+        draining,
+    };
+    assert_eq!(local_node(&facts(false)).state, NodeState::Ready);
+    assert_eq!(local_node(&facts(true)).state, NodeState::Draining);
 }
 
 /// A job-log line of a finished job, `ended_ms` and `exit` given.

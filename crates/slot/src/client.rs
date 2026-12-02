@@ -450,6 +450,13 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
                         }
                     })
                 },
+                &mut |waits| {
+                    if waits {
+                        track.phase(crate::track::NODE_DRAINING);
+                    } else {
+                        track.phase(&crate::track::queued_on(host));
+                    }
+                },
                 &mut std::io::stderr(),
             )
         });
@@ -1553,12 +1560,14 @@ fn exit_status(ssh: &Mutex<Child>) -> Option<i32> {
 /// the wait, and the job did not start. Not sent again: a job whose
 /// process had started, one whose client got a signal, and one whose ssh
 /// failed by itself ([`SSH_FAILED`]): the server was not reached, which is
-/// not a daemon that restarts.
+/// not a daemon that restarts. `waiting` is told when the job starts to
+/// wait (`true`) and each time it is sent again (`false`).
 fn send_waiting(
     host: &str,
     w: NodeWait,
     mut connect: impl FnMut(bool) -> Result<Conn>,
     mut talk: impl FnMut(Conn) -> Ended,
+    waiting: &mut dyn FnMut(bool),
     err: &mut dyn Write,
 ) -> Result<Ended> {
     let t0 = Instant::now();
@@ -2340,18 +2349,27 @@ mod tests {
     /// Sends [`request`] to `node` as a job of host `node-1`; returns how
     /// it ended and what the caller read on stderr.
     fn sent_to(node: &mut Node, w: NodeWait) -> (Result<Ended, String>, String) {
+        let (ended, err, _) = sent_to_told(node, w);
+        (ended, err)
+    }
+
+    /// [`sent_to`], with what the client was told of its wait, in order.
+    fn sent_to_told(node: &mut Node, w: NodeWait) -> (Result<Ended, String>, String, Vec<bool>) {
         let mut err = Vec::new();
+        let mut told = Vec::new();
         let req = request();
         let ended = send_waiting(
             "node-1",
             w,
             |again| Ok(node.connect(again)),
             |c| talk(c, &req),
+            &mut |waits| told.push(waits),
             &mut err,
         );
         (
             ended.map_err(|e| format!("{e:#}")),
             String::from_utf8(err).unwrap(),
+            told,
         )
     }
 
@@ -2405,6 +2423,25 @@ mod tests {
             t0.elapsed() >= Duration::from_millis(60),
             "a poll between two sends"
         );
+    }
+
+    /// The job's row says it waits for a node that drains while it waits,
+    /// and `queued on` again each time it is sent; a job sent once is
+    /// told nothing.
+    #[test]
+    fn a_job_waiting_for_a_draining_node_is_told_so() {
+        let mut node = Node::new(vec![
+            Answer::Frames(vec![], Some(3)),
+            Answer::Frames(vec![], Some(3)),
+            Answer::Frames(vec![started(), Frame::Exit { code: 0 }], Some(0)),
+        ]);
+        let (ended, _, told) = sent_to_told(&mut node, node_wait(10_000));
+        assert_eq!(ended, Ok(Ended::Exit(0)));
+        assert_eq!(told, [true, false, true, false]);
+
+        let mut node = Node::new(vec![Answer::Frames(vec![started()], Some(0))]);
+        let (_, _, told) = sent_to_told(&mut node, node_wait(10_000));
+        assert_eq!(told, Vec::<bool>::new());
     }
 
     #[test]
