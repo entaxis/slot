@@ -49,6 +49,12 @@
   and then reads nothing. The sync line says `, 3 of 41200 files read (the others unchanged
   since the last sync)`. A server's `slot shell` now admits the dry run's `--log-format=%i`; a
   server that predates it refuses the dry run, and every file goes by content as before.
+- A job that waits for a node whose daemon drains is shown as `queued on <host>` with
+  `waiting: node draining` in `slot status`, the live view and its queue heading of the
+  workstation; in `/api/state` its `wait_reason` is `node draining` until it is sent again, and
+  its `waits` count the time under `node draining`, as `slot usage` does. The node is listed as `Draining` in `slot nodes list` and the live view of
+  its endpoint, not `Ready`, and is handed no job: a draining daemon now says so in its own node
+  row, and the endpoint keeps that state from its answer.
 - A job keeps what held it in the queue (#187). Before, `wait_reason` was cleared when the job
   started, so an ended job's record, the job log and `slot usage` could not say why it had
   waited (such as several seconds under the CPU limit while slots were free). Every job now
@@ -74,7 +80,6 @@
   a node is cancelled here, which ends its client and so the node's job; the node's row of it is
   not cancelled a second time. Before, `slot cancel` took a local id only, and a node's job
   (`#7089 on build-1` in `slot status`) could be stopped only by killing its client.
-
 - `slot cargo clean` (and `slot go clean`) runs here and is no job. In remote mode, and in node
   mode through the `slot` wrapper, it went to the build node, cleaned the node's copy and left
   the local `target/`, so freeing this machine's disk needed `SLOT_SHIM_OFF=1`. The client now

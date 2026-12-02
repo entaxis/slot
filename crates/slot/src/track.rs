@@ -27,6 +27,12 @@ pub const HANDED_JOB_ENV: &str = "SLOT_HANDED_JOB";
 /// How often the bytes read are sent while the client syncs.
 const EVERY: Duration = Duration::from_secs(1);
 
+/// The phase of a job whose server does not answer: its daemon drains
+/// (stopped or restarted), and the job is sent again when it answers. The
+/// daemon holds the job by the wait reason [`crate::waits::NODE_DRAINING`]
+/// for it and keeps its phase; a daemon before that shows it as the phase.
+pub const NODE_DRAINING: &str = "waiting: node draining";
+
 /// The phase of a job sent to `host` and not started there yet.
 pub fn queued_on(host: &str) -> String {
     format!("queued on {host}")

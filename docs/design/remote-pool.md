@@ -246,7 +246,8 @@ limit order what arrives.
   configuration file (`slot.hostconfig.RemoteNodeTable`), not a registry; the `state` step
   (`server/nodes.rs`) prints the node daemon's own `/api/nodes` row and its active and last 30
   finished jobs, read from its web address; the poll is bounded at 4 s, a node is Joining until
-  its first answer and Gone (Lost) after three misses, and an answer makes it Ready again. Jobs of
+  its first answer and Gone (Lost) after three misses, and an answer makes it Ready again, or Draining when its own row says its daemon drains (no job
+  handed). Jobs of
   a node keep the id the node gave them and carry `from_node`; node and id together name one
   (ids below 0 until 0.34), not yet logged to
   `<state-dir>/hosts/<name>/jobs.jsonl`; version and clock are not yet checked at join.

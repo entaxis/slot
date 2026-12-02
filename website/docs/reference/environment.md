@@ -166,7 +166,7 @@ unknown, never 0.
 | `test_ms` | cargo `test`, `nextest`, `bench` | milliseconds from the first test binary to the end; absent when no test binary ran |
 | `node_target_dir` | remote cargo | the target directory the job built into on the node |
 | `seeded_from` | remote cargo | what that directory held when the job queued: the workspace id of the sibling it was seeded from by a copy (reflink, or a byte copy with `slot serve --seed-copy copy`), `kept` (the build of an earlier job of the same tree) or `empty` |
-| `waits` | queued | what held the job in the queue besides slots, one entry per kind of reason: `reason` (`host busy` for the CPU limit, `disk`, `memory`, `target directory`, `share`), `ms` (the time it held, summed over every time it held) and `text` (its last full text, as `wait_reason` showed it); the rest of `started_ms - enqueued_ms` was the wait for slots; absent when nothing else held it |
+| `waits` | queued | what held the job in the queue besides slots, one entry per kind of reason: `reason` (`host busy` for the CPU limit, `disk`, `memory`, `target directory`, `share`, `device` for a device the job needs, `node draining` for a remote job whose node drains), `ms` (the time it held, summed over every time it held) and `text` (its last full text, as `wait_reason` showed it); the rest of `started_ms - enqueued_ms` was the wait for slots; absent when nothing else held it |
 
 A node's record gets `sync_ms`, `sync_bytes` and `extra_trees` with the job's request. `back_ms` is measured
 after the job ended: the client sends it to the node in a second request, and the node appends

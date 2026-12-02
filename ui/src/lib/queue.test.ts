@@ -44,6 +44,12 @@ test('a remote job in its sync reads as what its client does', () => {
   assert.equal(phaseWord(job({})), '');
 });
 
+test('a remote job whose node drains reads as waiting for it', () => {
+  const draining = job({ direct: true, node: 'build-1', phase: 'queued on build-1', wait_reason: 'node draining' });
+  assert.equal(waitReasonText(draining), 'queued on build-1, waiting: node draining');
+  assert.equal(queueHeading([draining]), 'Queue: waiting for a draining node, by level, oldest first');
+});
+
 function job(over: Partial<Job>): Job {
   return {
     id: 1, argv: ['cargo', 'build'], cwd: '/w', repo: 'r', session: '', client: '', toolchain: 'rust', remote: false,
