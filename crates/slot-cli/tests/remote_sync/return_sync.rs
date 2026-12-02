@@ -81,6 +81,44 @@ fn a_file_the_job_deleted_is_deleted_here() {
     );
 }
 
+/// A job that builds into a cargo target directory of another name in its
+/// tree (cargo marks every one with `CACHEDIR.TAG`), in the layout of cargo
+/// 1.100 (`<profile>/build/<pkg>/<hash>/`): none of it comes back, the
+/// source file the job wrote does.
+#[test]
+fn a_cargo_target_directory_of_any_name_stays_on_the_node() {
+    let d = Daemon::start();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let a = tree(&root);
+    let ssh = forced_ssh(&root, &d, "");
+    let unit = "out-target/release/build/pkg/0123456789abcdef/out";
+    let job = format!(
+        "mkdir -p {unit} && echo 'Signature: 8a477f597d28d172789f06886806bc55' \
+         > out-target/CACHEDIR.TAG && head -c 100000 /dev/zero > {unit}/t-0123456789abcdef \
+         && echo gen > out/gen.txt"
+    );
+    let out = remote_call_env(&d, &ssh, &a, &["sh", "-c", &job], &[]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(
+        !a.join("out-target").exists(),
+        "build output came back: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(a.join("out/gen.txt"))
+            .ok()
+            .as_deref(),
+        Some("gen\n"),
+        "{err}"
+    );
+    assert_eq!(
+        back_lines(&err),
+        ["slot: return sync from node: 1 back, 0 deleted, 0 kept"],
+        "{err}"
+    );
+}
+
 /// A file the job deleted that changed here after the sync is kept, and
 /// named on a line of its own.
 #[test]

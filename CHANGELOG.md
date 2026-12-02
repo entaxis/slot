@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- A remote `cargo test` or `cargo bench` leaves the local target directory as it was (#190).
+  The client copied every test binary of the workspace back after a test run, and with cargo
+  1.100 each one lands in a build-unit directory of its own (`<profile>/build/<pkg>/<hash>/`),
+  where the removal of superseded copies does not look: one release test run of a workspace
+  brought 5.7 GB back, a chunked suite 7.6 GB per chunk set, and a shared workstation fell
+  below slot's free-disk floor. The tests ran on the node; now only `cargo test --no-run` and
+  `cargo bench --no-run` bring their binaries back, and `--fetch target/…` still copies the path
+  it names. The return sync also leaves out every directory that holds cargo's `CACHEDIR.TAG`,
+  so a target directory of another name in the tree (`CARGO_TARGET_DIR=out`) stays on the node.
 - A remote job is shown from before its client scans the tree. In a tree of 3 GB each client
   read 3.4 GB and waited 5 to 8.5 minutes before its job was queued anywhere, and neither
   `slot status`, `/api/state` nor the live view listed it. The client now registers its job on

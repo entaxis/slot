@@ -4,7 +4,8 @@
 //! A session that builds on a node and then runs `target/debug/<bin>` or a
 //! test binary needs those files here. The client adds
 //! `--message-format=json-render-diagnostics` to a remote `cargo build`,
-//! `test`, `bench` or `rustc` that names no message format: cargo then still
+//! `rustc`, `test --no-run` or `bench --no-run` that names no message
+//! format (a test or bench run leaves its binaries on the node): cargo then still
 //! renders its diagnostics on stderr as usual and prints one JSON line per
 //! compiled unit on stdout. The client takes those lines out of the job's
 //! stdout, so the caller sees what cargo would have shown, and keeps the
@@ -13,8 +14,8 @@
 //! `test`, `cdylib` and `staticlib` targets. A caller that asked for a JSON
 //! format gets its stream unchanged and the same paths are read from it.
 //!
-//! After the job (a build after exit 0; a test or bench run whatever its
-//! exit) one rsync copies those paths from the node's target directory to the
+//! After the job (a build after exit 0; a `--no-run` test or bench build
+//! whatever its exit) one rsync copies those paths from the node's target directory to the
 //! same relative paths under the local one, with modes and mtimes. Artifacts
 //! of dependencies, `deps/*.rlib` and the rest of the target directory stay
 //! on the node. Then [`prune`] removes the local files the copied ones
@@ -97,14 +98,22 @@ pub fn subcommand(argv: &[String]) -> Option<usize> {
 }
 
 /// The plan for `argv`, or `None` when it is not a cargo command whose
-/// products come back: not `build`, `test`, `bench` or `rustc`, or a
-/// caller's `--message-format` that is not JSON (`human`, `short`), which
-/// hides the artifact messages.
+/// products come back: not `build`, `rustc`, `test --no-run` or
+/// `bench --no-run`, or a caller's `--message-format` that is not JSON
+/// (`human`, `short`), which hides the artifact messages. A test or bench
+/// run ran its binaries on the node, so they stay there: with cargo 1.100
+/// each lies in a build-unit directory of its own
+/// (`<profile>/build/<pkg>/<hash>/`), and one release test run of a
+/// workspace brought 5.7 GB back (#190).
 pub fn plan(argv: &[String]) -> Option<Plan> {
     let i = subcommand(argv)?;
+    let no_run = argv[i + 1..]
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--no-run");
     let when = match argv[i].as_str() {
         "build" | "b" | "rustc" => When::Success,
-        "test" | "t" | "bench" => When::AnyExit,
+        "test" | "t" | "bench" if no_run => When::AnyExit,
         _ => return None,
     };
     let mut formats = Vec::new();
@@ -811,6 +820,7 @@ mod tests {
             "-C",
             "sub",
             "t",
+            "--no-run",
             "--",
             "--nocapture",
         ]))
@@ -823,6 +833,7 @@ mod tests {
                 "sub",
                 "t",
                 FORMAT,
+                "--no-run",
                 "--",
                 "--nocapture"
             ])
@@ -847,8 +858,25 @@ mod tests {
             })
         );
         assert!(plan(&v(&["cargo", "build", "--message-format=short"])).is_none());
-        let after = v(&["cargo", "test", "--", "--message-format=short"]);
+        let after = v(&["cargo", "test", "--no-run", "--", "--message-format=short"]);
         assert!(plan(&after).unwrap().strip, "a test binary's argument");
+    }
+
+    #[test]
+    fn a_test_or_bench_run_brings_back_only_what_no_run_built() {
+        for argv in [
+            &["cargo", "test"][..],
+            &["cargo", "t", "-p", "x"],
+            &["cargo", "bench"],
+            &["cargo", "test", "--", "--no-run"],
+            &["cargo", "test", "--message-format=json"],
+        ] {
+            assert!(plan(&v(argv)).is_none(), "{argv:?}");
+        }
+        let p = plan(&v(&["cargo", "test", "--no-run", "-p", "x"])).unwrap();
+        assert_eq!(p.argv, v(&["cargo", "test", FORMAT, "--no-run", "-p", "x"]));
+        assert_eq!(p.when, When::AnyExit);
+        assert!(plan(&v(&["cargo", "bench", "--no-run"])).is_some());
     }
 
     #[test]

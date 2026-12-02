@@ -556,8 +556,11 @@ and every other go command make no listing and no copy.
 
 ### 5.3 `cargo test`
 
-The log and the exit code come back, and so do the test binaries, whatever the exit (§ 5.2): a
-failed test can be run again here, under a debugger or with other arguments. Tests that read
+The log and the exit code come back; the test binaries stay on the host (#190: with cargo 1.100
+each lies in a build-unit directory of its own, `<profile>/build/<pkg>/<hash>/`, which the
+removal of superseded copies does not reach, and one release test run of a workspace brought
+5.7 GB back). `cargo test --no-run` brings them, whatever the exit (§ 5.2), for a failed test to
+be run again here, under a debugger or with other arguments. Tests that read
 files in the repository work, since the tree is synced. Tests that need anything outside it (a local service, docker, a socket, a
 file in the home directory, a kind cluster) fail remotely and belong in `.slot.toml` `local`.
 
