@@ -487,9 +487,11 @@ whitespace.
 
 ## Binaries and test binaries come back
 
-A remote `cargo build`, `cargo test`, `cargo bench` or `cargo rustc` copies what it built for
-the workspace's own packages into the local target directory, at the same relative paths, with
-modes and modification times:
+A remote `cargo build`, `cargo rustc`, `cargo test --no-run` or `cargo bench --no-run` copies
+what it built for the workspace's own packages into the local target directory, at the same
+relative paths, with modes and modification times. A `cargo test` or `cargo bench` that runs its
+tests ran them on the server and copies nothing back: the local target directory stays as it
+was. Name a file with `--fetch target/…` to have it anyway ([Fetch build output back](#fetch-build-output-back)).
 
 ```console
 slot cargo build -p mytool
@@ -502,8 +504,8 @@ slot cargo test --no-run
   integration test binaries, benches, examples), and the files of `cdylib` and `staticlib`
   targets. Artifacts of dependencies, `.rlib` and `.rmeta` files and the rest of the target
   directory stay on the server.
-- **When.** After a build that exits 0; after a test or bench run whatever its exit, so the
-  binaries of a failed run can be run again here. One line follows, for example
+- **When.** After a build that exits 0; after a `--no-run` test or bench build whatever its
+  exit. One line follows, for example
   `slot: fetched 3 artifacts, 41.2 MB, in 0.9 s`. A copy that fails prints
   `slot: artifacts not fetched: …` and turns exit 0 into 1.
 - **How.** slot adds `--message-format=json-render-diagnostics` to the command on the server and
@@ -656,7 +658,8 @@ generator that writes and removes files gives the same tree as on this machine:
   each is named on a line of its own: `slot: return sync: kept notes.txt: changed here since the
   sync`.
 - **Never touched.** Nothing under `.git`, `target` or `node_modules` is listed, copied or
-  deleted, and no path that is a symbolic link here is written.
+  deleted, nor anything in a directory that holds cargo's `CACHEDIR.TAG` (a target or build
+  directory of any name), and no path that is a symbolic link here is written.
 - **One line.** `slot: return sync from buildbox: 3 back, 1 deleted, 0 kept`: files that came
   back, files and directories deleted, files kept.
 

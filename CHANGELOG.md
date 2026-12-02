@@ -19,6 +19,15 @@
   CPUs, and every other repository's job waited. The fair share is the CPUs over the repositories
   with a queued or running job. `slot status` says `behind other repositories: <repo> uses 31.8
   CPUs, its fair share 10.7` under such a job; new job fields `repo_cpus`, `repo_fair_cpus`.
+- A remote `cargo test` or `cargo bench` leaves the local target directory as it was (#190).
+  The client copied every test binary of the workspace back after a test run, and with cargo
+  1.100 each one lands in a build-unit directory of its own (`<profile>/build/<pkg>/<hash>/`),
+  where the removal of superseded copies does not look: one release test run of a workspace
+  brought 5.7 GB back, a chunked suite 7.6 GB per chunk set, and a shared workstation fell
+  below slot's free-disk floor. The tests ran on the node; now only `cargo test --no-run` and
+  `cargo bench --no-run` bring their binaries back, and `--fetch target/…` still copies the path
+  it names. The return sync also leaves out every directory that holds cargo's `CACHEDIR.TAG`,
+  so a target directory of another name in the tree (`CARGO_TARGET_DIR=out`) stays on the node.
 - A job that needs a device has a route (#185). Before, a test that runs on the GPU (a Vulkan
   test binary) could be handed to a build node without one and fail there, and the only way to
   keep it on the GPU host was `--here`, whose reason `here: needs this host` was the wrong one.

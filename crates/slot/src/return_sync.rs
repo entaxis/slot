@@ -10,8 +10,10 @@
 //! `rsync -a --checksum --update`, chosen by include rules the client sends
 //! inside rsync's protocol (the node refuses `--files-from`); a file here
 //! that is newer than the node's stays. Nothing under `.git`, `target` or
-//! `node_modules` is listed, copied or deleted, and no path that a symbolic
-//! link of this tree leads to, or that is one, is written.
+//! `node_modules` is listed, copied or deleted, nor anything in a directory
+//! that holds cargo's `CACHEDIR.TAG` (a target or build directory of any
+//! name: build output stays on the node), and no path that a symbolic link
+//! of this tree leads to, or that is one, is written.
 //!
 //! A regular file in the listing before the job and missing after it is
 //! deleted here when this machine's file still has the size and
@@ -232,19 +234,49 @@ pub struct Changes {
     pub gone_dirs: Vec<String>,
 }
 
-/// The changes between two listings of a tree.
+/// The file cargo writes at the top of every target and build directory.
+const CACHE_TAG: &str = "CACHEDIR.TAG";
+
+/// The directories of `items` that hold a [`CACHE_TAG`]: cargo's target
+/// and build directories, whatever their name. The tree's own top is never
+/// one.
+fn tagged<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<String> {
+    items
+        .into_iter()
+        .filter(|i| i.kind == '-')
+        .filter_map(|i| {
+            let dir = i.path.strip_suffix(CACHE_TAG)?.strip_suffix('/')?;
+            (!dir.is_empty()).then(|| dir.to_string())
+        })
+        .collect()
+}
+
+/// Whether `path` is one of `dirs` or lies below one.
+fn under(path: &str, dirs: &[String]) -> bool {
+    dirs.iter().any(|d| {
+        path.strip_prefix(d.as_str())
+            .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    })
+}
+
+/// The changes between two listings of a tree. A directory that holds
+/// cargo's [`CACHE_TAG`] in either listing is build output: nothing in it
+/// is copied or deleted.
 pub fn changes(before: &[Item], after: &[Item]) -> Changes {
-    let had: HashSet<&Item> = before.iter().collect();
+    let build = tagged(before.iter().chain(after));
+    let before: Vec<&Item> = before.iter().filter(|i| !under(&i.path, &build)).collect();
+    let after: Vec<&Item> = after.iter().filter(|i| !under(&i.path, &build)).collect();
+    let had: HashSet<&Item> = before.iter().copied().collect();
     let now: HashSet<&str> = after.iter().map(|i| i.path.as_str()).collect();
     let copy = after
         .iter()
-        .filter(|i| !had.contains(i))
+        .filter(|i| !had.contains(*i))
         .map(|i| (i.path.clone(), i.kind == 'd'))
         .collect();
     let gone = before
         .iter()
         .filter(|i| i.kind == '-' && !now.contains(i.path.as_str()))
-        .cloned()
+        .map(|i| (*i).clone())
         .collect();
     let mut gone_dirs: Vec<String> = before
         .iter()
@@ -559,6 +591,49 @@ mod tests {
         let gone: Vec<&str> = ch.gone.iter().map(|i| i.path.as_str()).collect();
         assert_eq!(gone, ["b", "d/e/f"]);
         assert_eq!(ch.gone_dirs, ["d/e", "d"]);
+    }
+
+    #[test]
+    fn a_cargo_target_directory_under_any_name_stays_on_the_node() {
+        let unit = ".build/release/build/pkg/0123456789abcdef";
+        let before = [
+            it(".build", 'd', 0, 10),
+            it(".build/CACHEDIR.TAG", '-', 177, 10),
+            it(".build/release", 'd', 0, 10),
+            it(".build/release/old-0123456789abcdef", '-', 9, 10),
+            it("src", 'd', 0, 10),
+            it("src/lib.rs", '-', 1, 10),
+        ];
+        let after = [
+            it(".build", 'd', 0, 11),
+            it(".build/CACHEDIR.TAG", '-', 177, 10),
+            it(".build/release", 'd', 0, 11),
+            it(".build/release/build", 'd', 0, 11),
+            it(".build/release/build/pkg", 'd', 0, 11),
+            it(unit, 'd', 0, 11),
+            it(&format!("{unit}/out"), 'd', 0, 11),
+            it(
+                &format!("{unit}/out/t-0123456789abcdef"),
+                '-',
+                9_000_000,
+                11,
+            ),
+            it("out-of-tag", 'd', 0, 11),
+            it("out-of-tag/CACHEDIR.TAG.txt", '-', 1, 11),
+            it("src", 'd', 0, 10),
+            it("src/lib.rs", '-', 2, 11),
+        ];
+        let ch = changes(&before, &after);
+        assert_eq!(
+            ch.copy,
+            [
+                ("out-of-tag".to_string(), true),
+                ("out-of-tag/CACHEDIR.TAG.txt".to_string(), false),
+                ("src/lib.rs".to_string(), false),
+            ]
+        );
+        assert!(ch.gone.is_empty(), "{:?}", ch.gone);
+        assert!(ch.gone_dirs.is_empty(), "{:?}", ch.gone_dirs);
     }
 
     #[test]
