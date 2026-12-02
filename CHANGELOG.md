@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A large deletion in a tree whose other job runs on a build node no longer stops every new job
+  of that tree with `rsync: Argument list too long`. The sync beside a running job named each
+  path to delete on the node as one rsync argument (`--filter=R /<path>`); with 43,122 deleted
+  files the list passed the system's limit. The rules now go to a filter file beside the list of
+  sent files, read with one `--filter=merge`, so their number has no limit.
 - The daemon log names how long a node's poll took: the first missed poll says `poll missed after
   4.0 s (…)`, and a node that turns `Gone` gets a line of its own with the time of the last missed
   poll, the time the last answer took and the poll timeout (`Gone after 3 missed polls, the last
