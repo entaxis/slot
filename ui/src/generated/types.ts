@@ -15,7 +15,8 @@ export type Wait = {
  * The kind of reason, a short key that stays the same while the text
  * changes: `host busy` (the CPU limit, `slot cpu-limit`), `disk`,
  * `memory`, `target directory` (another job builds in its target
- * directory) or `share` (admission by share).
+ * directory), `share` (admission by share) or `device` (a device the
+ * job needs, `slot --needs`).
  */
 reason: string, 
 /**
@@ -214,7 +215,8 @@ admission?: Admission,
  * Why the job runs on this machine while a remote node is configured:
  * `local requested`, `cache rule`, `sync failed: …`, `nested job`,
  * `gated job`, `remote job`, `sent back by a node`, `slots free here
- * first` or the text of `SLOT_LOCAL_REASON`. Empty for a job that
+ * first`, `needs gpu` (a device no node advertises) or the text of
+ * `SLOT_LOCAL_REASON`. Empty for a job that
  * went to a node and without nodes.
  */
 local_reason: string, 
@@ -308,6 +310,12 @@ cancel_reason?: string,
  * older daemon.
  */
 sync_ignored?: boolean, 
+/**
+ * The devices the job needs (`slot --needs gpu`): it runs only where
+ * each is, holding one unit of each while it runs. Absent when it needs
+ * none, and from an older daemon.
+ */
+needs?: Array<string>, 
 /**
  * A remote job before it runs on its node, as its client reports it
  * ([`crate::proto::Track`]): `syncing` while the client scans and
@@ -1160,6 +1168,13 @@ ended_hour?: Outcomes,
  * last 25 hours, oldest first; hours without a job are left out. A
  * reader sums the hours from its own midnight for "today".
  */
-ended_hours?: Array<HourOutcomes>, };
+ended_hours?: Array<HourOutcomes>, 
+/**
+ * The devices the node has and their units (`gpu: 1`), as its daemon
+ * was started with (`slot serve --devices`) or found; a job that needs
+ * a device goes only to a node that has it. Absent when it has none,
+ * and from a daemon that predates it.
+ */
+devices?: { [key in string]?: number }, };
 
 export type GoneReason = "Drained" | "Lost" | "Deadline" | "RefusedAtJoin" | "Reclaimed";

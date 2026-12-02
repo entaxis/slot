@@ -10,6 +10,8 @@
 # - ~/.config/slot/node-hold present: jobs wait for the node; they never run here instead.
 # - `--here`: the job stays in this host's pool (a step that needs this host's credentials).
 # - `--local`: the job runs here, outside the node.
+# - `--needs <device>` or SLOT_NEEDS: the job goes to this host's daemon, which runs it where the
+#   device is (here, or a node that has it).
 # - after a node job, the client copies back what the job wrote and deletes here what it deleted
 #   (SLOT_RETURN_SYNC, on unless the caller set it to 0).
 # - the sync itself (what is sent, the upload cap and slots, which files it deletes while another
@@ -121,7 +123,7 @@ compiles() {
   for x in "$@"; do
     if [ -n "$sk" ]; then sk=; continue; fi
     case $x in
-      --timeout | --tokens | --priority | --fetch | --memory-max | --label) sk=1 ;;
+      --timeout | --tokens | --priority | --fetch | --memory-max | --label | --needs) sk=1 ;;
       -*) ;;
       run) if [ -z "$sr" ]; then sr=1; else return 1; fi ;;
       *) case ${x##*/} in cargo | rustc | go | cargo-nextest) return 0 ;; *) return 1 ;; esac ;;
@@ -160,6 +162,10 @@ case " $* " in
     SLOT_LOCAL_REASON="here: needs this host" exec "$real" "$@"
     ;;
 esac
+# A job that needs a device (--needs gpu, SLOT_NEEDS) goes to this host's daemon, without a reason
+# of its own: the daemon runs it where the device is, here or on a node that has it.
+case " $* " in *" --needs "* | *" --needs="*) exec "$real" "$@" ;; esac
+[ -z "${SLOT_NEEDS:-}" ] || exec "$real" "$@"
 if [ ! -f "$E" ]; then exec "$real" "$@"; fi
 cmd=
 skip=
@@ -168,7 +174,7 @@ for a in "$@"; do
   if [ -n "$skip" ]; then skip=; continue; fi
   case $a in
     --local) SLOT_LOCAL_REASON="local requested" exec "$real" "$@" ;;
-    --timeout | --tokens | --priority | --fetch | --memory-max | --label) skip=1 ;;
+    --timeout | --tokens | --priority | --fetch | --memory-max | --label | --needs) skip=1 ;;
     -*) ;;
     run) if [ -z "$seen_run" ]; then seen_run=1; else cmd=$a; break; fi ;;
     *) cmd=$a; break ;;
@@ -211,6 +217,7 @@ case $cmd in
 $sw_h1
   slot --here <cmd>   run in this host's pool (a step that needs this host's credentials)
   slot --local <cmd>  run here, outside the node
+  slot --needs gpu <cmd>  run where the device is: this host, or a node that has it
   Jobs under ~/.cache always run here.
 A job waits, and never runs here instead, while:
   - $sw_h2 (prints "waiting for $sw_node: <reason>")

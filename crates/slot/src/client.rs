@@ -144,6 +144,14 @@ pub struct Settings {
     /// `--root`: roots of the job's workspace beside the repository of the
     /// working directory, as named (`crate::roots`).
     pub roots: Vec<PathBuf>,
+    /// `--needs`: the devices the job needs, as named; the job then goes to
+    /// this machine's daemon, which places it, whatever `SLOT_HOST` says,
+    /// unless this client runs a job that daemon handed to a node
+    /// ([`Settings::handed`]).
+    pub needs: Vec<String>,
+    /// This process is the client of a job this machine's daemon handed to
+    /// a node ([`crate::server::spill::handed`]).
+    pub handed: bool,
 }
 
 /// Names how long a job sent to a server waits for the server's daemon.
@@ -292,6 +300,8 @@ impl Settings {
                 var(return_sync::WRAPPER_ENV).as_deref(),
             ),
             roots: Vec::new(),
+            needs: Vec::new(),
+            handed: crate::server::spill::handed(),
         }
     }
 }
@@ -317,6 +327,19 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
         }
     };
     let mut req = new_request(argv, s, repo, checkout);
+    // The devices `--needs` names and those `.slot.toml` names for the
+    // command; a name that is no device ends the call.
+    let listed_needs = top
+        .as_deref()
+        .map(|t| needs_listed(t, argv))
+        .unwrap_or_default();
+    req.needs = match crate::devices::parse_needs(&[req.needs.clone(), listed_needs].concat()) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("slot: {e}");
+            return 2;
+        }
+    };
     req.roots = named
         .iter()
         .map(|r| r.to_string_lossy().into_owned())
@@ -605,6 +628,7 @@ fn new_request(
         priority: s.priority,
         timeout_s: s.timeout,
         warm: s.warm,
+        needs: s.needs.clone(),
         local_reason: if s.here {
             crate::server::spill::HERE.into()
         } else {
@@ -617,7 +641,8 @@ fn new_request(
 /// The build server the job goes to, or `None` when it stays on this
 /// machine's daemon: no `SLOT_HOST`, `--here`, or a command `.slot.toml`
 /// lists as local (`listed`, asked only when a host is set and `--here` is
-/// not), which also names the job's reason.
+/// not), which also names the job's reason, or a job that needs a device
+/// ([`Request::needs`]) unless this client runs one the daemon handed on.
 fn remote_host<'a>(
     req: &mut Request,
     s: &'a Settings,
@@ -625,6 +650,11 @@ fn remote_host<'a>(
 ) -> Option<&'a String> {
     let host = s.host.as_ref()?;
     if s.here {
+        return None;
+    }
+    // A job that needs a device goes to this machine's daemon, which runs it
+    // where the device is; its own client of a handed job goes to the node.
+    if !req.needs.is_empty() && !s.handed {
         return None;
     }
     if listed() {
@@ -1006,6 +1036,18 @@ fn listed_local(top: Option<&Path>, argv: &[String]) -> bool {
         Err(e) => {
             eprintln!("slot: {e}; ignored");
             false
+        }
+    }
+}
+
+/// The devices `.slot.toml` at `top` names for `argv` (`[needs]`); none
+/// when the file names none or does not parse (said on stderr).
+fn needs_listed(top: &Path, argv: &[String]) -> Vec<String> {
+    match RepoConfig::load(top) {
+        Ok(c) => c.needs_for(argv),
+        Err(e) => {
+            eprintln!("slot: {e}; ignored");
+            Vec::new()
         }
     }
 }
@@ -1891,6 +1933,34 @@ mod tests {
         );
         let plain = new_request(&argv, &Settings::default(), None, None);
         assert_eq!(plain.local_reason, "");
+    }
+
+    /// A job that needs a device goes to this machine's daemon whatever
+    /// `SLOT_HOST` says, without a reason of its own, so that daemon may
+    /// still hand it to a node that has the device. The client of a job the
+    /// daemon handed to a node goes there.
+    #[test]
+    fn a_job_that_needs_a_device_goes_to_the_daemon_that_places_it() {
+        let argv = vec!["cargo".to_string(), "test".to_string()];
+        let gpu = Settings {
+            host: Some("build-1".into()),
+            needs: vec!["gpu".into()],
+            ..Settings::default()
+        };
+        let mut req = new_request(&argv, &gpu, None, None);
+        assert_eq!(req.needs, ["gpu"]);
+        assert_eq!(remote_host(&mut req, &gpu, || false), None);
+        assert_eq!(req.local_reason, "", "the daemon may still hand it on");
+        assert_eq!(crate::server::spill::refusal(&req), None);
+        let handed = Settings {
+            handed: true,
+            ..gpu.clone()
+        };
+        let mut req = new_request(&argv, &handed, None, None);
+        assert_eq!(
+            remote_host(&mut req, &handed, || false).map(String::as_str),
+            Some("build-1")
+        );
     }
 
     #[test]

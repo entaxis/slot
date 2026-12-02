@@ -912,8 +912,8 @@ mod tests {
         );
         assert_eq!(published.len(), 2, "{published:?}");
         // The second node has room, but takes no job of this host.
-        assert!(!r.spills() || r.take(now_ms()).is_none());
-        assert!(!r.has_room(now_ms()));
+        assert!(!r.spills() || r.take(now_ms(), &[]).is_none());
+        assert!(!r.has_room(now_ms(), &[]));
 
         rewrite(&path, &first, 10);
         r.poll("endpoint", now_ms).await;
@@ -1070,6 +1070,11 @@ mod tests {
         assert_eq!(n.deadline.as_deref(), Some("2030-01-01T00:00:00Z"));
         let h = n.ended_hour.unwrap();
         assert_eq!((h.ok, h.test, h.timeout, h.infra), (7566, 3, 0, 2));
+        assert!(n.devices.is_empty(), "an answer without devices has none");
+        let mut with_gpu = answer(vec![], vec![]);
+        with_gpu.node.as_mut().unwrap()["devices"] = serde_json::json!({"gpu": 1});
+        r.record("build-1", Ok(with_gpu), 20, "endpoint");
+        assert_eq!(crate::devices::render(&r.rows()[0].devices), "gpu=1");
     }
 
     #[test]
