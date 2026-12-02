@@ -219,10 +219,7 @@ fn a_declared_tree_without_an_allowed_remote_keeps_the_job_here() {
     std::fs::write(a.join(".slot.toml"), "trees = [\"../specs\"]\n").unwrap();
     let (d, ssh) = same_path_node(&root);
     config(&d, "remote-allow-origins", "*example.invalid[:/]o/*\n");
-    let reason = format!(
-        "never sync: no allowed remote (declared tree {})",
-        specs.display()
-    );
+    let reason = format!("never sync: no allowed remote (root {})", specs.display());
     runs_here(&d, &ssh, &a, &["echo", "sibling"], SAME_PATH, &reason);
     assert_eq!(ssh_calls(&root), "", "ssh ran");
 

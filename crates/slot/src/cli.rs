@@ -64,6 +64,18 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub fetch: Vec<String>,
 
+    /// A root of the job's workspace beside the repository of the working
+    /// directory: another checkout the job reads (`--root ../driver`).
+    /// With a build node every root is synced to its own path there before
+    /// the job, by the same sync and under the same rules as that
+    /// repository. A relative path is relative to the working directory;
+    /// one that does not exist ends the call with exit 2. Repeat for more;
+    /// `.slot.toml` `roots` names roots every job of a repository has.
+    /// Without a build node the roots are here already and this only
+    /// checks them.
+    #[arg(long = "root", global = true, value_name = "PATH")]
+    pub roots: Vec<PathBuf>,
+
     /// Subcommand, or the build command to run.
     #[command(subcommand)]
     pub command: Cmd,
@@ -130,8 +142,9 @@ pub enum Cmd {
     /// Show or set how queued jobs are admitted: by slots of the pool, or
     /// by a share of the CPUs while that share is free.
     Admission(AdmissionArgs),
-    /// Cancel a queued or running job you submitted; a running job's
-    /// processes get SIGTERM, then SIGKILL after 5 s.
+    /// Cancel a queued or running job you submitted, here or on a build
+    /// node, or list the jobs to cancel; a running job's processes get
+    /// SIGTERM, then SIGKILL after 5 s.
     Cancel(CancelArgs),
     /// After a merge to `main`: build the tests of a checkout of `main` at
     /// the lowest level, so the next worktree of the repository starts from
@@ -773,9 +786,57 @@ pub struct PriorityListArgs {
 /// `slot cancel` arguments.
 #[derive(Debug, Clone, Args)]
 pub struct CancelArgs {
-    /// Job id, as `slot status` shows it (`#12` or `12`).
+    /// Job id, as `slot status` shows it (`#12` or `12`); a node's job with
+    /// `--node`. Without an id, `--tree` or `--session`: list the queued and
+    /// running jobs, here and on the nodes, each with the call that cancels
+    /// it.
     #[arg(value_parser = parse_job_id)]
-    pub id: i64,
+    pub id: Option<i64>,
+    /// The build node that runs the job: the id is the one that node gave
+    /// it (`slot status` shows `#7089 on <node>`), and the node ends it.
+    /// With `--tree` or `--session`, or to list: only that node's jobs
+    /// (`local` for this machine's).
+    #[arg(long)]
+    pub node: Option<String>,
+    /// Cancel every queued or running job whose directory is this one or
+    /// lies below it, here and on the nodes.
+    #[arg(long, conflicts_with = "id")]
+    pub tree: Option<PathBuf>,
+    /// Cancel every queued or running job of this agent session, here and
+    /// on the nodes; without a value, the session of this shell
+    /// (`CLAUDE_CODE_SESSION_ID`).
+    #[arg(long, conflicts_with = "id", num_args = 0..=1, default_missing_value = "")]
+    pub session: Option<String>,
+    /// The daemon's web address, for the jobs it and its nodes run.
+    #[arg(long, env = "SLOT_HTTP", default_value = "127.0.0.1:7411")]
+    pub http: String,
+    /// The host configuration file, for the ssh line of a node.
+    #[arg(long, env = "SLOT_CLUSTER_FILE", default_value_os_t = crate::hostconfig::default_path())]
+    pub cluster_file: PathBuf,
+}
+
+impl CancelArgs {
+    /// What the call names: `--tree` made absolute against the working
+    /// directory, an empty `--session` replaced with this shell's.
+    pub fn selector(&self) -> crate::cancel::Selector {
+        let tree = self.tree.as_ref().map(|t| {
+            let abs = std::path::absolute(t).unwrap_or_else(|_| t.clone());
+            abs.canonicalize().unwrap_or(abs)
+        });
+        let session = self.session.as_ref().map(|s| {
+            if s.is_empty() {
+                std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default()
+            } else {
+                s.clone()
+            }
+        });
+        crate::cancel::Selector {
+            id: self.id,
+            node: self.node.clone(),
+            tree,
+            session,
+        }
+    }
 }
 
 fn parse_job_id(s: &str) -> Result<i64, String> {
@@ -1091,6 +1152,16 @@ mod tests {
         assert!(cli.here);
         assert!(matches!(cli.command, Cmd::Run(_)));
         assert!(!parse(&["git", "clone", "x"]).unwrap().here);
+    }
+
+    #[test]
+    fn root_is_a_global_flag_that_repeats() {
+        let cli = parse(&["--root", "../c", "--root", "/w/d", "cargo", "test"]).unwrap();
+        assert_eq!(cli.roots, [PathBuf::from("../c"), PathBuf::from("/w/d")]);
+        assert!(matches!(cli.command, Cmd::External(_)));
+        let cli = parse(&["run", "--root", "/w/c", "--", "make"]).unwrap();
+        assert_eq!(cli.roots, [PathBuf::from("/w/c")]);
+        assert_eq!(parse(&["make"]).unwrap().roots, Vec::<PathBuf>::new());
     }
 
     #[test]

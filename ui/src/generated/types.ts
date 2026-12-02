@@ -217,10 +217,10 @@ sync_ms?: number,
  */
 sync_bytes?: number, 
 /**
- * A remote job: the sibling trees its repository's `.slot.toml`
- * declares (`trees`), each synced to its own path on the node before
- * the job. Absent when there were none, and from an older client or
- * daemon.
+ * A remote job: the roots of its workspace after the first (`--root`,
+ * `.slot.toml` `roots`), each synced to its own path on the node
+ * before the job. Absent when there were none, and from an older
+ * client or daemon.
  */
 extra_trees?: Array<string>, 
 /**

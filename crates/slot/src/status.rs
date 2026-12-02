@@ -598,7 +598,7 @@ fn phase_text(j: &Job) -> String {
     s
 }
 
-fn line(j: &Job, now: i64) -> String {
+pub(crate) fn line(j: &Job, now: i64) -> String {
     let (state, since) = match j.state {
         JobState::Queued => ("queued", j.enqueued_ms),
         _ => ("running", j.started_ms),
@@ -667,7 +667,7 @@ fn line(j: &Job, now: i64) -> String {
         s.push_str(&j.local_reason);
     }
     if !j.extra_trees.is_empty() {
-        s.push_str("\n       trees: ");
+        s.push_str("\n       roots: ");
         s.push_str(&j.extra_trees.join(", "));
     }
     if !j.wait_reason.is_empty() {
@@ -1617,7 +1617,7 @@ mod tests {
         let out = line(&j, 40_000);
         assert_eq!(
             out.lines().nth(1),
-            Some("       trees: /w/specs, /w/driver"),
+            Some("       roots: /w/specs, /w/driver"),
             "{out}"
         );
         assert_eq!(
