@@ -95,6 +95,7 @@ fn config(root: &Path, tokens: usize) -> Config {
         sandbox: None,
         cluster_file: None,
         same_path_roots: Vec::new(),
+        devices: crate::devices::Devices::new(),
     }
 }
 
@@ -217,6 +218,7 @@ fn the_local_node_counts_jobs_slots_and_sizes() {
     let jobs = [&a, &b, &c];
     let n = local_node(&LocalFacts {
         cluster: "host",
+        devices: &crate::devices::Devices::new(),
         cpus: 20,
         slots: 16,
         memory: 32 << 30,
@@ -253,6 +255,7 @@ fn the_local_node_reports_boot_poweroff_and_the_whole_host() {
     let tally = Tally::default();
     let n = local_node(&LocalFacts {
         cluster: "host",
+        devices: &crate::devices::Devices::new(),
         cpus: 20,
         slots: 16,
         memory: 32 << 30,
@@ -284,8 +287,10 @@ fn the_local_node_reports_boot_poweroff_and_the_whole_host() {
 #[test]
 fn a_draining_daemon_is_a_draining_node() {
     let tally = Tally::default();
+    let devices = crate::devices::Devices::new();
     let facts = |draining| LocalFacts {
         cluster: "host",
+        devices: &devices,
         cpus: 20,
         slots: 16,
         memory: 32 << 30,
@@ -645,6 +650,65 @@ fn second_job_waits_for_the_slot() {
     assert_eq!((r.code, r.out.as_str()), (0, "after\n"), "{r:?}");
 }
 
+/// A job that needs `gpu`.
+fn gpu_job(f: &Fixture, script: &str) -> Request {
+    Request {
+        needs: vec!["gpu".into()],
+        ..sh(&f.root, script)
+    }
+}
+
+/// With one GPU on the host, a second job that needs it waits while the
+/// first runs, with free slots and the reason named, and starts after the
+/// first ended; a job that needs no device runs beside it meanwhile.
+#[test]
+fn two_gpu_jobs_on_one_host_run_one_after_the_other() {
+    let f = start_cfg(4, |c| c.devices = crate::devices::parse("gpu").unwrap());
+    let (first, a) = submit(
+        &f,
+        gpu_job(&f, "while [ ! -e go ]; do sleep 0.02; done; : > first-done"),
+    );
+    wait_for("the first GPU job to run", || {
+        state_of(&f, a) == JobState::Running
+    });
+    let (second, b) = submit(
+        &f,
+        gpu_job(&f, "test -e first-done && echo after || echo beside"),
+    );
+    wait_for_jobs(&f, "the second GPU job to wait for the device", || {
+        reason_of(&f, b) == format!("device gpu: in use by job {a}")
+    });
+    assert_eq!(state_of(&f, b), JobState::Queued);
+    let plain = run(&f, sh(&f.root, "echo plain"));
+    assert_eq!(
+        (plain.code, plain.out.as_str()),
+        (0, "plain\n"),
+        "{plain:?}"
+    );
+    std::fs::write(f.root.join("go"), "").unwrap();
+    assert_eq!(collect(first).code, 0);
+    let r = collect(second);
+    assert_eq!((r.code, r.out.as_str()), (0, "after\n"), "{r:?}");
+    let (ja, jb) = (done_job(&f, a), done_job(&f, b));
+    assert!(jb.started_ms >= ja.ended_ms, "{ja:?} {jb:?}");
+    assert_eq!(jb.needs, ["gpu"]);
+    assert!(
+        jb.waits.iter().any(|w| w.reason == crate::waits::DEVICE),
+        "{:?}",
+        jb.waits
+    );
+}
+
+/// A job that needs a device neither this host nor a node has is refused
+/// before it queues, and runs nowhere.
+#[test]
+fn a_job_that_needs_a_device_no_host_has_is_refused() {
+    let f = start(2);
+    let r = run(&f, gpu_job(&f, "echo ran"));
+    assert_eq!((r.code, r.started, r.out.as_str()), (2, false, ""), "{r:?}");
+    assert!(r.info.contains("needs gpu"), "{r:?}");
+}
+
 #[test]
 fn client_disconnect_kills_job_and_returns_token() {
     let f = start(1);
@@ -937,6 +1001,7 @@ fn history_survives_restart() {
         sandbox: None,
         cluster_file: None,
         same_path_roots: Vec::new(),
+        devices: crate::devices::Devices::new(),
     })
     .unwrap();
     let st = again.state();

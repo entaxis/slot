@@ -1,6 +1,6 @@
 ---
 name: building
-description: Run builds, tests and lints through the shared slot pool so parallel agent sessions do not oversubscribe the machine — prefix the command with `slot`, check the daemon, read queue wait in the live view, use `--local` or a build server, build across repositories with `--root`. Use when `slot` is on `PATH` and a session is about to run a compiling or test command (`cargo build`, `cargo test`, `cargo clippy`, `go test`, `make`, `task check`, `npx vitest`, `npx playwright test`), when a Bash command was refused with a line starting `slot:`, when a build seems to hang with no output, when a build reads a second repository or worktree, when the user asks why builds are slow or queued, which sessions build outside the pool, or mentions slot, `SLOT_HOST`, the headroom or the slot web view. Not for installing slot, which is `slot:init`.
+description: Run builds, tests and lints through the shared slot pool so parallel agent sessions do not oversubscribe the machine — prefix the command with `slot`, check the daemon, read queue wait in the live view, use `--local` or a build server, build across repositories with `--root`, run a test that needs a GPU with `--needs gpu`. Use when `slot` is on `PATH` and a session is about to run a compiling or test command (`cargo build`, `cargo test`, `cargo clippy`, `go test`, `make`, `task check`, `npx vitest`, `npx playwright test`), when a Bash command was refused with a line starting `slot:`, when a build seems to hang with no output, when a build reads a second repository or worktree, when the user asks why builds are slow or queued, which sessions build outside the pool, or mentions slot, `SLOT_HOST`, the headroom or the slot web view. Not for installing slot, which is `slot:init`.
 ---
 
 # Building through slot
@@ -47,6 +47,7 @@ prefix the build and test commands inside it, so a slot is held only while one o
 | `slot pnpm build`, `slot npx tsc --noEmit`, `slot scripts/zig.sh build`, `slot pytest -q` | holds one slot |
 | anything else | holds one slot |
 | `slot --tokens 4 ./build.sh` for a script that starts `docker run --cpus 4` | holds the 4 slots named, capped at the slots in circulation; use it for any command whose CPUs the daemon cannot see |
+| `slot --needs gpu cargo test -p render` (or `SLOT_NEEDS=gpu`, or `[needs]` in `.slot.toml`) for a test that runs on the GPU | runs only where the device is: this host when it has one, else a build node that advertises one, never a node without it; it holds the GPU while it runs, so a second GPU job waits (`waiting: device gpu: in use by job N`). Not `--here`: that is for a step that needs this host's credentials |
 | `slot --priority low cargo build --release` (or `SLOT_PRIORITY=low`) | queues behind `normal` and `high` jobs (`high` goes first, `urgent` is for repairing the pool and may use held-back slots); a rule from `slot priority set <repo> <level>` wins, and after 30 min of waiting any job counts as `high` |
 
 Test binaries in rust, go and wrapper jobs get `RUST_TEST_THREADS`, `NEXTEST_TEST_THREADS` and
@@ -169,6 +170,9 @@ ones. If the server cannot be reached, the command runs locally and `slot` says 
   worktree each.
 - Tests that need docker, a database, a kind cluster or a port on this machine fail on the server;
   run those with `slot --local`.
+- A test that needs a device (a GPU for Vulkan) gets `slot --needs gpu`: the job then goes to
+  this machine's daemon whatever `SLOT_HOST` says, and runs here or on a node that has the
+  device. A job that needs a device no host has is refused with exit 2 and runs nowhere.
 
 ## Building across repositories
 

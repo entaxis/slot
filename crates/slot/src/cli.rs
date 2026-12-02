@@ -29,6 +29,24 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub here: bool,
 
+    /// A device the job needs, such as `gpu` for a test that runs on the
+    /// GPU: the daemon runs the job only where the device is, here when this
+    /// host has it (`slot serve --devices`), else on a build node that has
+    /// it, never on one without it, and the job holds one unit of it while
+    /// it runs, so two GPU jobs on one host run one after the other. Repeat,
+    /// or separate with `,`, for more. With `SLOT_HOST` the job still goes
+    /// to this machine's daemon, which places it. `slot status` shows
+    /// `local: needs gpu` under such a job, and `waiting: device gpu: in use
+    /// by job N` while it waits for the device.
+    #[arg(
+        long,
+        global = true,
+        env = "SLOT_NEEDS",
+        value_name = "DEVICE",
+        value_delimiter = ','
+    )]
+    pub needs: Vec<String>,
+
     /// Slots the job holds, in place of the count slot derives from the
     /// command. For work the daemon cannot see, such as a script that
     /// starts `docker run --cpus 4`: `slot --tokens 4 ./build.sh`. The
@@ -358,6 +376,15 @@ pub struct ServeArgs {
         value_delimiter = ':'
     )]
     pub same_path_root: Vec<PathBuf>,
+    /// The devices of this host that jobs may need, with their units:
+    /// `gpu` (one unit), `gpu=2` (two jobs share it), `gpu,fpga=1`, or
+    /// `none`. A job that names a device (`slot --needs gpu`) holds one unit
+    /// of it while it runs, so with `gpu=1` two GPU jobs run one after the
+    /// other; a node with the device takes such jobs, one without it never
+    /// does. Without this option the daemon counts one `gpu` per render node
+    /// in `/dev/dri` (`renderD*`) when it starts.
+    #[arg(long, env = "SLOT_DEVICES", value_name = "LIST")]
+    pub devices: Option<String>,
 }
 
 /// `slot proxy` options.
@@ -1130,6 +1157,10 @@ impl ServeArgs {
             cluster_file: (self.cluster_file.as_os_str() != "off")
                 .then(|| self.cluster_file.clone()),
             same_path_roots: self.same_path_root.clone(),
+            devices: match &self.devices {
+                Some(spec) => crate::devices::parse(spec).map_err(anyhow::Error::msg)?,
+                None => crate::devices::detect(),
+            },
         })
     }
 }
@@ -1152,6 +1183,19 @@ mod tests {
         assert!(cli.here);
         assert!(matches!(cli.command, Cmd::Run(_)));
         assert!(!parse(&["git", "clone", "x"]).unwrap().here);
+    }
+
+    #[test]
+    fn needs_is_a_global_flag_that_repeats_and_splits_at_commas() {
+        let cli = parse(&["--needs", "gpu", "cargo", "test"]).unwrap();
+        assert_eq!(cli.needs, ["gpu"]);
+        let cli = parse(&["run", "--needs", "gpu,fpga", "--needs", "x", "--", "make"]).unwrap();
+        assert_eq!(cli.needs, ["gpu", "fpga", "x"]);
+        assert!(matches!(cli.command, Cmd::Run(_)));
+        let Cmd::Serve(s) = parse(&["serve", "--devices", "gpu=2"]).unwrap().command else {
+            panic!("serve");
+        };
+        assert_eq!(s.devices.as_deref(), Some("gpu=2"));
     }
 
     #[test]

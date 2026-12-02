@@ -192,6 +192,11 @@ pub struct Config {
     /// Directories under which a remote client may mirror its tree at its
     /// own absolute path (`--same-path-root`); empty refuses such jobs.
     pub same_path_roots: Vec<PathBuf>,
+    /// The devices of this host and their units (`--devices`, else
+    /// [`crate::devices::detect`]): a job that needs one runs here only
+    /// while a unit is free, and one this host lacks goes to a node that
+    /// has it or is refused.
+    pub devices: crate::devices::Devices,
 }
 
 /// systemd slice the scopes of jobs under `--memory-max` run in; the
@@ -386,6 +391,43 @@ fn build_dir(l: &Live) -> Option<&str> {
 /// `None` when `id` is not a local cargo job that compiles. Of several jobs
 /// of one kind it names the one with the lowest id (`ahead`: the one served
 /// first).
+/// Why job `id`, which needs the devices `needs`, may not start on this host
+/// with the devices `have` ([`crate::devices::wait`]): the units are held by
+/// the jobs of `active` that claimed their start here and need them. A job
+/// handed to a node holds none here.
+fn device_wait(
+    active: &BTreeMap<i64, Live>,
+    have: &crate::devices::Devices,
+    id: i64,
+    needs: &[String],
+) -> Option<String> {
+    let holders: Vec<(i64, &[String])> = active
+        .iter()
+        .filter(|(o, l)| {
+            **o != id
+                && l.claimed
+                && !l.job.needs.is_empty()
+                && matches!(l.job.node.as_str(), "" | LOCAL_NODE)
+        })
+        .map(|(o, l)| (*o, l.job.needs.as_slice()))
+        .collect();
+    crate::devices::wait(needs, have, &holders)
+}
+
+/// How the wait of a job for the devices it needs ended
+/// ([`Server::device_ready`]).
+#[derive(Debug, PartialEq, Eq)]
+enum DeviceReady {
+    /// A unit of each is free here.
+    Here,
+    /// A node that has them took the job: it goes there.
+    Node(spill::Target),
+    /// The client went away.
+    Gone,
+    /// This host lacks one and the job may not go to a node: the text says so.
+    Nowhere(String),
+}
+
 fn target_use(active: &BTreeMap<i64, Live>, id: i64, now: i64, settle: i64) -> Option<TargetUse> {
     let me = active.get(&id)?;
     let dir = build_dir(me)?;
@@ -1984,6 +2026,11 @@ impl Server {
         {
             return self.reply(&tx, 127, Some(format!("slot: {e}; not queued")));
         }
+        // A job that needs a device this host lacks runs only on a node that
+        // has it; with none that may, it would fail wherever it ran.
+        if let Some(msg) = self.no_place(&req) {
+            return self.reply(&tx, 2, Some(msg));
+        }
         // The job gets no `CARGO_NET_OFFLINE` after its fetch: a compile
         // cache keys every `CARGO_*` variable, and cargo inside a generic
         // job, which gets no fetch, would then share no entry with it.
@@ -2054,6 +2101,7 @@ impl Server {
             .map(crate::sccache::cache_warnings)
             .unwrap_or_default();
         let project = crate::project::cached(&cwd).unwrap_or_default();
+        let local_reason = self.local_reason_of(&req);
         let out = Arc::new(Ring::new(OUTPUT_KEEP));
         let (id, share) = {
             let mut g = self.inner.lock().expect("server lock");
@@ -2103,7 +2151,7 @@ impl Server {
                 peak_rss: 0,
                 wait_reason: String::new(),
                 waits,
-                local_reason: spill::local_reason(&req, self.remotes.spills()),
+                local_reason,
                 target_dir: target_dir
                     .as_ref()
                     .map(|t| t.to_string_lossy().into_owned())
@@ -2140,6 +2188,7 @@ impl Server {
                 warm: req.warm,
                 cancel_reason: String::new(),
                 sync_ignored: None,
+                needs: req.needs.clone(),
                 phase: String::new(),
                 read_bytes: None,
                 direct: false,
@@ -2252,8 +2301,9 @@ impl Server {
         let mut told_target = false;
         // Whether the job may go to a remote node of the cluster file.
         let mut may_spill = self.spill_eligible(id, &req);
+        let mut told_device = false;
         let held = loop {
-            if may_spill && let Some(t) = self.spill_pick(id) {
+            if may_spill && let Some(t) = self.spill_pick(id, &req.needs) {
                 match self
                     .run_spilled(id, &req, &cwd, t, &tx, gone.clone(), &out)
                     .await?
@@ -2263,6 +2313,43 @@ impl Server {
                         continue;
                     }
                     Ran::Finished => return Some(()),
+                }
+            }
+            if !req.needs.is_empty() {
+                match self
+                    .device_ready(
+                        id,
+                        &req.needs,
+                        may_spill,
+                        &tx,
+                        gone.clone(),
+                        &mut told_device,
+                    )
+                    .await
+                {
+                    DeviceReady::Here => {}
+                    DeviceReady::Node(t) => match self
+                        .run_spilled(id, &req, &cwd, t, &tx, gone.clone(), &out)
+                        .await?
+                    {
+                        Ran::Requeue => {
+                            may_spill = false;
+                            continue;
+                        }
+                        Ran::Finished => return Some(()),
+                    },
+                    DeviceReady::Gone => return self.finish(id, &tx, cancelled).ok(),
+                    DeviceReady::Nowhere(msg) => {
+                        let end = End {
+                            state: JobState::Failed,
+                            code: 2,
+                            cpu: None,
+                            client_code: 2,
+                            msg: Some(msg),
+                            note_wait: false,
+                        };
+                        return self.finish(id, &tx, end).ok();
+                    }
                 }
             }
             if !self.admission_open(gone.clone()).await {
@@ -2349,7 +2436,7 @@ impl Server {
                     }
                     // A node has room for it: it leaves the queue and goes.
                     () = tokio::time::sleep(spill::TICK), if may_spill => {
-                        if self.spill_due(id) && self.remotes.has_room(now_ms()) {
+                        if self.spill_due(id) && self.remotes.has_room(now_ms(), &req.needs) {
                             break true;
                         }
                     }
@@ -2388,7 +2475,11 @@ impl Server {
                     .is_some_and(|u| u.starting.is_some() || u.ahead.is_some());
                 let cpu = self.cpu_verdict(&g, cpu_limits, id, now_ms());
                 let cpu_held = matches!(cpu, cpu_limit::Verdict::Held(_));
-                if *self.upgrading.borrow() || g.handing_over || taken || cpu_held {
+                // Of two jobs that need the last unit of a device, the one
+                // that claims first under this lock takes it.
+                let device_held = !req.needs.is_empty()
+                    && device_wait(&g.active, &self.cfg.devices, id, &req.needs).is_some();
+                if *self.upgrading.borrow() || g.handing_over || taken || cpu_held || device_held {
                     if let Some(l) = g.active.get_mut(&id) {
                         l.waiter = None;
                     }
@@ -3106,6 +3197,114 @@ impl Server {
             tokio::select! {
                 () = tokio::time::sleep(self.cfg.target_poll) => {}
                 () = client_gone(gone.clone()) => return false,
+            }
+        }
+    }
+
+    /// Why `req` cannot run anywhere, for the client: it needs a device this
+    /// host lacks, and it may not go to a node (a remote client's job, one
+    /// kept here for a reason) or no node that takes jobs has the device or
+    /// may have it (one that has not answered yet). `None` when it has a
+    /// place.
+    fn no_place(&self, req: &Request) -> Option<String> {
+        if req.needs.is_empty() {
+            return None;
+        }
+        let lacks = crate::devices::missing(&req.needs, &self.cfg.devices);
+        if lacks.is_empty() {
+            return None;
+        }
+        let may_go = spill::refusal(req).is_none() && self.remotes.with_devices(&req.needs, true);
+        (!may_go).then(|| {
+            format!(
+                "slot: the job {}: this host has no {} (slot serve --devices: {}) and no build \
+                 node that takes jobs has it; not queued",
+                crate::devices::reason(&req.needs),
+                lacks.join(", "),
+                crate::devices::render(&self.cfg.devices),
+            )
+        })
+    }
+
+    /// The `local_reason` of a new job of `req`: why it stays here
+    /// ([`spill::local_reason`]), else, for a job that needs a device no
+    /// node advertises while nodes take jobs, `needs <device>`.
+    fn local_reason_of(&self, req: &Request) -> String {
+        let spills = self.remotes.spills();
+        let r = spill::local_reason(req, spills);
+        if r.is_empty()
+            && spills
+            && !req.needs.is_empty()
+            && !self.remotes.with_devices(&req.needs, false)
+        {
+            return crate::devices::reason(&req.needs);
+        }
+        r
+    }
+
+    /// Waits until job `id`, which needs the devices `needs`, may start here
+    /// as far as they go ([`device_wait`]), outside the queue for slots, so
+    /// the jobs behind it start meanwhile. A job that may go to a node
+    /// (`may_spill`) leaves the wait with a place on one that has the devices
+    /// and room.
+    /// Tells the client once why it waits (`told`).
+    async fn device_ready(
+        &self,
+        id: i64,
+        needs: &[String],
+        may_spill: bool,
+        tx: &mpsc::UnboundedSender<Frame>,
+        gone: watch::Receiver<bool>,
+        told: &mut bool,
+    ) -> DeviceReady {
+        let lacks = !crate::devices::covers(&self.cfg.devices, needs);
+        if lacks && !may_spill {
+            return DeviceReady::Nowhere(format!(
+                "slot: job {id} {}: this host has none and it may not go to a build node; not run",
+                crate::devices::reason(needs)
+            ));
+        }
+        loop {
+            let wait = {
+                let g = self.inner.lock().expect("server lock");
+                device_wait(&g.active, &self.cfg.devices, id, needs)
+            };
+            let reason = match &wait {
+                Some(w) if lacks => format!("{w}; waiting for a build node with it"),
+                Some(w) => w.clone(),
+                None => String::new(),
+            };
+            let changed = {
+                let mut g = self.inner.lock().expect("server lock");
+                g.active.get_mut(&id).is_some_and(|l| {
+                    crate::waits::set(
+                        &mut l.job,
+                        &mut l.holding,
+                        crate::waits::DEVICE,
+                        &reason,
+                        now_ms(),
+                    )
+                })
+            };
+            if changed {
+                self.publish(id);
+            }
+            if wait.is_none() {
+                return DeviceReady::Here;
+            }
+            if may_spill && let Some(t) = self.spill_pick(id, needs) {
+                return DeviceReady::Node(t);
+            }
+            if !*told {
+                let _ = tx.send(Frame::Info {
+                    msg: format!("slot: job {id} waiting: {reason}"),
+                });
+                eprintln!("slot: job {id} waiting: {reason}");
+                *told = true;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(self.cfg.target_poll) => {}
+                () = client_gone(gone.clone()) => return DeviceReady::Gone,
             }
         }
     }
@@ -5145,6 +5344,7 @@ impl Server {
         let evicted = self.evict.lock().expect("evict lock").free;
         local_node(&LocalFacts {
             cluster: &self.host,
+            devices: &self.cfg.devices,
             cpus: self.cores,
             slots: self.pool.limit() as u32,
             memory: admission::parse_meminfo_total(&meminfo).unwrap_or(0),
@@ -5199,6 +5399,8 @@ fn on_local_node(mut j: Job) -> Job {
 /// What the daemon knows of its own machine, read for `GET /api/nodes`.
 struct LocalFacts<'a> {
     cluster: &'a str,
+    /// The devices of the host (`slot serve --devices`).
+    devices: &'a crate::devices::Devices,
     cpus: u32,
     slots: u32,
     /// `MemTotal`, bytes.
@@ -5283,6 +5485,7 @@ fn local_node(f: &LocalFacts<'_>) -> Node {
         load1: f.host.load1,
         ended_hour: Some(f.ended.last_hour(f.now)),
         ended_hours: Some(f.ended.hours(f.now)),
+        devices: f.devices.clone(),
     }
 }
 

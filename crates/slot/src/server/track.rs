@@ -85,6 +85,7 @@ fn row(id: i64, req: &Request, t: &Track, now: i64) -> Job {
         phase: t.phase.clone(),
         read_bytes: None,
         direct: true,
+        needs: Vec::new(),
     }
 }
 
