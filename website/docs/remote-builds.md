@@ -359,6 +359,11 @@ longer than `SLOT_SYNC_LIMIT` (default 5 min), is killed with its ssh, with
 rsync that someone else kills ends the same way. The job is never sent to the server after a sync
 that did not finish. A fetch and the return sync are watched the same way.
 
+Files that other jobs of the same tree write or delete during the sync do not fail it. When rsync
+ends because a file vanished (exit 24) or changed while it was read (exit 23), `slot` runs it
+again, at most twice more within `SLOT_SYNC_LIMIT`; a file that still vanishes is taken as gone,
+and the rest reaches the server. Any other rsync failure fails the sync as above.
+
 ## The job on the workstation
 
 From before it scans the tree to the job's end, the client shows its job on the workstation's
