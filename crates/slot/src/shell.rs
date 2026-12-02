@@ -25,6 +25,9 @@
 //!   itself, any other path, a symbolic link at or below the root, and a
 //!   tree a queued or running job of the daemon (read from `--http`) uses;
 //!   `slot nodes forget` runs it;
+//! - `slot priority-rule <pattern> <level|unset>`, read-write: sets or
+//!   removes one priority rule on the node daemon (read from `--http`);
+//!   an endpoint passes its rules on with it;
 //! - `slot proxy`, `slot cancel <id>` and `slot __siblings <ws-root> <id>
 //!   <key> [<tree>]`, run by this binary whatever path the client named; the
 //!   workspace root must be this server's;
@@ -116,6 +119,15 @@ pub enum Plan {
     /// Remove a tree that reached this node: a workspace mirror
     /// `<ws-root>/<id>` or a tree below a same-path root ([`forget`]).
     Forget(PathBuf),
+    /// Set the priority rule for repositories `pattern` to `level`, or
+    /// with `None` remove it, on the node daemon's web address: an
+    /// endpoint passes its rules on to its nodes.
+    PriorityRule {
+        /// Repository name or glob.
+        pattern: String,
+        /// The level; `None` removes the rule.
+        level: Option<crate::types::Priority>,
+    },
 }
 
 /// The directories a client's paths may name.
@@ -233,6 +245,15 @@ pub fn split(line: &str) -> Result<Vec<String>, String> {
         words.push(cur);
     }
     Ok(words)
+}
+
+/// Whether `p` is a repository pattern a node takes from its endpoint:
+/// letters, digits, `._-+@/` and the glob `*`, at most 200 bytes.
+pub fn rule_pattern(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= 200
+        && p.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-+@/*".contains(c))
 }
 
 /// Decides what to run for `SSH_ORIGINAL_COMMAND` = `line`. `home` is the
@@ -1077,6 +1098,43 @@ mod tests {
         ] {
             assert!(p(&bad).is_err(), "accepted: {bad}");
         }
+    }
+
+    /// An endpoint passes a priority rule on to its node: a pattern, a glob
+    /// quoted, and a level or `unset`. The command an endpoint builds is
+    /// the one the node takes.
+    #[test]
+    fn the_priority_rule_step_takes_a_pattern_and_a_level() {
+        use crate::types::Priority;
+        let rule = |pattern: &str, level| Plan::PriorityRule {
+            pattern: pattern.into(),
+            level,
+        };
+        assert_eq!(
+            p("slot priority-rule bulk low"),
+            Ok(rule("bulk", Some(Priority::Low)))
+        );
+        assert_eq!(
+            p("slot priority-rule 'web-*' high"),
+            Ok(rule("web-*", Some(Priority::High)))
+        );
+        assert_eq!(p("slot priority-rule bulk unset"), Ok(rule("bulk", None)));
+        for bad in [
+            "slot priority-rule bulk",
+            "slot priority-rule bulk lowest",
+            "slot priority-rule 'a b' low",
+            "slot priority-rule '' low",
+            "slot priority-rule web-* low",
+        ] {
+            assert!(p(bad).is_err(), "accepted: {bad}");
+        }
+        let node = &crate::hostconfig::parse("[remote.n]\nssh = \"ssh n\"\n").unwrap()[0];
+        for (pattern, level) in [("web-*", Some(Priority::Low)), ("bulk", None)] {
+            let argv = node.priority_command(pattern, level).unwrap();
+            assert_eq!(argv[..2], ["ssh", "n"]);
+            assert_eq!(p(&argv[2..].join(" ")), Ok(rule(pattern, level)));
+        }
+        assert!(node.priority_command("a b", None).is_err());
     }
 
     #[test]

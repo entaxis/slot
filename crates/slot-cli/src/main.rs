@@ -280,6 +280,15 @@ fn shell(args: &slot::cli::ShellArgs) -> i32 {
             siblings(&ws, &id, &key)
         }
         Ok(Plan::CargoGit(wanted)) => cargo_git(&wanted),
+        Ok(Plan::PriorityRule { pattern, level }) => {
+            match slot::status::priority(&args.http, Some((&pattern, level))) {
+                Ok(_) => 0,
+                Err(e) => {
+                    eprintln!("slot shell: priority-rule: {e:#}");
+                    1
+                }
+            }
+        }
         Ok(Plan::Forget(path)) => {
             match slot::shell::forget_step(&args.http, &path, &home.join(&ws)) {
                 Ok(lines) => {

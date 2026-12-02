@@ -2,8 +2,10 @@
 //! time with `slot priority set` and kept across restarts in [`FILE`].
 //!
 //! A job's level is the rule for its repository, else the level it asked
-//! for itself (`--priority`, `SLOT_PRIORITY`), else `normal`. A job that
-//! has waited longer than the promotion delay is ordered as `high`, so no
+//! for itself (`--priority`, `SLOT_PRIORITY`), else `normal`. A queued job
+//! goes up one level for each promotion delay it waited, up to `high`: a
+//! `normal` job is `high` after one delay, a `low` job `normal` after one
+//! and `high` after two, so `low` stays behind fresh `normal` work and no
 //! level waits forever. The delay is the daemon's `--promote-after` until
 //! `slot priority promote-after` sets one at run time, kept in [`FILE`] too.
 //!
@@ -11,6 +13,7 @@
 //! it until it has waited `--pass-for`, and a job predicted to run at most
 //! [`SHORT_MS`] stands ahead of the passable jobs that are not short.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -38,7 +41,7 @@ pub struct Table {
     /// The rules, in the order they were set.
     #[serde(default)]
     pub rules: Vec<Rule>,
-    /// Seconds after which a queued job is ordered as `high`, set with
+    /// Seconds after which a queued job goes up a level, set with
     /// `slot priority promote-after`; 0 never promotes. `None`, and absent
     /// from the file: the daemon's `--promote-after` applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -144,8 +147,9 @@ pub fn rule_for<'a>(rules: &'a [Rule], repo: &str) -> Option<&'a Rule> {
 }
 
 /// The level a queued job of `repo` is ordered by, and whether it is
-/// `high` only because it has waited `waited`, longer than `promote_after`
-/// (zero never promotes). A rule wins over the job's own level `own`.
+/// above its own only because it has waited `waited`: one level up for
+/// each `promote_after` it waited, up to `high` (zero never promotes). A
+/// rule wins over the job's own level `own`.
 pub fn level(
     rules: &[Rule],
     repo: &str,
@@ -154,7 +158,10 @@ pub fn level(
     promote_after: Duration,
 ) -> (Priority, bool) {
     let set = rule_for(rules, repo).map_or_else(|| own.unwrap_or_default(), |r| r.level);
-    if set > Priority::High && !promote_after.is_zero() && waited > promote_after {
+    if promote_after.is_zero() {
+        return (set, false);
+    }
+    if set > Priority::High && waited > promote_after {
         return (Priority::High, true);
     }
     (set, false)
@@ -178,14 +185,72 @@ pub fn place(
     crate::jobserver::Place {
         short: passable && predicted_ms.is_some_and(|ms| ms <= SHORT_MS),
         passable,
+        behind: false,
     }
+}
+
+/// One queued or running job, for [`over_share`].
+#[derive(Debug, Clone, Copy)]
+pub struct JobUse<'a> {
+    /// Its repository.
+    pub repo: &'a str,
+    /// Queued; else it runs.
+    pub queued: bool,
+    /// The CPUs it uses now (a running job).
+    pub cores: f64,
+}
+
+/// What the running jobs of a repository use of the CPUs, and its fair
+/// share of them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RepoShare {
+    /// CPUs its running jobs use.
+    pub used: f64,
+    /// Its fair share: the CPUs over the repositories with a queued or
+    /// running job.
+    pub fair: f64,
+}
+
+/// The repositories whose running jobs use their fair share of `cpus` or
+/// more while a job of a repository under its share waits: their queued
+/// jobs stand behind the others of their level
+/// ([`Place::behind`](crate::jobserver::Place::behind)). A slot's count
+/// does not bound a job's CPUs, so a repository whose jobs each hold one
+/// slot and use several CPUs would otherwise take the host while every
+/// other repository waits.
+pub fn over_share(jobs: &[JobUse<'_>], cpus: f64) -> BTreeMap<String, RepoShare> {
+    if jobs.len() < usize::MAX {
+        let _ = cpus;
+        return BTreeMap::new();
+    }
+    let mut used: BTreeMap<&str, f64> = BTreeMap::new();
+    let mut waiting: BTreeSet<&str> = BTreeSet::new();
+    for j in jobs {
+        let u = used.entry(j.repo).or_default();
+        if j.queued {
+            waiting.insert(j.repo);
+        } else {
+            *u += j.cores;
+        }
+    }
+    if used.len() < 2 || cpus <= 0.0 {
+        return BTreeMap::new();
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let fair = cpus / used.len() as f64;
+    let over = |r: &str| used.get(r).is_some_and(|&u| u > 0.0 && u >= fair);
+    used.iter()
+        .filter(|(r, _)| over(r))
+        .filter(|(r, _)| waiting.iter().any(|w| w != *r && !over(w)))
+        .map(|(r, &u)| ((*r).to_string(), RepoShare { used: u, fair }))
+        .collect()
 }
 
 /// The value of `slot priority promote-after` and of `promote_after_s` in
 /// the body of `PUT /api/priority`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromoteAfter {
-    /// A queued job is ordered as `high` after this many seconds; 0 never
+    /// A queued job goes up a level after this many seconds; 0 never
     /// promotes. In JSON a number.
     Seconds(u64),
     /// The daemon's `--promote-after` applies again. In JSON `null`.
@@ -263,7 +328,7 @@ pub struct View {
     /// The rules, in the order they were set.
     #[serde(default)]
     pub rules: Vec<Rule>,
-    /// Seconds after which a queued job is ordered as `high`, as in force
+    /// Seconds after which a queued job goes up a level, as in force
     /// now (the delay set at run time, else the daemon's
     /// `--promote-after`); 0 = never.
     #[serde(default)]
@@ -506,6 +571,81 @@ mod tests {
         );
     }
 
+    /// A `low` job goes up one level per delay: `normal` after one, `high`
+    /// after two. It does not overtake `normal` work that waited less.
+    #[test]
+    fn a_low_job_is_promoted_one_level_per_delay() {
+        let rules = vec![rule("bulk", Priority::Low)];
+        let delay = Duration::from_secs(300);
+        let min = |m: u64| Duration::from_secs(m * 60);
+        assert_eq!(
+            level(&rules, "bulk", None, min(4), delay),
+            (Priority::Low, false)
+        );
+        assert_eq!(
+            level(&rules, "bulk", None, min(6), delay),
+            (Priority::Normal, true),
+            "one delay: normal, not high"
+        );
+        assert_eq!(
+            level(&rules, "bulk", None, min(10), delay),
+            (Priority::Normal, true),
+            "exactly two delays is not past them"
+        );
+        assert_eq!(
+            level(&rules, "bulk", None, min(11), delay),
+            (Priority::High, true)
+        );
+        assert_eq!(
+            level(&rules, "web", None, min(6), delay),
+            (Priority::High, true),
+            "normal is high after one delay"
+        );
+    }
+
+    /// Over the CPUs of the host, a repository whose running jobs use its
+    /// fair share or more while another repository's job waits is over its
+    /// share; alone, or with nobody else waiting, it is not.
+    #[test]
+    fn a_repository_over_its_fair_share_stands_behind_the_others() {
+        let job = |repo, queued, cores| JobUse {
+            repo,
+            queued,
+            cores,
+        };
+        let mut jobs: Vec<JobUse<'_>> = (0..21).map(|_| job("bulk", false, 1.5)).collect();
+        jobs.push(job("bulk", true, 0.0));
+        jobs.push(job("web", true, 0.0));
+        jobs.push(job("api", true, 0.0));
+        let over = over_share(&jobs, 32.0);
+        let fair = 32.0 / 3.0;
+        assert_eq!(
+            over.into_iter().collect::<Vec<_>>(),
+            [("bulk".to_string(), RepoShare { used: 31.5, fair })]
+        );
+        // Nobody else waits: the repository may use the host.
+        let alone: Vec<_> = jobs.iter().copied().filter(|j| j.repo == "bulk").collect();
+        assert!(over_share(&alone, 32.0).is_empty());
+        let others_run: Vec<_> = jobs
+            .iter()
+            .map(|j| JobUse {
+                queued: j.queued && j.repo == "bulk",
+                ..*j
+            })
+            .collect();
+        assert!(
+            over_share(&others_run, 32.0).is_empty(),
+            "the other repositories run: none of theirs waits"
+        );
+        // Under its share: not behind.
+        let light = [
+            job("bulk", false, 4.0),
+            job("bulk", true, 0.0),
+            job("web", true, 0.0),
+        ];
+        assert!(over_share(&light, 32.0).is_empty());
+    }
+
     #[test]
     fn a_job_that_waited_past_the_limit_is_ordered_high() {
         let rules = vec![rule("repo-a", Priority::Low)];
@@ -516,7 +656,7 @@ mod tests {
             (Priority::Low, false)
         );
         assert_eq!(
-            level(&rules, "repo-a", None, min(31), limit),
+            level(&rules, "repo-a", None, min(61), limit),
             (Priority::High, true)
         );
         assert_eq!(
@@ -564,10 +704,12 @@ mod tests {
             Place {
                 short: true,
                 passable: true,
+                behind: false,
             },
             Place {
                 short: false,
                 passable: true,
+                behind: false,
             },
         );
         assert_eq!(at(Some(5_000), 0), short, "5 s is short");

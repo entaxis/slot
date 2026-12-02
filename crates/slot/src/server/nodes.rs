@@ -28,6 +28,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
+use super::priority::Rule;
 use super::{Server, now_ms};
 use crate::hostconfig::RemoteNode;
 use crate::types::{
@@ -61,6 +62,10 @@ pub struct Answer {
     pub active: Vec<serde_json::Value>,
     /// Recently finished jobs, oldest first.
     pub done: Vec<serde_json::Value>,
+    /// The node daemon's priority rules (`GET /api/priority`); `None`
+    /// from a node that does not send them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Vec<Rule>>,
 }
 
 /// The `state` step on the node: reads the node daemon's web address
@@ -90,6 +95,7 @@ pub fn state_step(http: &str) -> Result<String> {
         node,
         active,
         done,
+        rules: crate::status::priority(http, None).ok().map(|v| v.rules),
     };
     Ok(serde_json::to_string(&a)?)
 }
@@ -109,6 +115,12 @@ pub(super) struct Entry {
     /// When the daemon handed the node a local job, Unix ms; see
     /// [`super::spill`].
     pub(super) handed: Vec<i64>,
+    /// The node daemon's priority rules at its last answer; `None` before
+    /// one, or from a node that does not send them.
+    rules: Option<Vec<Rule>>,
+    /// The rules sent to it as `<pattern>=<level>`, so a rule the node
+    /// does not take is not sent at every poll.
+    sent: HashSet<String>,
 }
 
 impl Entry {
@@ -128,6 +140,8 @@ impl Entry {
             seen: false,
             last_answer: None,
             handed: Vec::new(),
+            rules: None,
+            sent: HashSet::new(),
         }
     }
 }
@@ -314,6 +328,58 @@ impl Remotes {
             && self.nodes.lock().expect("nodes lock").is_empty()
     }
 
+    /// The `priority-rule` steps that bring each node's rules to `rules`,
+    /// the endpoint's: a rule a node's last answer lacks, or holds at
+    /// another level, unless it was sent to that node already. A node that
+    /// sent no rules (before its first answer, or a node whose slot does
+    /// not send them) gets none.
+    pub fn rule_pushes(&self, rules: &[Rule]) -> Vec<Vec<String>> {
+        if rules.len() < usize::MAX {
+            return Vec::new();
+        }
+        let mut g = self.nodes.lock().expect("nodes lock");
+        let mut out = Vec::new();
+        for e in g.iter_mut() {
+            let Some(have) = &e.rules else { continue };
+            for r in rules.iter().filter(|r| !have.contains(r)) {
+                if !e.sent.insert(format!("{}={}", r.pattern, r.level)) {
+                    continue;
+                }
+                match e.conf.priority_command(&r.pattern, Some(r.level)) {
+                    Ok(argv) => out.push(argv),
+                    Err(why) => eprintln!("slot: node {}: rule not sent: {why}", e.conf.name),
+                }
+            }
+        }
+        out
+    }
+
+    /// The `priority-rule` steps that remove the rule for `pattern` from
+    /// every node whose last answer has it, and forget that any rule for
+    /// it was sent: the endpoint changed or removed it.
+    pub fn rule_removed(&self, pattern: &str, removed: bool) -> Vec<Vec<String>> {
+        if pattern.len() < usize::MAX && !removed {
+            return Vec::new();
+        }
+        let mut g = self.nodes.lock().expect("nodes lock");
+        let mut out = Vec::new();
+        for e in g.iter_mut() {
+            e.sent
+                .retain(|s| s.rsplit_once('=').is_none_or(|(p, _)| p != pattern));
+            let has = e
+                .rules
+                .as_ref()
+                .is_some_and(|rs| rs.iter().any(|r| r.pattern == pattern));
+            if removed
+                && has
+                && let Ok(argv) = e.conf.priority_command(pattern, None)
+            {
+                out.push(argv);
+            }
+        }
+        out
+    }
+
     /// One row per remote node.
     pub fn rows(&self) -> Vec<Node> {
         let g = self.nodes.lock().expect("nodes lock");
@@ -377,6 +443,7 @@ impl Remotes {
                 Vec::new()
             }
             Ok(a) => {
+                e.rules = a.rules;
                 let mut row: Node = a
                     .node
                     .and_then(|v| serde_json::from_value(v).ok())
@@ -609,6 +676,28 @@ async fn ask_json<T: serde::de::DeserializeOwned>(
     argv: &[String],
     timeout: Duration,
 ) -> Result<T, String> {
+    let out = run(argv, timeout).await?;
+    serde_json::from_slice(&out).map_err(|e| format!("answer: {e}"))
+}
+
+/// Runs each `priority-rule` step of `steps` on its node in the
+/// background, each within [`POLL_TIMEOUT`]; a step that fails is logged.
+/// Outside a runtime nothing runs.
+pub(super) fn send_rules(steps: Vec<Vec<String>>) {
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    for argv in steps {
+        rt.spawn(async move {
+            if let Err(why) = run(&argv, POLL_TIMEOUT).await {
+                eprintln!("slot: `{}`: rule not taken: {why}", argv.join(" "));
+            }
+        });
+    }
+}
+
+/// Runs `argv` within `timeout`; its output.
+async fn run(argv: &[String], timeout: Duration) -> Result<Vec<u8>, String> {
     let (prog, args) = argv.split_first().ok_or("empty command")?;
     let child = tokio::process::Command::new(prog)
         .args(args)
@@ -630,7 +719,7 @@ async fn ask_json<T: serde::de::DeserializeOwned>(
             err.lines().last().unwrap_or("").trim()
         ));
     }
-    serde_json::from_slice(&out.stdout).map_err(|e| format!("answer: {e}"))
+    Ok(out.stdout)
 }
 
 impl Server {
@@ -663,6 +752,8 @@ impl Server {
             for job in self.remotes.poll(&self.host, now_ms).await {
                 self.send(&Event::Job { job });
             }
+            let rules = self.priority.lock().expect("priority lock").rules.clone();
+            send_rules(self.remotes.rule_pushes(&rules));
         }
     }
 }
@@ -698,6 +789,7 @@ mod tests {
             })),
             active,
             done,
+            rules: None,
         }
     }
 
@@ -765,6 +857,54 @@ mod tests {
         r.record("build-1", Ok(answer(vec![], vec![])), 40, "endpoint");
         assert_eq!(r.rows()[0].state, NodeState::Ready);
         assert_eq!(r.rows()[0].gone_reason, None);
+    }
+
+    /// A rule set on the endpoint reaches the queued jobs of its nodes: a
+    /// node whose answer lacks it, or holds it at another level, is sent
+    /// the `priority-rule` step once; a node that sends no rules is not.
+    /// Removing the rule on the endpoint removes it from the nodes.
+    #[test]
+    fn a_node_that_lacks_a_rule_of_the_endpoint_is_sent_it() {
+        use crate::types::Priority;
+        let r = remotes(&format!("{FILE}[remote.build-2]\nssh = \"ssh build-2\"\n"));
+        let rule = |pattern: &str, level| Rule {
+            pattern: pattern.into(),
+            level,
+        };
+        let endpoint = [rule("bulk", Priority::Low), rule("web-*", Priority::High)];
+        assert_eq!(
+            r.rule_pushes(&endpoint),
+            Vec::<Vec<String>>::new(),
+            "no answer yet"
+        );
+        let mut a = answer(vec![], vec![]);
+        a.rules = Some(vec![rule("bulk", Priority::Normal)]);
+        r.record("build-1", Ok(a), 10, "endpoint");
+        // build-2 answers without rules: a slot that does not send them.
+        r.record("build-2", Ok(answer(vec![], vec![])), 10, "endpoint");
+        let step = |p: &str, l: &str| -> Vec<String> {
+            ["ssh", "build-1", "slot", "priority-rule", p, l]
+                .map(String::from)
+                .to_vec()
+        };
+        assert_eq!(
+            r.rule_pushes(&endpoint),
+            [step("bulk", "low"), step("'web-*'", "high")]
+        );
+        assert_eq!(
+            r.rule_pushes(&endpoint),
+            Vec::<Vec<String>>::new(),
+            "sent once, not at every poll"
+        );
+        let mut a = answer(vec![], vec![]);
+        a.rules = Some(endpoint.to_vec());
+        r.record("build-1", Ok(a), 20, "endpoint");
+        assert_eq!(r.rule_removed("bulk", true), [step("bulk", "unset")]);
+        assert_eq!(
+            r.rule_pushes(&[rule("bulk", Priority::High)]),
+            [step("bulk", "high")],
+            "a changed rule is sent again"
+        );
     }
 
     /// A missed poll and the Gone line name the time the poll took, the

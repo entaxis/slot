@@ -373,6 +373,8 @@ mod tests {
             collected: 0,
             ahead: false,
             queue_class: None,
+            repo_cpus: None,
+            repo_fair_cpus: None,
             share: None,
             share_used: None,
             lent_s: 0.0,

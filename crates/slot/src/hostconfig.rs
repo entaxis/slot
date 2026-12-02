@@ -169,6 +169,34 @@ impl RemoteNode {
         argv
     }
 
+    /// The command that runs the `priority-rule` step on the node: the
+    /// rule for repositories `pattern` gets `level`, or with `None` is
+    /// removed. An error for a pattern [`crate::shell`] would refuse.
+    pub fn priority_command(
+        &self,
+        pattern: &str,
+        level: Option<crate::types::Priority>,
+    ) -> Result<Vec<String>, String> {
+        if !crate::shell::rule_pattern(pattern) {
+            return Err(format!("`{pattern}`: not a pattern a node takes"));
+        }
+        let mut argv = self.state_command();
+        argv.pop();
+        argv.push("priority-rule".to_string());
+        // The node splits words as a shell does: a glob goes quoted.
+        argv.push(if pattern.contains('*') {
+            format!("'{pattern}'")
+        } else {
+            pattern.to_string()
+        });
+        argv.push(
+            level
+                .map_or("unset", crate::types::Priority::as_str)
+                .to_string(),
+        );
+        Ok(argv)
+    }
+
     /// The command that runs the `forget` step on the node for `path`,
     /// quoted for the node's forced command, which splits words as a shell
     /// does: a path of letters, digits and `/._-` as it is, any other in
