@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.48.0 — 2026-12-02
+
 - A job's workspace is one root or several, and every root is synced alike. `slot --root <path>`
   (repeatable, relative to the working directory) names a root beside the repository of the
   working directory, such as a worktree of another repository the build reads; `.slot.toml`

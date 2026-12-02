@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
   "asOf": "2026-12-02",
-  "source": "CHANGELOG.md 0.1.0 to 0.47.0 and docs/design.md sections 10 to 26",
+  "source": "CHANGELOG.md 0.1.0 to 0.48.0 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -376,9 +376,9 @@
     },
     {
       "area": "Remote",
-      "label": "Sibling trees go with a job",
+      "label": "Workspace roots go with a job",
       "status": "shipped",
-      "detail": "A repository's .slot.toml trees lists the sibling checkouts its gate reads; a remote job syncs each to the node under the deny rules of its own tree (0.41.0).",
+      "detail": "A job names more roots than its repository with slot --root or .slot.toml roots (trees before 0.48.0); a remote job syncs each to its own path on the node by the same sync and rules as its own tree (0.41.0, 0.48.0).",
       "href": "/docs/remote-builds#workspace-roots"
     },
     {
