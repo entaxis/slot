@@ -315,7 +315,25 @@ sync_ignored?: boolean,
  * each is, holding one unit of each while it runs. Absent when it needs
  * none, and from an older daemon.
  */
-needs?: Array<string>, };
+needs?: Array<string>, 
+/**
+ * A remote job before it runs on its node, as its client reports it
+ * ([`crate::proto::Track`]): `syncing` while the client scans and
+ * sends the tree, `queued on <host>` once it sent the job. Empty for
+ * any other job, once the job runs, and from an older daemon or
+ * client.
+ */
+phase?: string, 
+/**
+ * With `phase` `syncing`: bytes the client and its rsync read so far.
+ */
+read_bytes?: number, 
+/**
+ * A job whose client sent it to a build server itself (`SLOT_HOST`):
+ * this daemon shows it from before the sync to its end and runs
+ * nothing of it. `node` is the server's ssh host.
+ */
+direct?: boolean, };
 
 export type Unit = { 
 /**

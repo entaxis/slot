@@ -12,6 +12,7 @@ pub mod priority;
 mod ring;
 pub mod spill;
 mod tally;
+mod track;
 mod upgrade;
 mod warm;
 
@@ -533,6 +534,9 @@ struct Inner {
     /// `active` yet, with their connection: a handover in that time passes
     /// them on again with their id and place.
     resuming: BTreeMap<i64, (handover::Queued, Option<u64>)>,
+    /// Remote jobs whose clients show them here and that it does not run
+    /// ([`track`]), by id.
+    tracked: BTreeMap<i64, Job>,
     /// Local target directories jobs built into: repository and last build,
     /// Unix milliseconds. Eviction only ever deletes one of these.
     targets: HashMap<PathBuf, (String, i64)>,
@@ -848,6 +852,7 @@ impl Server {
                 memory,
                 handing_over: false,
                 resuming: BTreeMap::new(),
+                tracked: BTreeMap::new(),
                 targets,
                 ran_in,
                 built,
@@ -1699,7 +1704,8 @@ impl Server {
     }
 
     async fn handle(self: Arc<Self>, stream: UnixStream) {
-        let uid = stream.peer_cred().ok().map(|c| c.uid());
+        let cred = stream.peer_cred().ok();
+        let uid = cred.map(|c| c.uid());
         let Ok(dup) = stream.as_fd().try_clone_to_owned() else {
             return;
         };
@@ -1712,6 +1718,10 @@ impl Server {
         let Ok(req) = serde_json::from_str::<Request>(&line) else {
             return;
         };
+        if req.track.is_some() {
+            drop(wr);
+            return self.track(req, rd, cred.and_then(|c| c.pid())).await;
+        }
         let short = match (req.cancel, req.amend) {
             (Some(id), _) => Some(self.cancel(id, uid).await),
             (None, Some(a)) => Some(self.amend(a)),
@@ -2174,6 +2184,9 @@ impl Server {
                 cancel_reason: String::new(),
                 sync_ignored: None,
                 needs: req.needs.clone(),
+                phase: String::new(),
+                read_bytes: None,
+                direct: false,
             };
             g.active.insert(
                 id,
@@ -5210,7 +5223,11 @@ impl Server {
     /// The running and queued jobs, as `GET /api/state` sends them in
     /// `active`: a queued job carries its marks in the queue.
     fn active_jobs(g: &Inner) -> Vec<Job> {
-        g.active.values().map(Self::shown).collect()
+        g.active
+            .values()
+            .map(Self::shown)
+            .chain(g.tracked.values().cloned())
+            .collect()
     }
 
     /// A running or queued job as the views show it.

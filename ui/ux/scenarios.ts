@@ -286,6 +286,8 @@ function crowded(): Scenario {
   ];
   const running = Array.from({ length: 14 }, (_, i) => job(100 + i, i % 3 === 0 ? { argv: longArgv } : {}));
   const waiting = Array.from({ length: 10 }, (_, i) => queued(114 + i, -100 + i * 9));
+  // A remote build whose client still scans and sends its tree: shown before it is queued anywhere.
+  waiting.push({ ...queued(124, -40), remote: true, direct: true, node: 'build-1', phase: 'syncing', read_bytes: 1_250_000_000, tokens: 0 });
   const finished = Array.from({ length: 40 }, (_, i) => done(60 + i, -900 + i * 20, i % 7 === 0 ? { state: 'failed', exit: 1 } : {}));
   const st = state([...running, ...waiting], finished, 20, 30);
   const long: Chunk[] = Array.from({ length: 80 }, (_, i) => ({
@@ -294,7 +296,7 @@ function crowded(): Scenario {
   }));
   return {
     name: 'crowded', anchor: false,
-    card: 'A busy afternoon: 14 builds, 10 queued, long commands and session titles, output pane open.',
+    card: 'A busy afternoon: 14 builds, 10 queued, one remote build syncing its tree, long commands and session titles, output pane open.',
     state: st, history: history(running, 20, 14, 30, 10), cacheHistory: cacheCalls(), cacheDay: CACHE_DAY,
     steps: [
       { moment: 'loaded', dt_s: 1, events: [tick(s(1), running, 20, 14, 30, 10, 1)] },

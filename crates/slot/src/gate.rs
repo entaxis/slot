@@ -216,6 +216,7 @@ pub fn daemon_request(dir: &Path, id: &str, client: Request, exe: &Path) -> Requ
         warm: false,
         // The sandboxed command holds the devices it needs on this host.
         needs: client.needs,
+        track: None,
     }
 }
 

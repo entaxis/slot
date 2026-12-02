@@ -329,6 +329,9 @@ mod tests {
             cancel_reason: String::new(),
             sync_ignored: None,
             needs: Vec::new(),
+            phase: String::new(),
+            read_bytes: None,
+            direct: false,
         }
     }
 

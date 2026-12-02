@@ -3,6 +3,7 @@ import { computed, reactive } from 'vue';
 import { fmtBytes, fmtDur } from '../lib/format.ts';
 import { sessionHover, sessionName } from '../lib/host.ts';
 import { checkoutLabel, cmdText, jobId, jobKey, jobName, runS, waitS } from '../lib/job.ts';
+import { phaseWord } from '../lib/queue.ts';
 import { shareCell } from '../lib/shares.ts';
 import { phase } from '../lib/units.ts';
 import { jobs, liveOf, select, sessionTitles, sparks, store } from '../store.ts';
@@ -30,7 +31,8 @@ const rows = computed(() => {
       live: l,
       open: opened.has(id),
       cmd: cmdText(j),
-      phase: phase(l?.units ?? []),
+      // A job handed to a node shows what its client does until the node starts it.
+      phase: phaseWord(j) || phase(l?.units ?? []),
       wait: fmtDur(waitS(j, t)),
       elapsed: run === null ? '' : fmtDur(run),
       cores: l ? l.cores.toFixed(1) : '',

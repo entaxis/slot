@@ -291,6 +291,22 @@ pub struct Job {
     /// none, and from an older daemon.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<String>,
+    /// A remote job before it runs on its node, as its client reports it
+    /// ([`crate::proto::Track`]): `syncing` while the client scans and
+    /// sends the tree, `queued on <host>` once it sent the job. Empty for
+    /// any other job, once the job runs, and from an older daemon or
+    /// client.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub phase: String,
+    /// With `phase` `syncing`: bytes the client and its rsync read so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub read_bytes: Option<u64>,
+    /// A job whose client sent it to a build server itself (`SLOT_HOST`):
+    /// this daemon shows it from before the sync to its end and runs
+    /// nothing of it. `node` is the server's ssh host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
 }
 
 /// The time a job waited for one kind of reason ([`Job::waits`]).

@@ -116,6 +116,47 @@ pub struct Request {
     /// it runs ([`crate::devices`]). A daemon that predates it ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<String>,
+    /// A remote-mode client shows its job on this machine's daemon while it
+    /// syncs, waits for and runs on a build server, in place of running
+    /// `argv`, which is empty: a daemon that predates it answers "empty
+    /// command", and the client goes on without a row. [`TrackUpdate`]
+    /// lines follow on the connection; it ends with the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<Track>,
+}
+
+/// The job a remote-mode client shows ([`Request::track`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Track {
+    /// The job's command.
+    pub argv: Vec<String>,
+    /// The build server's ssh host.
+    pub host: String,
+    /// The id of a job this daemon handed to a node, whose client this is:
+    /// that job shows the phase, no row of its own is made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<i64>,
+    /// The phase it starts in ([`crate::types::Job::phase`]).
+    #[serde(default)]
+    pub phase: String,
+}
+
+/// A line a tracking client sends after its [`Track`] request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TrackUpdate {
+    /// What the client does now ([`crate::types::Job::phase`]).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub phase: String,
+    /// Bytes the client read so far while it syncs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_bytes: Option<u64>,
+    /// The job started on the server.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub started: bool,
+    /// The job ended with this code; the last line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit: Option<i32>,
 }
 
 /// What a client adds to the record of a remote job after it ended

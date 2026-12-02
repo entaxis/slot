@@ -363,6 +363,7 @@ impl Server {
             .env_clear()
             .envs(env.iter().filter_map(|e| e.split_once('=')))
             .env(crate::phases::FILE_ENV, &phases)
+            .env(crate::track::HANDED_JOB_ENV, id.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
