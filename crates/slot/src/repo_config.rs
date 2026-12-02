@@ -17,14 +17,14 @@
 //! split at whitespace (`warm = "task warm"`), or `false` for no warm-up.
 //! Without it the warm-up is [`DEFAULT_WARM`].
 //!
-//! `trees` lists sibling trees a remote job needs beside its own
-//! (`trees = ["../../specs", "../driver"]`): paths relative to the
-//! repository top, or absolute. An entry may use `${NAME}`,
-//! `${NAME:-default}` and a leading `~/` (`trees =
+//! `roots` lists the roots of a job's workspace beside the repository
+//! (`roots = ["../../specs", "../driver"]`; `trees` is its older name):
+//! paths relative to the repository top, or absolute. An entry may use
+//! `${NAME}`, `${NAME:-default}` and a leading `~/` (`roots =
 //! ["${SPECS_DIR:-../../specs}"]`), expanded with the variables the job
-//! takes to the node; nothing else is expanded (`crate::extra_trees::expand`).
-//! In same-path remote mode each is synced to its own path on the node
-//! before the job (`crate::extra_trees`).
+//! takes to the node; nothing else is expanded (`crate::roots::expand`).
+//! In same-path remote mode every root is synced to its own path on the
+//! node before the job, as the repository is (`crate::roots`).
 
 use std::path::Path;
 
@@ -51,9 +51,10 @@ pub struct RepoConfig {
     /// The warm-up after a merge to `main` (`slot warm`).
     #[serde(default)]
     pub warm: Option<Warm>,
-    /// Sibling trees a remote job takes along (`crate::extra_trees`).
-    #[serde(default)]
-    pub trees: Vec<String>,
+    /// The other roots of the workspace (`crate::roots`); `trees` is the
+    /// older name.
+    #[serde(default, alias = "trees")]
+    pub roots: Vec<String>,
 }
 
 /// The `warm` entry: on or off, or the command.
@@ -158,11 +159,14 @@ mod tests {
     }
 
     #[test]
-    fn trees_name_sibling_checkouts() {
-        let c = RepoConfig::parse(r#"trees = ["../../specs", "/srv/driver"]"#).unwrap();
-        assert_eq!(c.trees, ["../../specs", "/srv/driver"]);
-        assert_eq!(RepoConfig::default().trees, Vec::<String>::new());
-        assert!(RepoConfig::parse(r#"trees = "../specs""#).is_err());
+    fn roots_name_the_other_roots_of_the_workspace_and_trees_is_their_old_name() {
+        let c = RepoConfig::parse(r#"roots = ["../../specs", "/srv/driver"]"#).unwrap();
+        assert_eq!(c.roots, ["../../specs", "/srv/driver"]);
+        let old = RepoConfig::parse(r#"trees = ["../../specs", "/srv/driver"]"#).unwrap();
+        assert_eq!(old.roots, c.roots);
+        assert_eq!(RepoConfig::default().roots, Vec::<String>::new());
+        assert!(RepoConfig::parse(r#"roots = "../specs""#).is_err());
+        assert!(RepoConfig::parse("roots = [\"a\"]\ntrees = [\"b\"]").is_err());
     }
 
     #[test]

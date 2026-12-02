@@ -138,3 +138,122 @@ fn an_endpoint_shows_a_nodes_counts_and_the_output_of_its_job() {
     assert!(out.contains("event: end"), "{out}");
     assert!(get(&hub.http, "/api/jobs/1/output?node=node-b").is_none());
 }
+
+/// A client of the node's daemon in `cwd`, as a direct `SLOT_HOST`
+/// client's job runs there: writes its shell's pid to `pid` and sleeps.
+fn node_job(nd: &Path, cwd: &Path, session: &str) -> Child {
+    std::fs::create_dir_all(cwd).unwrap();
+    Command::new(SLOT)
+        .args(["sh", "-c", "echo $$ > pid; exec sleep 30"])
+        .env("SLOT_SOCKET", nd.join("sock"))
+        .env("CLAUDE_CODE_SESSION_ID", session)
+        .env_remove("SLOT_JOB")
+        .env_remove("SLOT_HOST")
+        .current_dir(cwd)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// `slot cancel ARGS` against the endpoint `hub` and its cluster file.
+fn cancel(hub: &Web, hd: &Path, cluster: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(SLOT)
+        .arg("cancel")
+        .args(args)
+        .arg("--http")
+        .arg(&hub.http)
+        .arg("--cluster-file")
+        .arg(cluster)
+        .env("SLOT_SOCKET", hd.join("sock"))
+        .env_remove("SLOT_JOB")
+        .env_remove("SLOT_HOST")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn exited(c: &mut Child) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if c.try_wait().unwrap().is_some() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// `slot cancel` on the endpoint lists the jobs its nodes run, with the
+/// call that cancels each, and cancels them by tree and by session through
+/// the node's forced command: the node ends the job's processes.
+#[test]
+fn slot_cancel_lists_and_cancels_a_nodes_jobs() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (nd, hd) = (root.join("node"), root.join("hub"));
+    std::fs::create_dir_all(&nd).unwrap();
+    std::fs::create_dir_all(&hd).unwrap();
+    let node = serve(&nd, "off");
+    let (a, b) = (root.join("trees/a"), root.join("trees/b"));
+    let mut first = node_job(&nd, &a, "sess-a");
+    assert!(
+        until(|| a.join("pid").exists()),
+        "the node's job did not start"
+    );
+    let pid = std::fs::read_to_string(a.join("pid")).unwrap();
+    let mut second = node_job(&nd, &b, "sess-b");
+
+    let ssh = root.join("ssh");
+    script(
+        &ssh,
+        &format!(
+            "shift\nSSH_ORIGINAL_COMMAND=\"$*\" exec {SLOT} shell --socket {sock} --state-dir {state} --http {http}",
+            sock = nd.join("sock").display(),
+            state = nd.join("state").display(),
+            http = node.http,
+        ),
+    );
+    let cluster = root.join("cluster.toml");
+    std::fs::write(
+        &cluster,
+        format!(
+            "[remote.node-a]\nssh = \"{} node-a\"\nslot_path = \"{SLOT}\"\ndeadline = \"2030-01-01T00:00:00Z\"\n",
+            ssh.display()
+        ),
+    )
+    .unwrap();
+    let hub = serve(&hd, cluster.to_str().unwrap());
+    let listed = || {
+        let out = cancel(&hub, &hd, &cluster, &[]);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert!(
+        until(|| listed().contains("slot cancel 2 --node node-a")),
+        "the node's jobs are not listed: {}",
+        listed()
+    );
+    assert!(
+        listed().contains("slot cancel 1 --node node-a"),
+        "{}",
+        listed()
+    );
+
+    let out = cancel(&hub, &hd, &cluster, &["--tree", a.to_str().unwrap()]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(exited(&mut first), "the cancelled job's client still runs");
+    assert!(
+        until(|| !Path::new(&format!("/proc/{}", pid.trim())).exists()),
+        "the node left the job's process running"
+    );
+    assert!(
+        second.try_wait().unwrap().is_none(),
+        "another tree's job ended"
+    );
+
+    let out = cancel(&hub, &hd, &cluster, &["--session", "sess-b"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(exited(&mut second), "the session's job still runs");
+}

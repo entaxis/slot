@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+- `slot --fetch <dir>` replaces what an earlier fetch left in the checkout. rsync refused a local
+  directory that is not empty where the node has a file or a link (`cannot delete non-empty
+  directory`, exit 23), so a fetched `run/` whose `run/latest` had turned from a directory into a
+  link failed until the entry was deleted by hand. The fetch passes `--force`; local entries the
+  node lacks still stay.
+- `slot cancel` reaches the jobs of build nodes. With no id it lists the queued and running jobs,
+  here and on the nodes, each with the call that cancels it. `slot cancel <id> --node <name>`
+  cancels the job that node gave the id through the node's `slot cancel <id>` step (the one its
+  `slot shell` already admitted), and the node's daemon ends the job's process group.
+  `slot cancel --tree <dir>` and `slot cancel --session [<id>]` cancel every job of a directory
+  or of an agent session, here and on the nodes; `--node` keeps them to one node. A job handed to
+  a node is cancelled here, which ends its client and so the node's job; the node's row of it is
+  not cancelled a second time. Before, `slot cancel` took a local id only, and a node's job
+  (`#7089 on build-1` in `slot status`) could be stopped only by killing its client.
+
+- `slot cargo clean` (and `slot go clean`) runs here and is no job. In remote mode, and in node
+  mode through the `slot` wrapper, it went to the build node, cleaned the node's copy and left
+  the local `target/`, so freeing this machine's disk needed `SLOT_SHIM_OFF=1`. The client now
+  runs a command that only deletes build output directly and says so on stderr. A plain
+  `cargo clean` through the PATH shim already ran here.
+
+## 0.48.0 — 2026-12-02
+
+- A job's workspace is one root or several, and every root is synced alike. `slot --root <path>`
+  (repeatable, relative to the working directory) names a root beside the repository of the
+  working directory, such as a worktree of another repository the build reads; `.slot.toml`
+  `roots` names the roots every job of a repository has (`trees`, its older name, is still read).
+  On a build node each root is synced to its own path by the same sync as the job's own tree:
+  the same filters and bounds, the same rule while another job runs in it (only what is gone
+  here is deleted there; before, a declared tree was always synced with a full delete and under
+  a lock of its own, so a parallel job of that tree lost its files on the node), the same return
+  sync, and the git dependencies of its lock files. Each prints its own `synced to` line ending
+  in `(root <path>)`. A root that another root holds is synced once, with that one. A `--root`
+  that does not exist ends the call with exit 2; a job the daemon hands to a node takes the
+  `--root` paths with it. `slot status` shows a job's other roots as `roots: …` (was `trees:`).
+  The `slot:building` skill says to name another repository as a root and never to mirror one
+  repository into another to make slot sync it.
 - A remote job no longer fails to start when another job of the same tree writes or deletes a
   file while the sync reads the tree (#175). rsync ended with 24 (`file has vanished`) or 23 (a
   file changed while it was read), in the listing before the sync or in the sync, and slot took
@@ -10,11 +47,6 @@
   on the node. Any other exit code, a stall and the time limit still fail the sync. A fetch
   accepts exit 24 as the return sync already did. The node route sends files git ignores on
   purpose (`SLOT_SYNC_IGNORED=1`), so its syncs read every scratch file other jobs write.
-- `slot cargo clean` (and `slot go clean`) runs here and is no job. In remote mode, and in node
-  mode through the `slot` wrapper, it went to the build node, cleaned the node's copy and left
-  the local `target/`, so freeing this machine's disk needed `SLOT_SHIM_OFF=1`. The client now
-  runs a command that only deletes build output directly and says so on stderr. A plain
-  `cargo clean` through the PATH shim already ran here.
 
 ## 0.47.0 — 2026-12-02
 

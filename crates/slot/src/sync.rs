@@ -935,9 +935,8 @@ fn run_once(rsync: &mut Command, b: &Bounds, deadline: Instant) -> Result<(ExitS
 }
 
 /// Syncs `e` to its own path on the server, for a same-path job, within
-/// `b`. A git directory is shared by every worktree of its repository, and
-/// a sibling tree a `.slot.toml` declares by every job that declares it:
-/// one sync of a path runs at a time on this machine. With
+/// `b`. A git directory is shared by every worktree of its repository: one
+/// sync of a path runs at a time on this machine. With
 /// [`Delete::OnlyGone`] it deletes on the server only what its previous
 /// sync sent and is gone here.
 pub fn sync_extra(e: &same_path::Extra, r: &Remote<'_>, b: &Bounds, delete: Delete) -> Result<()> {

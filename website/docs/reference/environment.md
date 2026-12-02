@@ -156,9 +156,9 @@ unknown, never 0.
 
 | field | job | value |
 |---|---|---|
-| `sync_ms` | remote | milliseconds the client took to send the tree to the node, git directories, a same-path working directory and the declared sibling trees included |
+| `sync_ms` | remote | milliseconds the client took to send the tree to the node, git directories, a same-path working directory and the other roots of the workspace included |
 | `sync_bytes` | remote | bytes that sync sent, as rsync counted them |
-| `extra_trees` | remote, same-path | the sibling trees the repository's `.slot.toml` declares (`trees`), each synced to its own path on the node before the job ([Sibling trees](../remote-builds.md#sibling-trees)); absent when there were none |
+| `extra_trees` | remote, same-path | the roots of the job's workspace after the first (`--root`, `.slot.toml` `roots`), each synced to its own path on the node before the job ([Workspace roots](../remote-builds.md#workspace-roots)); absent when there were none |
 | `back_ms` | remote | milliseconds the client took to copy the cargo products and the `--fetch` paths back after the job ended; absent when nothing came back |
 | `compile_ms` | cargo `test`, `nextest`, `bench` | milliseconds from the start to the first test binary, as the job's output shows it: cargo's `Running …` or `Doc-tests …` line, nextest's `Starting N tests across …` line or cargo's JSON `build-finished` message; the whole run when no test binary ran |
 | `test_ms` | cargo `test`, `nextest`, `bench` | milliseconds from the first test binary to the end; absent when no test binary ran |

@@ -11,7 +11,6 @@ use super::{Daemon, SLOT};
 
 mod allow_origins;
 mod clean;
-mod extra_trees;
 mod fresh;
 mod git_deps;
 mod go_products;
@@ -19,6 +18,7 @@ mod node_view;
 mod node_wait;
 mod phases;
 mod return_sync;
+mod roots;
 mod safety;
 
 /// Files of the test repository and their size: 2 MiB that do not compress.
