@@ -110,6 +110,12 @@ pub struct Request {
     /// predates it runs `argv` as an ordinary job.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub warm: bool,
+    /// `slot --needs <device>`: the devices the job needs (`gpu`), sorted.
+    /// The daemon runs it only where each is: here when this host has it,
+    /// else on a node that advertises it, and holds one unit of each while
+    /// it runs ([`crate::devices`]). A daemon that predates it ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
 }
 
 /// What a client adds to the record of a remote job after it ended

@@ -815,6 +815,45 @@ local pool, and slot prints `slot: .slot.toml lists `cargo test -p integration` 
 on this machine`. For a one-off, `slot --local <command>` runs the command here without the
 daemon.
 
+## Jobs that need a device
+
+A test that runs on a GPU (a Vulkan test binary, say) fails on a node without one. Name the
+device the job needs:
+
+```sh
+slot --needs gpu cargo test -p render
+```
+
+or, for every run of such a command, in `.slot.toml`:
+
+```toml
+[needs]
+gpu = ["cargo test -p render", "./target/debug/vk-check"]
+```
+
+A host has the devices `slot serve --devices` names (`gpu`, `gpu=2`, `gpu,fpga=1`, `none`;
+`SLOT_DEVICES` sets the default); without the option the daemon counts one `gpu` per render node
+in `/dev/dri` (`renderD*`) when it starts. A node advertises its devices in its row of
+`GET /api/nodes` (`devices`), and the endpoint reads them from the node's answer.
+
+- The job goes to this machine's daemon whatever `SLOT_HOST` says (the node-mode wrapper passes
+  it on too), and the daemon places it: here when this host has the device, else on a node of
+  the [host configuration file](#hand-queued-jobs-to-a-node) that advertises it. It is never
+  handed to a node without the device, however much room that node has.
+- While it runs it holds one unit of each device it needs. With `gpu` (one unit) a second job
+  that needs the GPU waits, outside the queue for slots, until the first ended; jobs that need
+  no device start meanwhile. `gpu=2` lets two share it. The node's daemon does the same for the
+  jobs it is handed.
+- `slot status` prints the reason under the job: `local: needs gpu` when no node that takes
+  jobs advertises the device, and `waiting: device gpu: in use by job 12` while it waits for a
+  unit (`device gpu: not on this host; waiting for a build node with it` while it waits for a
+  node). The job's `waits` counts that time as `device`.
+- A job that needs a device neither this host nor a node has (nor a node that has not answered
+  yet) is refused before it queues, with exit 2: `slot: the job needs gpu: this host has no gpu
+  (slot serve --devices: none) and no build node that takes jobs has it; not queued`.
+
+Use `--needs` for a device, and `--here` only for a step that needs this host's credentials.
+
 ## Show the server in the web view
 
 The workstation's daemon shows a build server as a node of its web view when the host
@@ -959,7 +998,8 @@ spill = true
   names the mode in `sync_ignored`.
 
 A node takes at most its free slots from its last answer, less the jobs handed to it in the last
-15 s, and none while it has a queue of its own. Every job goes but a job nested in another, one
+15 s, and none while it has a queue of its own. A job that needs a device goes only to a node
+that advertises it ([Jobs that need a device](#jobs-that-need-a-device)). Every job goes but a job nested in another, one
 submitted with `slot --local` (which never reaches the daemon) or with `SLOT_NO_REMOTE=1` in its
 environment, a remote client's job and a gate's hold. When the client ends with exit 3 (the sync
 or ssh failed, or the connection to the node was lost) the job goes back to the local queue once
@@ -973,7 +1013,8 @@ A job that runs or waits here while a node takes jobs carries the reason in `loc
 `local requested` (`SLOT_NO_REMOTE=1`, or a command `.slot.toml` lists as local), `cache rule`
 (the working directory or an argument under the caller's `~/.cache`), `nested job`, `gated job`,
 `remote job`, `sent back by a node`, `slots free here first` (it got slots here before a node
-took it), or `sync failed: <first line of the error>` from a remote-mode client whose start
+took it), `needs gpu` (a [job that needs a device](#jobs-that-need-a-device) no node
+advertises), or `sync failed: <first line of the error>` from a remote-mode client whose start
 failed and that ran the job on this machine's daemon instead (`SLOT_REMOTE_FALLBACK=local`). A wrapper sets its own reason with
 `SLOT_LOCAL_REASON=<text>`; a job with a reason is not handed to a node.
 `slot --here <command>` keeps a job that needs this host's credentials while it runs (a clone, a

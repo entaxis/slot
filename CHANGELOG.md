@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- A job that needs a device has a route (#185). Before, a test that runs on the GPU (a Vulkan
+  test binary) could be handed to a build node without one and fail there, and the only way to
+  keep it on the GPU host was `--here`, whose reason `here: needs this host` was the wrong one.
+  `slot --needs gpu <command>` (repeatable, `SLOT_NEEDS`, or `[needs] gpu = ["<command
+  prefix>"]` in `.slot.toml`) names the devices a job needs. `slot serve --devices gpu[=N]`
+  (`SLOT_DEVICES`, `none`) names a host's devices; without it the daemon counts one `gpu` per
+  render node in `/dev/dri`. A node advertises its devices in its row (`devices` in
+  `GET /api/nodes`), and the daemon hands a job only to a node that has every device it needs.
+  A job that needs a device goes to this machine's daemon whatever `SLOT_HOST` says (the
+  node-mode wrapper passes it on), runs here when this host has the device and holds one unit of
+  it while it runs, so with one GPU two GPU jobs run one after the other; the second waits
+  outside the queue for slots with `waiting: device gpu: in use by job N`, counted as `device`
+  in its `waits`. `slot status` shows `local: needs gpu` for such a job when no node advertises
+  the device. A job that needs a device no host has is refused with exit 2 before it queues.
 - A job keeps what held it in the queue (#187). Before, `wait_reason` was cleared when the job
   started, so an ended job's record, the job log and `slot usage` could not say why it had
   waited (such as several seconds under the CPU limit while slots were free). Every job now

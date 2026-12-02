@@ -16,6 +16,9 @@ pub const MEMORY: &str = "memory";
 pub const TARGET: &str = "target directory";
 /// Admission by share (`slot admission shares`): no share free for it.
 pub const SHARE: &str = "share";
+/// A device the job needs (`slot --needs gpu`): every unit of it is held
+/// by other jobs, or only a node has it and none has room.
+pub const DEVICE: &str = "device";
 /// What [`by_reason`] names the queue wait that no other reason held: the
 /// job stood in the queue for slots.
 pub const SLOTS: &str = "slots";

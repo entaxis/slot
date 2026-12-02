@@ -17,6 +17,7 @@ pub mod census;
 pub mod cli;
 pub mod client;
 pub mod cpu_limit;
+pub mod devices;
 pub mod evict;
 pub mod gate;
 pub mod git_deps;

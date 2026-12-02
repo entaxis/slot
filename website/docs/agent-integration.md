@@ -102,7 +102,9 @@ its helpers `tree-cd.sh`, `env-names.sh` and `refusal-log.sh` in `~/.local/share
   `~/.cache`, `--here` for a compile, and a script under the session scratch directory run on a
   tree outside it.
 - `--here` keeps a step that needs this machine's credentials in its pool; `--local` runs a job
-  here. Jobs under `~/.cache`, trees listed in `~/.config/slot/remote-deny` and the home
+  here. `--needs gpu` (or `SLOT_NEEDS`) sends a job that needs a device to this machine's
+  daemon, which runs it where the device is, here or on a node that has it
+  ([Jobs that need a device](remote-builds.md#jobs-that-need-a-device)). Jobs under `~/.cache`, trees listed in `~/.config/slot/remote-deny` and the home
   directory run here.
 - A `--manifest-path` in another checkout moves the job to that checkout's tree; the job's
   variables go along (`SLOT_ENV`) except this session's and credential-like ones; the return

@@ -171,6 +171,14 @@ line=$(tail -n 1 "$HOME/.local/state/slot/refusals.log")
 run "$repo" --here git push
 { [ $rc -eq 0 ] && ran "args=git push" && ran "reason=here: needs this host" && ran "host="; } &&
   ok "--here: runs in this host's pool without --here" || bad "here: rc=$rc $(cat "$T/ran" 2>/dev/null)"
+run "$repo" --needs gpu cargo test
+{ [ $rc -eq 0 ] && ran "args=--needs gpu cargo test" && ran "host=" && ran "reason="; } &&
+  ok "--needs: a compile that needs a device goes to this host's daemon, no node, no reason" ||
+  bad "needs: rc=$rc $out $(cat "$T/ran" 2>/dev/null)"
+rm -f "$T/ran"
+(cd "$repo" && SLOT_NEEDS=gpu "$W" cargo test > /dev/null 2>&1)
+{ ran "args=cargo test" && ran "host=" && ran "reason="; } &&
+  ok "SLOT_NEEDS: the job goes to this host's daemon" || bad "SLOT_NEEDS: $(cat "$T/ran" 2>/dev/null)"
 run "$repo" --local cargo build
 { [ $rc -eq 0 ] && ran "args=--local cargo build" && ran "reason=local requested"; } &&
   ok "--local: runs here" || bad "local: rc=$rc $out"

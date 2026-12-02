@@ -196,7 +196,8 @@ pub struct Job {
     /// Why the job runs on this machine while a remote node is configured:
     /// `local requested`, `cache rule`, `sync failed: …`, `nested job`,
     /// `gated job`, `remote job`, `sent back by a node`, `slots free here
-    /// first` or the text of `SLOT_LOCAL_REASON`. Empty for a job that
+    /// first`, `needs gpu` (a device no node advertises) or the text of
+    /// `SLOT_LOCAL_REASON`. Empty for a job that
     /// went to a node and without nodes.
     #[serde(default)]
     pub local_reason: String,
@@ -285,6 +286,11 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub sync_ignored: Option<bool>,
+    /// The devices the job needs (`slot --needs gpu`): it runs only where
+    /// each is, holding one unit of each while it runs. Absent when it needs
+    /// none, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
 }
 
 /// The time a job waited for one kind of reason ([`Job::waits`]).
@@ -293,7 +299,8 @@ pub struct Wait {
     /// The kind of reason, a short key that stays the same while the text
     /// changes: `host busy` (the CPU limit, `slot cpu-limit`), `disk`,
     /// `memory`, `target directory` (another job builds in its target
-    /// directory) or `share` (admission by share).
+    /// directory), `share` (admission by share) or `device` (a device the
+    /// job needs, `slot --needs`).
     #[serde(default)]
     pub reason: String,
     /// Milliseconds the reason held, summed over every time it held.
@@ -458,6 +465,12 @@ pub struct Node {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub ended_hours: Option<Vec<HourOutcomes>>,
+    /// The devices the node has and their units (`gpu: 1`), as its daemon
+    /// was started with (`slot serve --devices`) or found; a job that needs
+    /// a device goes only to a node that has it. Absent when it has none,
+    /// and from a daemon that predates it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub devices: crate::devices::Devices,
 }
 
 /// Finished jobs by result: ok, failed by cause, cancelled.
