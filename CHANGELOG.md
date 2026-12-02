@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The daemon log names how long a node's poll took: the first missed poll says `poll missed after
+  4.0 s (…)`, and a node that turns `Gone` gets a line of its own with the time of the last missed
+  poll, the time the last answer took and the poll timeout (`Gone after 3 missed polls, the last
+  after 4.0 s (no answer within 4 s); the last answer took 3.6 s, the poll timeout is 4 s`). A
+  node behind a slow link (an ssh `ProxyCommand` through a tunnel) is told apart from one that is
+  down. The timeout itself is unchanged.
 - The `PreToolUse` hook refuses `cargo run` (and `cargo r`) outside the pool and names
   `slot cargo build` with the same options followed by the binary, so no slot is held while the
   program runs. It also refuses a cargo, go or ignite named by its path

@@ -5,7 +5,9 @@
 //! A node is Joining until its first answer, Ready while it answers, and
 //! Gone with reason Lost after three missed polls in a row; an answer
 //! after that makes it Ready again. A poll that fails or takes longer than
-//! 4 s is a miss; the node keeps the last row it sent.
+//! 4 s is a miss; the node keeps the last row it sent. The first miss and
+//! the Gone line in the log name how long the poll took, and the Gone line
+//! how long the last answer took.
 //!
 //! The output of a node's job is read the same way, on request: the
 //! read-only `output` step of `slot shell`, every 2 s from the next chunk
@@ -102,6 +104,8 @@ pub(super) struct Entry {
     done: Vec<Job>,
     /// Whether an answer came since the start.
     seen: bool,
+    /// How long the poll of the last answer took.
+    last_answer: Option<Duration>,
     /// When the daemon handed the node a local job, Unix ms; see
     /// [`super::spill`].
     pub(super) handed: Vec<i64>,
@@ -122,6 +126,7 @@ impl Entry {
             active: Vec::new(),
             done: Vec::new(),
             seen: false,
+            last_answer: None,
             handed: Vec::new(),
         }
     }
@@ -275,13 +280,16 @@ impl Remotes {
         };
         let answers =
             futures_util::future::join_all(asks.into_iter().map(|(name, argv)| async move {
+                let t0 = std::time::Instant::now();
                 let outcome = ask(&argv, POLL_TIMEOUT).await;
-                (name, outcome)
+                (name, outcome, t0.elapsed())
             }))
             .await;
         answers
             .into_iter()
-            .flat_map(|(name, outcome)| self.record(&name, outcome, clock(), cluster))
+            .flat_map(|(name, outcome, took)| {
+                self.record_timed(&name, outcome, Some(took), clock(), cluster)
+            })
             .collect()
     }
 
@@ -328,10 +336,23 @@ impl Remotes {
     /// Takes a poll's outcome for node `name`: the jobs that are new or
     /// changed since the last answer (none on the first answer but the
     /// active ones).
+    #[cfg(test)]
     fn record(
         &self,
         name: &str,
         outcome: Result<Answer, String>,
+        now: i64,
+        cluster: &str,
+    ) -> Vec<Job> {
+        self.record_timed(name, outcome, None, now, cluster)
+    }
+
+    /// [`Self::record`] of a poll that took `took`.
+    fn record_timed(
+        &self,
+        name: &str,
+        outcome: Result<Answer, String>,
+        took: Option<Duration>,
         now: i64,
         cluster: &str,
     ) -> Vec<Job> {
@@ -342,8 +363,8 @@ impl Remotes {
         match outcome {
             Err(why) => {
                 e.misses += 1;
-                if e.misses == 1 || e.misses == MISSES_GONE {
-                    eprintln!("slot: node {}: poll missed ({why})", e.conf.name);
+                if let Some(line) = miss_line(&e.conf.name, &why, took, e.misses, e.last_answer) {
+                    eprintln!("{line}");
                 }
                 if e.misses >= MISSES_GONE && e.row.state != NodeState::Gone {
                     e.row.state = NodeState::Gone;
@@ -405,6 +426,7 @@ impl Remotes {
                     .collect();
                 e.row = row;
                 e.misses = 0;
+                e.last_answer = took;
                 e.active = active;
                 e.done = done;
                 e.seen = true;
@@ -412,6 +434,40 @@ impl Remotes {
             }
         }
     }
+}
+
+/// The log line of the `misses`-th missed poll in a row of node `name`,
+/// for the first miss and for the miss that makes the node Gone: how long
+/// the missed poll took, and on Gone how long the last answer took against
+/// [`POLL_TIMEOUT`], so a slow link is told apart from a node that is down.
+fn miss_line(
+    name: &str,
+    why: &str,
+    took: Option<Duration>,
+    misses: u32,
+    last_answer: Option<Duration>,
+) -> Option<String> {
+    let secs = |d: Duration| format!("{:.1} s", d.as_secs_f64());
+    let after = took
+        .map(|d| format!(" after {}", secs(d)))
+        .unwrap_or_default();
+    if misses == 1 {
+        return Some(format!("slot: node {name}: poll missed{after} ({why})"));
+    }
+    if misses != MISSES_GONE {
+        return None;
+    }
+    let last = last_answer.map_or_else(
+        || "no answer since the start".to_string(),
+        |d| format!("the last answer took {}", secs(d)),
+    );
+    let after = took
+        .map(|d| format!(", the last after {}", secs(d)))
+        .unwrap_or_default();
+    Some(format!(
+        "slot: node {name}: Gone after {MISSES_GONE} missed polls{after} ({why}); {last}, the poll timeout is {} s",
+        POLL_TIMEOUT.as_secs()
+    ))
 }
 
 /// Sets what the endpoint, not the node, says of a remote node.
@@ -709,6 +765,49 @@ mod tests {
         r.record("build-1", Ok(answer(vec![], vec![])), 40, "endpoint");
         assert_eq!(r.rows()[0].state, NodeState::Ready);
         assert_eq!(r.rows()[0].gone_reason, None);
+    }
+
+    /// A missed poll and the Gone line name the time the poll took, the
+    /// time the last answer took and the poll timeout, so a slow link is
+    /// told apart from a node that is down.
+    #[test]
+    fn a_missed_poll_and_gone_name_the_measured_poll_time() {
+        let s = |ms| Some(Duration::from_millis(ms));
+        let first = miss_line("build-1", "no answer within 4 s", s(4_003), 1, s(3_620));
+        assert_eq!(
+            first.as_deref(),
+            Some("slot: node build-1: poll missed after 4.0 s (no answer within 4 s)")
+        );
+        assert_eq!(miss_line("build-1", "x", s(10), 2, s(3_620)), None);
+        let gone = miss_line("build-1", "no answer within 4 s", s(4_001), 3, s(3_620));
+        assert_eq!(
+            gone.as_deref(),
+            Some(
+                "slot: node build-1: Gone after 3 missed polls, the last after 4.0 s (no answer within 4 s); the last answer took 3.6 s, the poll timeout is 4 s"
+            )
+        );
+        let never = miss_line("build-1", "255: refused", s(120), 3, None);
+        assert!(
+            never
+                .as_deref()
+                .is_some_and(|l| l.ends_with("no answer since the start, the poll timeout is 4 s")),
+            "{never:?}"
+        );
+    }
+
+    /// An answer records how long its poll took.
+    #[test]
+    fn an_answer_records_how_long_its_poll_took() {
+        let r = remotes(FILE);
+        r.record_timed(
+            "build-1",
+            Ok(answer(vec![], vec![])),
+            Some(Duration::from_millis(3_620)),
+            10,
+            "endpoint",
+        );
+        let g = r.nodes.lock().unwrap();
+        assert_eq!(g[0].last_answer, Some(Duration::from_millis(3_620)));
     }
 
     #[test]

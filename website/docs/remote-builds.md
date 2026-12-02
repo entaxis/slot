@@ -819,8 +819,11 @@ next poll, without a restart: a node's new terms (ssh line, deadline, price, `sp
 in, a node new in the file joins, and a node taken out of it is dropped with its jobs. A node is
 `Joining` until its first answer; a poll that fails or takes longer than 4 s is missed, and after
 three misses in a row the node is `Gone` (reason `Lost`) with its last row; the next answer makes
-it `Ready` again. A key of the file that the shape does not declare is refused, and the daemon
-then polls no node.
+it `Ready` again. The daemon log names the time each first miss took, and at `Gone` also the
+time the last answer took against the 4 s timeout: `slot: node build-1: Gone after 3 missed
+polls, the last after 4.0 s (no answer within 4 s); the last answer took 3.6 s, the poll timeout
+is 4 s`. A last answer close to 4 s points at a slow link rather than a node that is down. A key
+of the file that the shape does not declare is refused, and the daemon then polls no node.
 
 ## One registry of build nodes
 
