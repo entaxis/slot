@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- `slot --fetch <dir>` replaces what an earlier fetch left in the checkout. rsync refused a local
+  directory that is not empty where the node has a file or a link (`cannot delete non-empty
+  directory`, exit 23), so a fetched `run/` whose `run/latest` had turned from a directory into a
+  link failed until the entry was deleted by hand. The fetch passes `--force`; local entries the
+  node lacks still stay.
+- `slot cancel` reaches the jobs of build nodes. With no id it lists the queued and running jobs,
+  here and on the nodes, each with the call that cancels it. `slot cancel <id> --node <name>`
+  cancels the job that node gave the id through the node's `slot cancel <id>` step (the one its
+  `slot shell` already admitted), and the node's daemon ends the job's process group.
+  `slot cancel --tree <dir>` and `slot cancel --session [<id>]` cancel every job of a directory
+  or of an agent session, here and on the nodes; `--node` keeps them to one node. A job handed to
+  a node is cancelled here, which ends its client and so the node's job; the node's row of it is
+  not cancelled a second time. Before, `slot cancel` took a local id only, and a node's job
+  (`#7089 on build-1` in `slot status`) could be stopped only by killing its client.
+
 ## 0.48.0 — 2026-12-02
 
 - A job's workspace is one root or several, and every root is synced alike. `slot --root <path>`
@@ -26,20 +41,6 @@
   on the node. Any other exit code, a stall and the time limit still fail the sync. A fetch
   accepts exit 24 as the return sync already did. The node route sends files git ignores on
   purpose (`SLOT_SYNC_IGNORED=1`), so its syncs read every scratch file other jobs write.
-- `slot --fetch <dir>` replaces what an earlier fetch left in the checkout. rsync refused a local
-  directory that is not empty where the node has a file or a link (`cannot delete non-empty
-  directory`, exit 23), so a fetched `run/` whose `run/latest` had turned from a directory into a
-  link failed until the entry was deleted by hand. The fetch passes `--force`; local entries the
-  node lacks still stay.
-- `slot cancel` reaches the jobs of build nodes. With no id it lists the queued and running jobs,
-  here and on the nodes, each with the call that cancels it. `slot cancel <id> --node <name>`
-  cancels the job that node gave the id through the node's `slot cancel <id>` step (the one its
-  `slot shell` already admitted), and the node's daemon ends the job's process group.
-  `slot cancel --tree <dir>` and `slot cancel --session [<id>]` cancel every job of a directory
-  or of an agent session, here and on the nodes; `--node` keeps them to one node. A job handed to
-  a node is cancelled here, which ends its client and so the node's job; the node's row of it is
-  not cancelled a second time. Before, `slot cancel` took a local id only, and a node's job
-  (`#7089 on build-1` in `slot status`) could be stopped only by killing its client.
 
 ## 0.47.0 — 2026-12-02
 
