@@ -46,7 +46,7 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 
 use crate::{mirror, same_path};
 
@@ -271,7 +271,8 @@ fn read_sent(path: Option<&Path>) -> Vec<String> {
 /// are gone here, and each directory above one that is gone here too, are
 /// deleted on the server (`R` rules, ahead of every other filter); anything
 /// else the server has and this tree does not stays (`P *`, after them).
-/// `(ahead, after, count of files deleted)`.
+/// `(ahead, after, count of files deleted)`: `ahead` are the `R` rules, one
+/// per line of a filter file ([`keep_filter`]), `after` rsync arguments.
 pub fn keep_rules(top: &Path, sent: &[String]) -> (Vec<String>, Vec<String>, usize) {
     let gone = |rel: &Path| top.join(rel).symlink_metadata().is_err();
     let mut files = std::collections::BTreeSet::new();
@@ -294,13 +295,37 @@ pub fn keep_rules(top: &Path, sent: &[String]) -> (Vec<String>, Vec<String>, usi
     let n = files.len();
     let ahead = files
         .iter()
-        .map(|f| format!("--filter=R /{}", literal_pattern(f)))
-        .chain(
-            dirs.iter()
-                .map(|d| format!("--filter=R /{}/", literal_pattern(d))),
-        )
+        .map(|f| format!("R /{}", literal_pattern(f)))
+        .chain(dirs.iter().map(|d| format!("R /{}/", literal_pattern(d))))
         .collect();
     (ahead, vec!["--filter=P *".to_string()], n)
+}
+
+/// The rsync arguments that read the rules `rules` ([`keep_rules`]): they
+/// are written to `<list>.keep`, beside the sent list `list`, and read
+/// with one `--filter=merge`, so their number is not bounded by the
+/// argument list of one process. The workspace lock of the sync keeps the
+/// file its own. No rules, no file and no argument.
+fn keep_filter(list: Option<&Path>, rules: &[String]) -> Result<Vec<String>> {
+    if rules.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(list) = list else {
+        bail!("no runtime directory for the filter file of the kept files");
+    };
+    let mut file = list.as_os_str().to_owned();
+    file.push(".keep");
+    let file = std::path::PathBuf::from(file);
+    let mut body = String::new();
+    for r in rules {
+        body.push_str(r);
+        body.push('\n');
+    }
+    if let Some(d) = file.parent() {
+        std::fs::create_dir_all(d).with_context(|| format!("{}", d.display()))?;
+    }
+    std::fs::write(&file, body).with_context(|| format!("{}", file.display()))?;
+    Ok(vec![format!("--filter=merge {}", file.display())])
 }
 
 /// The tree-job registry of this machine: `<runtime dir>/slot-tree-jobs`.
@@ -857,6 +882,7 @@ pub fn sync_extra(e: &same_path::Extra, r: &Remote<'_>, b: &Bounds, delete: Dele
         Delete::All => (Vec::new(), Vec::new(), 0),
         Delete::OnlyGone => keep_rules(&e.path, &read_sent(list.as_deref())),
     };
+    let ahead = keep_filter(list.as_deref(), &ahead)?;
     let path = e.path.display();
     let mut rsync = Command::new("rsync");
     rsync.arg("-a");
@@ -1115,7 +1141,7 @@ pub fn sync(
                  ({gone} file{} gone here deleted there)",
                 if gone == 1 { "" } else { "s" }
             );
-            (ahead, after)
+            (keep_filter(list.as_deref(), &ahead)?, after)
         }
         None => (Vec::new(), Vec::new()),
     };
@@ -1658,6 +1684,66 @@ mod tests {
         sync_to_node(&root, &top, Some(&jobs), &test_bounds());
         assert!(!m.join("written-by-a-job").exists(), "kept with no job");
         assert!(!jobs.join(other.id().to_string()).exists());
+    }
+
+    /// More files gone here than the argument list of one rsync can name:
+    /// the sync beside another job of the tree still runs, and deletes them
+    /// on the node.
+    #[test]
+    fn a_deletion_larger_than_the_argument_list_still_syncs_beside_a_job() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let top = root.join("tree");
+        let jobs = root.join("jobs");
+        write(&top.join("a"), "a\n");
+        write(&top.join("gone/one"), "1\n");
+        let m = sync_to_node(&root, &top, Some(&jobs), &test_bounds());
+        assert!(m.join("gone/one").is_file());
+        // The sent list names many more files, each gone here, whose rules
+        // together pass the system's limit on the argument list.
+        let id = mirror::digest16(&top.to_string_lossy());
+        let list = sent_list(&id, "node").unwrap();
+        let arg_max = nix::unistd::sysconf(nix::unistd::SysconfVar::ARG_MAX)
+            .ok()
+            .flatten()
+            .unwrap_or(2 << 20) as usize;
+        let long = "x".repeat(200);
+        let mut sent = read_sent(Some(&list));
+        let mut bytes = 0;
+        for i in 0.. {
+            let f = format!("gone/d{}/{long}-{i}", i % 50);
+            bytes += f.len() + 16;
+            sent.push(f);
+            if bytes > arg_max + (arg_max / 4) {
+                break;
+            }
+        }
+        write_sent(Some(&list), &sent);
+        std::fs::remove_dir_all(top.join("gone")).unwrap();
+        let mut other = Command::new("sleep").arg("30").spawn().unwrap();
+        std::fs::create_dir_all(&jobs).unwrap();
+        std::fs::write(
+            jobs.join(other.id().to_string()),
+            format!("{}\n", top.display()),
+        )
+        .unwrap();
+        let (home, ssh) = fake_node(&root);
+        let r = Remote {
+            host: "node",
+            ssh: &ssh,
+            ws_root: "ws",
+            remote_slot: "false",
+            same_path: false,
+        };
+        let got = sync(&top, &id, &["/target"], &r, &test_bounds(), Some(&jobs));
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert!(got.is_ok(), "{:?}", got.err());
+        assert!(
+            !home.join("ws").join(&id).join("gone").exists(),
+            "kept on the node"
+        );
+        assert!(m.join("a").is_file());
     }
 
     #[test]

@@ -80,7 +80,8 @@ current directory.
    server only the paths the previous sync of this mirror sent that are gone here, and keeps
    everything else, so it removes nothing that job wrote; it prints `slot: sync keeps the
    server's extra files: job of pid <n> runs in this tree (<k> file(s) gone here deleted
-   there)`. An upload holds one of `SLOT_UPLOAD_SLOTS` (3) slots of the workstation and waits
+   there)`. The paths to delete reach rsync in a filter file, not as arguments, so their number
+   has no limit. An upload holds one of `SLOT_UPLOAD_SLOTS` (3) slots of the workstation and waits
    at most `SLOT_SYNC_LIMIT` for one; that wait counts against neither the sync's
    `SLOT_SYNC_LIMIT` nor `SLOT_SYNC_STALL`, which start with rsync. It is sent compressed at
    most at `SLOT_UPLOAD_BWLIMIT` (2000 KiB/s), so three at once stay under about 50 Mbit/s.
