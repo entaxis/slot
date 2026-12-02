@@ -46,6 +46,7 @@ fn main() -> ExitCode {
             args.timeout.or(cli.timeout),
             cli.here,
             &cli.roots,
+            &cli.needs,
         )),
         Cmd::Status(args) => slot::status::fetch(&args.http).map(|s| {
             print!("{}", slot::status::render(&s));
@@ -124,6 +125,7 @@ fn main() -> ExitCode {
                 cli.timeout,
                 cli.here,
                 &cli.roots,
+                &cli.needs,
             ))
         }
     };
@@ -146,6 +148,7 @@ fn build(
     timeout: Option<u64>,
     here: bool,
     roots: &[std::path::PathBuf],
+    needs: &[String],
 ) -> i32 {
     if local {
         return client::run_local(argv);
@@ -160,6 +163,7 @@ fn build(
     let mut s = Settings::from_env();
     s.here = here;
     s.roots = roots.to_vec();
+    s.needs = needs.to_vec();
     s.fetch = fetch.to_vec();
     s.tokens = tokens;
     s.priority = priority;

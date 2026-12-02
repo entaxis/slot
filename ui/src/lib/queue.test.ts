@@ -30,6 +30,9 @@ test('a queued job has a place in the served order, and its reason reads as a li
     waitReasonText(job({ wait_reason: 'target directory goes to job 12 first' })),
     'waits for its target directory: goes to job 12 first',
   );
+  const gpu = job({ wait_reason: 'device gpu: in use by job 7' });
+  assert.equal(waitReasonText(gpu), 'waits for device gpu: in use by job 7');
+  assert.equal(queueHeading([gpu]), 'Queue: waiting for a device, by level, oldest first');
 });
 
 test('a remote job in its sync reads as what its client does', () => {

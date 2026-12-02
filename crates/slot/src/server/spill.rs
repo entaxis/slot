@@ -245,9 +245,10 @@ pub fn sends_ignored(env: &[String]) -> bool {
 }
 
 /// The spilled job's command: `exe run [--warm] [--timeout <s>] [--root
-/// <path>]… -- <argv>`. A warm-up stays one on the node: that daemon runs
-/// it without the client, at its lowest level. The roots the caller named
-/// go with the job; those of `.slot.toml` the client reads again.
+/// <path>]… [--needs <devices>] -- <argv>`. A warm-up stays one on the
+/// node: that daemon runs it without the client, at its lowest level. The
+/// roots the caller named go with the job; those of `.slot.toml` the client
+/// reads again. The devices go too, so the node's daemon holds them.
 pub fn child_argv(exe: &Path, req: &Request) -> Vec<String> {
     let mut v = vec![exe.to_string_lossy().into_owned(), "run".into()];
     if req.warm {
@@ -260,6 +261,10 @@ pub fn child_argv(exe: &Path, req: &Request) -> Vec<String> {
     for r in &req.roots {
         v.push("--root".into());
         v.push(r.clone());
+    }
+    if !req.needs.is_empty() {
+        v.push("--needs".into());
+        v.push(req.needs.join(","));
     }
     v.push("--".into());
     v.extend(req.argv.iter().cloned());
@@ -325,12 +330,13 @@ impl Server {
             })
     }
 
-    /// A node for job `id`, when it is due and one has room.
-    pub(super) fn spill_pick(&self, id: i64) -> Option<Target> {
+    /// A node for job `id`, which needs the devices `needs`, when it is due
+    /// and one that has them has room.
+    pub(super) fn spill_pick(&self, id: i64, needs: &[String]) -> Option<Target> {
         if !self.spill_due(id) {
             return None;
         }
-        self.remotes.take(now_ms())
+        self.remotes.take(now_ms(), needs)
     }
 
     /// Runs queued job `id` on node `t` as a remote-mode client of this
@@ -403,6 +409,8 @@ impl Server {
                 l.job.limit_s = limit_s;
                 l.job.state = JobState::Running;
                 l.job.node.clone_from(&t.name);
+                // It went: a reason it had to stay here no longer holds.
+                l.job.local_reason.clear();
                 l.job.sync_ignored = Some(sync_ignored);
                 let at = l.job.started_ms;
                 crate::waits::clear(&mut l.job, &mut l.holding, at);
@@ -450,11 +458,13 @@ impl Server {
 }
 
 impl Remotes {
-    /// Whether a node that takes spilled jobs has room at `now`.
-    pub fn has_room(&self, now: i64) -> bool {
+    /// Whether a node that takes spilled jobs and has every device of
+    /// `needs` has room at `now`.
+    pub fn has_room(&self, now: i64, needs: &[String]) -> bool {
         let g = self.nodes.lock().expect("nodes lock");
         g.iter()
             .filter(|e| e.conf.table.spill != Some(false))
+            .filter(|e| crate::devices::covers(&e.row.devices, needs))
             .any(|e| room(&e.row, &e.handed, now) > 0)
     }
 
@@ -464,13 +474,28 @@ impl Remotes {
         g.iter().any(|e| e.conf.table.spill != Some(false))
     }
 
-    /// Takes a place for one job on the node with the most room, and
-    /// counts it handed.
-    pub fn take(&self, now: i64) -> Option<Target> {
+    /// Whether a node that takes spilled jobs advertises every device of
+    /// `needs`; with `joining`, a node that has not answered yet counts too,
+    /// since its devices are not known yet.
+    pub fn with_devices(&self, needs: &[String], joining: bool) -> bool {
+        let g = self.nodes.lock().expect("nodes lock");
+        g.iter()
+            .filter(|e| e.conf.table.spill != Some(false))
+            .any(|e| match e.row.state {
+                NodeState::Joining => joining,
+                NodeState::Gone => false,
+                _ => crate::devices::covers(&e.row.devices, needs),
+            })
+    }
+
+    /// Takes a place for one job that needs the devices `needs` on the node
+    /// with the most room that has them, and counts it handed.
+    pub fn take(&self, now: i64, needs: &[String]) -> Option<Target> {
         let mut g = self.nodes.lock().expect("nodes lock");
         let best = g
             .iter_mut()
             .filter(|e| e.conf.table.spill != Some(false))
+            .filter(|e| crate::devices::covers(&e.row.devices, needs))
             .filter_map(|e| {
                 e.handed.retain(|&t| now - t < HANDED_MS);
                 let n = room(&e.row, &e.handed, now);
@@ -623,11 +648,11 @@ mod tests {
         let r = Remotes::new(nodes, "endpoint");
         assert!(r.spills());
         // Joining: no answer yet, no room.
-        assert_eq!(r.take(1_000), None);
+        assert_eq!(r.take(1_000, &[]), None);
         ready(&r, 0, 4, 1);
         ready(&r, 1, 64, 0);
         let mut got = Vec::new();
-        while let Some(t) = r.take(1_000) {
+        while let Some(t) = r.take(1_000, &[]) {
             got.push(t);
         }
         // node-2 has `spill = false`; node-1 has 3 free slots.
@@ -642,7 +667,49 @@ mod tests {
             }
         );
         // The handed jobs stop counting once the node's answers show them.
-        assert!(r.take(1_000 + HANDED_MS).is_some());
+        assert!(r.take(1_000 + HANDED_MS, &[]).is_some());
+    }
+
+    /// A job that needs a GPU goes only to a node whose answer advertises
+    /// one: never to a node without it, however much room that node has,
+    /// and to none while the one with a GPU is full. A job that needs
+    /// nothing goes to either.
+    #[test]
+    fn a_job_that_needs_a_gpu_is_never_handed_to_a_node_without_one() {
+        let file = "[remote.plain]\nssh = \"ssh plain\"\n\
+            [remote.gpu-1]\nssh = \"ssh gpu-1\"\n";
+        let (nodes, _) = crate::hostconfig::parse_all(file).unwrap();
+        let r = Remotes::new(nodes, "endpoint");
+        let at = |name: &str| {
+            let g = r.nodes.lock().unwrap();
+            g.iter().position(|e| e.conf.name == name).unwrap()
+        };
+        let (plain, gpu_1) = (at("plain"), at("gpu-1"));
+        let gpu = vec!["gpu".to_string()];
+        assert!(r.with_devices(&gpu, true), "a joining node may have one");
+        assert!(!r.with_devices(&gpu, false));
+        ready(&r, plain, 64, 0);
+        assert_eq!(r.take(1_000, &gpu), None, "no node advertises a GPU");
+        assert!(!r.has_room(1_000, &gpu));
+        ready(&r, gpu_1, 2, 0);
+        assert!(
+            !r.with_devices(&gpu, true),
+            "both answered, neither has one"
+        );
+        r.nodes.lock().unwrap()[gpu_1].row.devices = crate::devices::parse("gpu").unwrap();
+        assert!(r.with_devices(&gpu, false));
+        let mut got = Vec::new();
+        while let Some(t) = r.take(1_000, &gpu) {
+            got.push(t.name);
+        }
+        assert_eq!(
+            got,
+            ["gpu-1", "gpu-1"],
+            "only the node with a GPU, while it has room"
+        );
+        assert!(!r.has_room(1_000, &gpu), "the GPU node is full");
+        assert!(r.has_room(1_000, &[]));
+        assert_eq!(r.take(1_000, &[]).map(|t| t.name).as_deref(), Some("plain"));
     }
 
     #[test]
@@ -766,6 +833,21 @@ mod tests {
                 "test"
             ],
             "the roots named on the command line go with the job"
+        );
+        let mut g = req(&["cargo", "test"]);
+        g.needs = vec!["gpu".into()];
+        assert_eq!(
+            child_argv(Path::new("/usr/bin/slot"), &g),
+            [
+                "/usr/bin/slot",
+                "run",
+                "--needs",
+                "gpu",
+                "--",
+                "cargo",
+                "test"
+            ],
+            "the node's daemon holds the device too"
         );
         let mut w = req(&["cargo", "test", "--no-run"]);
         w.warm = true;

@@ -25,7 +25,12 @@
 //! takes to the node; nothing else is expanded (`crate::roots::expand`).
 //! In same-path remote mode every root is synced to its own path on the
 //! node before the job, as the repository is (`crate::roots`).
+//!
+//! `[needs]` names the devices a command needs, with the command prefixes
+//! that need each (`gpu = ["cargo test -p render"]`): such a job runs only
+//! where the device is, as with `slot --needs gpu` (`crate::devices`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -55,6 +60,9 @@ pub struct RepoConfig {
     /// older name.
     #[serde(default, alias = "trees")]
     pub roots: Vec<String>,
+    /// Devices and the command prefixes that need them (`crate::devices`).
+    #[serde(default)]
+    pub needs: BTreeMap<String, Vec<String>>,
 }
 
 /// The `warm` entry: on or off, or the command.
@@ -83,18 +91,33 @@ impl RepoConfig {
     pub fn parse(text: &str) -> Result<Self, String> {
         toml::from_str(text).map_err(|e| e.message().to_string())
     }
+}
 
+/// Whether `argv` starts with the words of `prefix`; an empty prefix
+/// matches nothing.
+fn starts(prefix: &str, argv: &[String]) -> bool {
+    let words: Vec<&str> = prefix.split_whitespace().collect();
+    !words.is_empty()
+        && words.len() <= argv.len()
+        && words.iter().zip(argv).all(|(w, a)| *w == a.as_str())
+}
+
+impl RepoConfig {
     /// The `local` entry that `argv` starts with, if any.
     pub fn local_match(&self, argv: &[String]) -> Option<&str> {
         self.local
             .iter()
-            .find(|p| {
-                let words: Vec<&str> = p.split_whitespace().collect();
-                !words.is_empty()
-                    && words.len() <= argv.len()
-                    && words.iter().zip(argv).all(|(w, a)| *w == a.as_str())
-            })
+            .find(|p| starts(p, argv))
             .map(String::as_str)
+    }
+
+    /// The devices of `[needs]` with an entry that `argv` starts with.
+    pub fn needs_for(&self, argv: &[String]) -> Vec<String> {
+        self.needs
+            .iter()
+            .filter(|(_, prefixes)| prefixes.iter().any(|p| starts(p, argv)))
+            .map(|(d, _)| d.clone())
+            .collect()
     }
 
     /// The warm-up command, or `None` when `warm` switches it off (`false`
@@ -136,6 +159,28 @@ mod tests {
             Some("go test ./e2e/...")
         );
         assert_eq!(c.local_match(&argv("cargo build")), None);
+    }
+
+    #[test]
+    fn needs_names_the_devices_of_a_command_by_its_prefixes() {
+        let c = RepoConfig::parse(
+            "[needs]\ngpu = [\"cargo test -p render\", \"./target/debug/vk-check\"]\nfpga = [\"make sim\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.needs_for(&argv("cargo test -p render -- --nocapture")),
+            ["gpu"]
+        );
+        assert_eq!(c.needs_for(&argv("./target/debug/vk-check")), ["gpu"]);
+        assert_eq!(
+            c.needs_for(&argv("cargo test -p core")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            RepoConfig::default().needs_for(&argv("make sim")),
+            Vec::<String>::new()
+        );
+        assert!(RepoConfig::parse("needs = [\"gpu\"]").is_err());
     }
 
     #[test]

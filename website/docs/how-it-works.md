@@ -761,7 +761,7 @@ team-b                         189    26.2  23.6%   21.1  23.6%      60s
 - **wait p50** is the median queue wait of the group's jobs.
 - **wait s by reason**, a second table that `slot usage` prints when something besides slots held a
   job: the queue wait in seconds of all jobs and of each group, split by what held the jobs
-  (`host busy` for the CPU limit, `disk`, `memory`, `target directory`, `share`) and `slots` for
+  (`host busy` for the CPU limit, `disk`, `memory`, `target directory`, `share`, `device`) and `slots` for
   the rest, longest first. The split adds up to the queue wait; `--json` has it as
   `wait_by_reason_s`. A job logged before jobs carried `waits` counts all its wait as `slots`.
 
