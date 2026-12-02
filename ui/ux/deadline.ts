@@ -78,6 +78,13 @@ export function run(budget_s: number, command: string, args: string[], grace_ms 
   const started = performance.now();
   // detached: the child leads a new process group, so one signal reaches what it started.
   const env = { ...process.env, [DEADLINE_AT]: String(Date.now() + budget_s * 1000) };
+  // A cancel of this process (Ctrl-C, a cancelled job) stops the command too: it is not in the
+  // canceller's process group any more. The signals are taken before the command starts: a cancel
+  // that came between the start and taking them killed this process and left the command running
+  // (#191, on a busy node). A handler runs only once `run` has returned, so `stop` is set by then.
+  const forwarded: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  const forward = (signal: NodeJS.Signals): void => stop(signal);
+  for (const s of forwarded) process.on(s, forward);
   const child = spawn(command, args, { stdio: 'inherit', detached: true, env });
   const group = (signal: NodeJS.Signals): void => {
     try {
@@ -116,20 +123,17 @@ export function run(budget_s: number, command: string, args: string[], grace_ms 
     over = true;
     stop('SIGINT');
   }, budget_s * 1000);
-  // A cancel of this process (Ctrl-C, a cancelled job) stops the command too: it is not in the
-  // canceller's process group any more.
-  const forwarded: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
-  for (const s of forwarded) process.on(s, stop);
   return new Promise((done, fail) => {
     child.on('error', (e) => {
       clearTimeout(deadline);
+      for (const s of forwarded) process.off(s, forward);
       fail(e);
     });
     child.on('close', (code, signal) => {
       clearTimeout(deadline);
       const end = (): void => {
         clearTimeout(hard);
-        for (const s of forwarded) process.off(s, stop);
+        for (const s of forwarded) process.off(s, forward);
         done({ code: over ? OVER_BUDGET : (code ?? (signal ? 1 : 0)), seconds: (performance.now() - started) / 1000, over });
       };
       if (!stopping) return end();

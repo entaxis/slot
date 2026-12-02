@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- The web UI's gate no longer fails a change on a loaded build node (#191). A cancel of the UX
+  step could leave its command running: `ui/ux/deadline.ts` took SIGINT, SIGTERM and SIGHUP
+  only after it had started the command, so a cancel in that moment ended the step and not what
+  it ran; the cancel test saw the child alive 2.3 s later. The step now takes the signals before
+  the start, and a test holds the step right after the start until the cancel was sent. The
+  deadline tests ran on the machine's clock: a command that took longer than 0.3 s to start was
+  stopped before it wrote its pid. They now drive the deadline and the grace time with
+  node:test's mocked timers and wait for a process by an event (a FIFO written, the step's exit,
+  its output closed); a timeout only stops a test that hangs. Under a `sh` that starts 0.5 s late
+  the old tests failed 3 of 8; the new ones passed 10 runs of 10 under that and a 2.5 s stall at
+  SIGTERM. The UX gate step (`task ui-ux`) took 106.7 s, 114.4 s and once 120.2 s (stopped, 135
+  of 145 tests done) of its 120 s on a loaded build node; beside a full `task check` on the same
+  node it took 72 to 106 s in 10 runs of 10, median 92 s. No test waits on the clock for what it
+  can make happen: the layout gate moves a finite animation to its end before axe-core runs (the
+  cluster page's enter transitions held each test about 1.3 s), the screen-only user waits for
+  the answer to its action instead of 0.2 to 0.9 s, axe-core reports only violations, and the
+  screenshot of each state is taken only in a round (`UX_ALL=1`), its only reader.
 - A priority rule set on an endpoint reaches the jobs queued on its build nodes. A node orders its
   queue by its own rules, so `slot priority set <repo> low` left every job already queued there at
   `normal`. The `state` step now carries a node's rules, and the endpoint sends a rule a node
