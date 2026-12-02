@@ -420,8 +420,12 @@ Four calls are never sent again:
   `SLOT_HOST` so that a failed start never runs on the workstation, waits like any other call:
   up to 0.40.0 its job ended with exit 3 at once while the node's daemon drained.
 
-While a job waits, `slot status` on the workstation lists it as `queued on <host>` ([The job on
-the workstation](#the-job-on-the-workstation)).
+While a job waits, `slot status` and the live view on the workstation list it as `queued on
+<host>` with `waiting: node draining` ([The job on the workstation](#the-job-on-the-workstation));
+its `wait_reason` is `node draining` until it is sent again, and its `waits` and `slot usage`
+count the time under `node draining`. A daemon that drains says so in its own node row:
+an endpoint lists such a node as `Draining` in `slot nodes list` and the live view, not `Ready`,
+and hands it no job until its daemon answers again.
 
 ## Target directories on the server
 
@@ -909,7 +913,9 @@ next poll, without a restart: a node's new terms (ssh line, deadline, price, `sp
 in, a node new in the file joins, and a node taken out of it is dropped with its jobs. A node is
 `Joining` until its first answer; a poll that fails or takes longer than 4 s is missed, and after
 three misses in a row the node is `Gone` (reason `Lost`) with its last row; the next answer makes
-it `Ready` again. The daemon log names the time each first miss took, and at `Gone` also the
+it `Ready` again. A node whose answer says its daemon drains (stopped or restarted, its running
+jobs still ending) is `Draining` and is handed no job; an answer of its new daemon makes it
+`Ready` again. The daemon log names the time each first miss took, and at `Gone` also the
 time the last answer took against the 4 s timeout: `slot: node build-1: Gone after 3 missed
 polls, the last after 4.0 s (no answer within 4 s); the last answer took 3.6 s, the poll timeout
 is 4 s`. A last answer close to 4 s points at a slow link rather than a node that is down. A key

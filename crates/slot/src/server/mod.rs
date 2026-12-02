@@ -646,6 +646,9 @@ pub struct Server {
     shares: Mutex<crate::shares::Settings>,
     /// When this process started, Unix ms.
     born_ms: i64,
+    /// Set once the daemon drains (`systemctl --user stop` or `restart`): its
+    /// socket is gone and its own node row says `Draining`.
+    draining: AtomicBool,
     /// Repositories with a warm-up queued or running in this process,
     /// from the word of the merge to the job's end.
     warming: Mutex<HashSet<String>>,
@@ -924,6 +927,7 @@ impl Server {
             )),
             shares: Mutex::new(saved.shares()),
             born_ms: now_ms(),
+            draining: AtomicBool::new(false),
             warming: Mutex::new(HashSet::new()),
         });
         server.apply_saved_admission();
@@ -1686,6 +1690,7 @@ impl Server {
     /// Stops taking jobs and waits for running and queued ones to end.
     /// Clients that connect meanwhile find no socket and run locally.
     async fn drain(&self, listener: UnixListener) {
+        self.draining.store(true, Ordering::SeqCst);
         drop(listener);
         let _ = std::fs::remove_file(&self.cfg.socket);
         let mut last = usize::MAX;
@@ -5361,6 +5366,7 @@ impl Server {
             },
             ended: &g.tally,
             now,
+            draining: self.draining.load(Ordering::SeqCst),
         })
     }
 
@@ -5411,6 +5417,8 @@ struct LocalFacts<'a> {
     /// The jobs this node ended.
     ended: &'a Tally,
     now: i64,
+    /// The daemon drains: it takes no new job.
+    draining: bool,
 }
 
 /// What the daemon reads of the whole machine, beyond its pool.
@@ -5440,7 +5448,11 @@ fn local_node(f: &LocalFacts<'_>) -> Node {
         node_id: LOCAL_NODE.to_string(),
         cluster_id: f.cluster.to_string(),
         kind: NodeKind::Local,
-        state: NodeState::Ready,
+        state: if f.draining {
+            NodeState::Draining
+        } else {
+            NodeState::Ready
+        },
         cpus: f.cpus,
         slots: f.slots,
         slots_in_use: running().map(|j| j.tokens).sum::<u32>().min(f.slots),

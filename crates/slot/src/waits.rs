@@ -16,6 +16,9 @@ pub const MEMORY: &str = "memory";
 pub const TARGET: &str = "target directory";
 /// Admission by share (`slot admission shares`): no share free for it.
 pub const SHARE: &str = "share";
+/// The job's node does not answer while its daemon drains (stopped or
+/// restarted); its client sends the job again when the node answers.
+pub const NODE_DRAINING: &str = "node draining";
 /// A device the job needs (`slot --needs gpu`): every unit of it is held
 /// by other jobs, or only a node has it and none has room.
 pub const DEVICE: &str = "device";
