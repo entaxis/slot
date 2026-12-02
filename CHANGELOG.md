@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Repeated remote `cargo test --no-run` builds leave one copy of each test binary in the local
+  target directory with cargo 1.100 too (#195). cargo 1.100 puts each binary in a build-unit
+  directory of its own (`<profile>/build/<pkg>/<hash>/out/`), and the removal of superseded
+  copies looked only in the directory the new copy went to, so every new hash added one copy.
+  It now looks in the same place of every unit directory of the package, and removes a unit
+  directory it left empty. A file fetched with `--fetch target/…` removes the copies it
+  supersedes the same way, in both layouts, and its line names what it removed.
 - A remote `cargo test` or `cargo bench` leaves the local target directory as it was (#190).
   The client copied every test binary of the workspace back after a test run, and with cargo
   1.100 each one lands in a build-unit directory of its own (`<profile>/build/<pkg>/<hash>/`),

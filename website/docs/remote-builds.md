@@ -522,7 +522,10 @@ slot cargo test --no-run
 - **Older copies.** cargo names a test binary `<name>-<hash>`, and a new version, feature set or
   profile gives it a new hash. After the copy, slot removes from the same local directory every
   file named `<name>-<16 hex digits>`, with or without an extension (`.d`, `.dwp`), whose hash
-  is not one it just copied, for each `<name>` it just copied. Other files and directories stay.
+  is not one it just copied, for each `<name>` it just copied. With cargo 1.100 each binary lies
+  in a build-unit directory of its own, `<profile>/build/<pkg>/<hash>/out/`: there slot looks in
+  the same place of every unit directory of that package, and removes a unit directory it left
+  empty. Other files and directories stay.
   The products line then ends with, for example, `; removed 2 superseded files, 38.4 MB`.
 - **Off.** `SLOT_NO_PRODUCTS=1` in your environment copies nothing back and runs your command
   unchanged; slot prints `slot: artifacts not fetched: SLOT_NO_PRODUCTS is set` instead.
@@ -686,7 +689,8 @@ slot --fetch target/debug/mytool cargo build -p mytool
 `PATH` is relative to the repository root. A path under `target/` is read from the job's target
 directory on the server (the server sets `CARGO_TARGET_DIR` per workspace); any other path from
 the server's copy of the repository, for output a build writes into the source tree. Repeat
-`--fetch` for more paths. A fetched directory takes the server's content over what is already
+`--fetch` for more paths. A fetched file under `target/` removes the older copies it supersedes,
+as [binaries that come back](#binaries-and-test-binaries-come-back) do. A fetched directory takes the server's content over what is already
 here, an entry that changed from a directory to a file or a link (or back) included; local entries
 the server lacks stay. A failed copy prints `slot: fetch …` and makes the exit code 1. With no
 `SLOT_HOST`, or for a command `.slot.toml` keeps local, the output is already here and `--fetch`
