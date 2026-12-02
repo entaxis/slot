@@ -10,6 +10,11 @@
   database when the cargo home was a link ("`<home>/.cargo` is a symbolic link", then "git
   dependencies not copied"). It now resolves the cargo home once and refuses a link only below
   it: at the entry, the database or `git/`.
+- `slot shell` refuses a git dependency copy whose cargo home is a link that cannot be resolved
+  ("cargo home `…` cannot be resolved"), where it admitted the copy and rsync then failed. rsync
+  is handed the resolved entry, so it does not resolve the link a second time after the check.
+  A cargo git database that is not `<cargo home>/git/db` is refused, not checked from a guessed
+  cargo home.
 - `slot min-free-disk [GB|default] [--light GB|default]` changes the disk floors on the running
   daemon, without a reload or a restart: the build floor replaces `--min-free-disk`, `--light`
   replaces `--min-free-disk-light`, 0 turns the hold off, `default` forgets them. Without
