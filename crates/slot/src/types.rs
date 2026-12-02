@@ -171,6 +171,18 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub queue_class: Option<u8>,
+    /// A queued job whose repository's running jobs use their fair share
+    /// of the CPUs or more while a job of another repository waits: the
+    /// CPUs they use. The job then stands behind the jobs of its level
+    /// whose repository does not. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub repo_cpus: Option<f64>,
+    /// With `repo_cpus`: the repository's fair share, the CPUs over the
+    /// repositories with a queued or running job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub repo_fair_cpus: Option<f64>,
     /// The share of the CPUs the job asked for while admission is by share
     /// (`slot admission shares`): predicted from earlier runs of the same
     /// command, or the slots its client named. Absent with admission by

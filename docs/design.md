@@ -1088,6 +1088,21 @@ job.
 - **Versions.** The file's reader ignores fields it does not know, so a daemon without the
   setting reads a file that has it and orders by its own option. When that older daemon saves a
   rule it writes the file without the field: a downgrade loses the delay, not the rules.
+- **One level per delay.** Up to 0.47.0 a job past the delay was `high` at once, `low` included:
+  with a long queue every `low` job overtook the `normal` ones after one delay, and `low` could
+  not keep a batch behind interactive work. A job now goes up one level per delay waited, up to
+  `high` (`low` is `normal` after one delay and `high` after two), which keeps the starvation
+  bound at twice the delay for `low`.
+- **Rules on the nodes.** A node daemon orders its own queue by its own table, so a rule set on
+  an endpoint did not reach the jobs it had handed to a node. The `state` step now carries the
+  node's rules; an endpoint sends a rule a node lacks with the `slot shell` step `priority-rule
+  <pattern> <level|unset>`, on a change at once and after that once per poll, each rule once per
+  node until it changes (`nodes::Remotes::rule_pushes`). A rule set on the node itself is kept.
+- **Fair share per repository.** A slot bounds jobs, not CPUs. Each rerank sums the sampled CPUs
+  of every repository's running jobs; a repository at or over its fair share (the CPUs over the
+  repositories with a queued or running job) while one under its share waits has its queued jobs
+  marked `behind` (`jobserver::Place::behind`), ranked after the rest of their level and before
+  the class and arrival. The job carries the two figures (`repo_cpus`, `repo_fair_cpus`).
 
 ## 21. Lost and surplus tokens while the pool is busy (0.21.1)
 

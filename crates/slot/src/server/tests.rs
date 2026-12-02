@@ -1509,11 +1509,11 @@ fn priority_rules_survive_a_daemon_restart() {
 }
 
 /// The starvation bound: with no slot free and `high` jobs arriving before
-/// and after, a `low` job that has waited past `--promote-after` (30 min,
-/// measured on a clock the test moves) starts before every `high` job that
-/// came after it.
+/// and after, a `low` job that has waited past twice `--promote-after`
+/// (30 min, measured on a clock the test moves) starts before every `high`
+/// job that came after it; after one delay it is `normal`.
 #[test]
-fn a_low_job_starts_after_30_minutes_despite_a_stream_of_high_jobs() {
+fn a_low_job_starts_after_60_minutes_despite_a_stream_of_high_jobs() {
     static SKEW_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
     fn clock() -> i64 {
         now_ms() + SKEW_MS.load(Ordering::SeqCst)
@@ -1529,7 +1529,10 @@ fn a_low_job_starts_after_30_minutes_despite_a_stream_of_high_jobs() {
     assert_eq!(level_of(&f, "repo-a"), (Priority::Low, false), "29 min");
     SKEW_MS.store(31 * 60_000, Ordering::SeqCst);
     f.server.rerank();
-    assert_eq!(level_of(&f, "repo-a"), (Priority::High, true), "31 min");
+    assert_eq!(level_of(&f, "repo-a"), (Priority::Normal, true), "31 min");
+    SKEW_MS.store(61 * 60_000, Ordering::SeqCst);
+    f.server.rerank();
+    assert_eq!(level_of(&f, "repo-a"), (Priority::High, true), "61 min");
     queued.push(queue(&f, "h2", "api", Some(Priority::High)));
     assert_eq!(run_all(&f, h, queued), ["low", "h1", "h2"]);
 }

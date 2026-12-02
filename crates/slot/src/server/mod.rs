@@ -2166,6 +2166,8 @@ impl Server {
                 collected: 0,
                 ahead: false,
                 queue_class: None,
+                repo_cpus: None,
+                repo_fair_cpus: None,
                 share: self.shares_on().then_some(round2(share)),
                 share_used: None,
                 lent_s: 0.0,
@@ -3863,9 +3865,23 @@ impl Server {
     /// match: the place changes without any event once a job has waited
     /// `--pass-for`. Then takes the slots each queued job has collected and
     /// whether it was moved ahead into its record.
+    /// A queued job of a repository over its fair share of the CPUs
+    /// ([`priority::over_share`]) stands behind the others of its level.
     fn rerank(&self) {
         let changed: Vec<i64> = {
             let mut g = self.inner.lock().expect("server lock");
+            let uses: Vec<priority::JobUse<'_>> = g
+                .active
+                .values()
+                .filter(|l| matches!(l.job.state, JobState::Queued | JobState::Running))
+                .map(|l| priority::JobUse {
+                    repo: &l.job.repo,
+                    queued: l.job.state == JobState::Queued,
+                    cores: l.cores,
+                })
+                .collect();
+            let over = priority::over_share(&uses, f64::from(self.cores));
+            drop(uses);
             let queued: Vec<(i64, String, Option<Priority>, i64, bool)> = g
                 .active
                 .values()
@@ -3886,19 +3902,37 @@ impl Server {
                 let Some(l) = g.active.get_mut(&id) else {
                     continue;
                 };
+                let share = over.get(&repo);
                 if let Some(w) = &l.waiter {
-                    let place = self.place_of(&l.job);
+                    let place = jobserver::Place {
+                        behind: share.is_some(),
+                        ..self.place_of(&l.job)
+                    };
                     self.pool.set_place(w, level, place);
                 }
                 let (collected, ahead, class) = Self::queue_marks(l);
+                let round = |x: f64| (x * 10.0).round() / 10.0;
+                let repo_cpus = share.map(|s| round(s.used));
+                let repo_fair_cpus = share.map(|s| round(s.fair));
                 if (
                     l.job.priority,
                     l.job.promoted,
                     l.job.collected,
                     l.job.ahead,
                     l.job.queue_class,
-                ) != (level, promoted, collected, ahead, class)
-                {
+                    l.job.repo_cpus,
+                    l.job.repo_fair_cpus,
+                ) != (
+                    level,
+                    promoted,
+                    collected,
+                    ahead,
+                    class,
+                    repo_cpus,
+                    repo_fair_cpus,
+                ) {
+                    l.job.repo_cpus = repo_cpus;
+                    l.job.repo_fair_cpus = repo_fair_cpus;
                     l.job.priority = level;
                     l.job.promoted = promoted;
                     l.job.collected = collected;
@@ -3974,6 +4008,11 @@ impl Server {
                 eprintln!("slot: save {}: {e}", priority::FILE);
             }
             self.rerank();
+            // The nodes take the change at once, not at the next poll.
+            if let Some(pattern) = req.pattern.as_deref().map(str::trim) {
+                nodes::send_rules(self.remotes.rule_removed(pattern, req.level.is_none()));
+            }
+            nodes::send_rules(self.remotes.rule_pushes(&table.rules));
         }
         Ok(self.priority_view())
     }

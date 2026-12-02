@@ -9,6 +9,23 @@
   It now looks in the same place of every unit directory of the package, and removes a unit
   directory it left empty. A file fetched with `--fetch target/…` removes the copies it
   supersedes the same way, in both layouts, and its line names what it removed.
+- A priority rule set on an endpoint reaches the jobs queued on its build nodes. A node orders its
+  queue by its own rules, so `slot priority set <repo> low` left every job already queued there at
+  `normal`. The `state` step now carries a node's rules, and the endpoint sends a rule a node
+  lacks with the new `slot shell` step `priority-rule <pattern> <level|unset>`, at once on a
+  change and after that at the next poll; removing a rule removes it from the nodes. A node whose
+  `slot` predates this keeps its own rules.
+- Waiting raises a job one level per promotion delay, up to `high`. Before, a `normal` or `low`
+  job was `high` once it had waited the delay, so with a long queue every `low` job overtook the
+  `normal` ones after 5 minutes under `promote-after 300`. A `low` job is now `normal` after one
+  delay and `high` after two; `slot priority promote-after` says `goes up a level`, and `slot
+  status` shows `normal (waited)` for such a job.
+- A repository whose running jobs use its fair share of the CPUs or more while a job of a
+  repository under its share waits has its queued jobs stand behind the others of their level.
+  A slot bounds jobs, not CPUs: 21 jobs of one repository each holding one slot used 31.8 of 32
+  CPUs, and every other repository's job waited. The fair share is the CPUs over the repositories
+  with a queued or running job. `slot status` says `behind other repositories: <repo> uses 31.8
+  CPUs, its fair share 10.7` under such a job; new job fields `repo_cpus`, `repo_fair_cpus`.
 - A remote `cargo test` or `cargo bench` leaves the local target directory as it was (#190).
   The client copied every test binary of the workspace back after a test run, and with cargo
   1.100 each one lands in a build-unit directory of its own (`<profile>/build/<pkg>/<hash>/`),
