@@ -64,6 +64,18 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub fetch: Vec<String>,
 
+    /// A root of the job's workspace beside the repository of the working
+    /// directory: another checkout the job reads (`--root ../driver`).
+    /// With a build node every root is synced to its own path there before
+    /// the job, by the same sync and under the same rules as that
+    /// repository. A relative path is relative to the working directory;
+    /// one that does not exist ends the call with exit 2. Repeat for more;
+    /// `.slot.toml` `roots` names roots every job of a repository has.
+    /// Without a build node the roots are here already and this only
+    /// checks them.
+    #[arg(long = "root", global = true, value_name = "PATH")]
+    pub roots: Vec<PathBuf>,
+
     /// Subcommand, or the build command to run.
     #[command(subcommand)]
     pub command: Cmd,
@@ -1091,6 +1103,16 @@ mod tests {
         assert!(cli.here);
         assert!(matches!(cli.command, Cmd::Run(_)));
         assert!(!parse(&["git", "clone", "x"]).unwrap().here);
+    }
+
+    #[test]
+    fn root_is_a_global_flag_that_repeats() {
+        let cli = parse(&["--root", "../c", "--root", "/w/d", "cargo", "test"]).unwrap();
+        assert_eq!(cli.roots, [PathBuf::from("../c"), PathBuf::from("/w/d")]);
+        assert!(matches!(cli.command, Cmd::External(_)));
+        let cli = parse(&["run", "--root", "/w/c", "--", "make"]).unwrap();
+        assert_eq!(cli.roots, [PathBuf::from("/w/c")]);
+        assert_eq!(parse(&["make"]).unwrap().roots, Vec::<PathBuf>::new());
     }
 
     #[test]

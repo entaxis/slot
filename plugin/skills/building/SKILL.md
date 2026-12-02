@@ -1,6 +1,6 @@
 ---
 name: building
-description: Run builds, tests and lints through the shared slot pool so parallel agent sessions do not oversubscribe the machine — prefix the command with `slot`, check the daemon, read queue wait in the live view, use `--local` or a build server. Use when `slot` is on `PATH` and a session is about to run a compiling or test command (`cargo build`, `cargo test`, `cargo clippy`, `go test`, `make`, `task check`, `npx vitest`, `npx playwright test`), when a Bash command was refused with a line starting `slot:`, when a build seems to hang with no output, when the user asks why builds are slow or queued, which sessions build outside the pool, or mentions slot, `SLOT_HOST`, the headroom or the slot web view. Not for installing slot, which is `slot:init`.
+description: Run builds, tests and lints through the shared slot pool so parallel agent sessions do not oversubscribe the machine — prefix the command with `slot`, check the daemon, read queue wait in the live view, use `--local` or a build server, build across repositories with `--root`. Use when `slot` is on `PATH` and a session is about to run a compiling or test command (`cargo build`, `cargo test`, `cargo clippy`, `go test`, `make`, `task check`, `npx vitest`, `npx playwright test`), when a Bash command was refused with a line starting `slot:`, when a build seems to hang with no output, when a build reads a second repository or worktree, when the user asks why builds are slow or queued, which sessions build outside the pool, or mentions slot, `SLOT_HOST`, the headroom or the slot web view. Not for installing slot, which is `slot:init`.
 ---
 
 # Building through slot
@@ -167,6 +167,29 @@ ones. If the server cannot be reached, the command runs locally and `slot` says 
 - Tests that need docker, a database, a kind cluster or a port on this machine fail on the server;
   run those with `slot --local`.
 
+## Building across repositories
+
+A job's workspace is one root or several: the repository of the working directory, plus every
+directory named with `--root` (repeatable, relative to the working directory) and in `roots` of the
+repository's `.slot.toml`. Every root is synced to the node at its own path, by the same sync
+and the same rules (`.gitignore`, no `target/`, the deny and allow lists, what comes back after
+the job); with one root it is the plain case. So a build that reads another checkout works as it
+does here:
+
+```sh
+slot --root ../connectors cargo test -p consumer
+slot --root "$OTHER_WORKTREE" task check
+```
+
+A root that is refused (deny list, a remote the allow list does not name) keeps the job on this
+host with that reason; a `--root` that does not exist ends the call with exit 2. Roots keep their
+paths only in same-path mode, which every job handed to a node uses.
+
+Never mirror, copy or symlink one repository into another (a `consumers/<id>/` copy, an rsync
+of a worktree into the tree) to make slot sync it, and never write a wrapper around slot for
+that: name the other tree as a root. A copy is scanned and synced again with every job, races
+the jobs that run in it, and comes back with the return sync.
+
 ## Never
 
 - Never set `CARGO_BUILD_JOBS`, `-j`, `--jobs`, `MAKEFLAGS` or `CARGO_MAKEFLAGS` yourself, and never
@@ -175,3 +198,5 @@ ones. If the server cannot be reached, the command runs locally and `slot` says 
 - Never start, stop or restart the daemon as part of a build; it serves every session on the
   machine. Upgrading it is `slot:upgrade`.
 - Never put credentials into `SLOT_ENV`.
+- Never mirror one repository into another to make slot sync it; name it with `--root`
+  ([Building across repositories](#building-across-repositories)).

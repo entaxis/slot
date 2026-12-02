@@ -1,20 +1,26 @@
-//! The sibling trees a repository's `.slot.toml` declares (`trees`): a
-//! checkout its gate reads beside its own (`../../specs`), a crate its
-//! build names with `--manifest-path ../driver/Cargo.toml`.
+//! The roots of a job's workspace. A workspace is one root or several: the
+//! repository of the working directory, every directory the caller names
+//! with `--root` ([`named`]) and every entry of `roots` in that
+//! repository's `.slot.toml` ([`resolve`]): a checkout its gate reads
+//! beside its own (`../../specs`), a crate its build names with
+//! `--manifest-path ../driver/Cargo.toml`, a worktree of another
+//! repository.
 //!
-//! In same-path remote mode the client syncs each declared tree to its own
-//! path on the node before the job, with its git directories, under the
-//! bounds of the job's own tree. Each passes the checks the job's own tree
-//! passes, plus the `origin:` patterns of the deny lists against its own
-//! remotes; one that is refused keeps the job on this machine with the
-//! reason as its `local_reason` and nothing is synced. A declared tree that
-//! does not exist ends a remote job (exit 3) with its path.
+//! All roots are equal. In same-path remote mode the client syncs each to
+//! its own path on the node before the job, with its git directories, by
+//! the same sync as the first (`crate::sync::sync`): the same filters, the
+//! same bounds, the same rules while another job runs in it, the same
+//! return sync. Each passes the same checks, plus the `origin:` patterns of
+//! the deny lists against its own remotes; one that is refused keeps the
+//! job on this machine with the reason as its `local_reason` and nothing is
+//! synced. A root `.slot.toml` names that does not exist ends a remote job
+//! (exit 3) with its path; a `--root` that does not exist ends the call.
 //!
-//! An entry may name its path through a variable the gate reads too
-//! (`${SPECS_DIR:-../../specs}`), expanded with the variables the job takes
-//! to the node ([`expand`]).
+//! A `.slot.toml` entry may name its path through a variable the gate
+//! reads too (`${SPECS_DIR:-../../specs}`), expanded with the variables the
+//! job takes to the node ([`expand`]).
 //!
-//! The node gets each tree as it is on this machine. Its remotes are not
+//! The node gets each root as it is on this machine. Its remotes are not
 //! reached from the node: a `git fetch` there fails without credentials.
 
 use std::collections::HashMap;
@@ -25,23 +31,44 @@ use crate::never_sync;
 use crate::repo_config::{self, RepoConfig};
 use crate::same_path;
 
-/// Why the declared trees keep a job from going to a node as it is.
+/// Why the other roots keep a job from going to a node as it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Problem {
-    /// A tree may not leave this machine: the job runs here, with this
+    /// A root may not leave this machine: the job runs here, with this
     /// reason.
     Refused(String),
-    /// A tree does not exist or is no directory: a remote job ends with
+    /// A root does not exist or is no directory: a remote job ends with
     /// this line.
     Missing(String),
 }
 
-/// The trees `declared` relative to the repository top `top` (an absolute
-/// entry stays), each entry expanded first ([`expand`]) with the job's
-/// variables `vars` and the client's home `home`; canonicalised, in order
-/// and without repeats. An error names the first one that does not expand,
-/// does not exist, cannot be read or is no directory, with its entry when
-/// that differs from the path.
+/// Where the `.slot.toml` entries come from, for messages.
+fn config_origin() -> String {
+    format!("{} `roots`", repo_config::FILE)
+}
+
+/// `p` canonicalised when it is a directory; else the message for root
+/// `named` (`origin` says where it was named).
+fn directory(p: &Path, named: &str, origin: &str) -> Result<PathBuf, String> {
+    let real = p.canonicalize().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("root {named} does not exist ({origin})")
+        } else {
+            format!("root {named} cannot be read: {e}")
+        }
+    })?;
+    if !real.is_dir() {
+        return Err(format!("root {named} is not a directory ({origin})"));
+    }
+    Ok(real)
+}
+
+/// The roots `declared` in `.slot.toml` relative to the repository top
+/// `top` (an absolute entry stays), each entry expanded first ([`expand`])
+/// with the job's variables `vars` and the client's home `home`;
+/// canonicalised, in order and without repeats. An error names the first
+/// one that does not expand, does not exist, cannot be read or is no
+/// directory, with its entry when that differs from the path.
 pub fn resolve<S: BuildHasher>(
     top: &Path,
     declared: &[String],
@@ -57,22 +84,7 @@ pub fn resolve<S: BuildHasher>(
         } else {
             format!("{} (`{d}`)", p.display())
         };
-        let real = p.canonicalize().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                format!(
-                    "declared tree {named} does not exist ({} `trees`)",
-                    repo_config::FILE
-                )
-            } else {
-                format!("declared tree {named} cannot be read: {e}")
-            }
-        })?;
-        if !real.is_dir() {
-            return Err(format!(
-                "declared tree {named} is not a directory ({} `trees`)",
-                repo_config::FILE
-            ));
-        }
+        let real = directory(&p, &named, &config_origin())?;
         if !out.contains(&real) {
             out.push(real);
         }
@@ -80,7 +92,43 @@ pub fn resolve<S: BuildHasher>(
     Ok(out)
 }
 
-/// The entry `entry` of `trees` with a leading `~/` replaced by the home
+/// The roots `given` with `--root`, relative to the working directory
+/// `cwd` (an absolute one stays); canonicalised, in order and without
+/// repeats. An error names the first that does not exist, cannot be read
+/// or is no directory, as it was given and as a path.
+pub fn named(cwd: &Path, given: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for g in given {
+        let p = never_sync::lexical(&cwd.join(g));
+        let real = directory(&p, &p.display().to_string(), "--root")
+            .map_err(|e| format!("--root {}: {e}", g.display()))?;
+        if !out.contains(&real) {
+            out.push(real);
+        }
+    }
+    Ok(out)
+}
+
+/// `others`, the roots of a workspace whose first root is `first`, less
+/// each that is `first`, lies in `first` or lies in another of them: its
+/// files go with that root's sync. The order stays.
+pub fn distinct(first: &Path, others: &[PathBuf]) -> Vec<PathBuf> {
+    let within = |a: &Path, b: &Path| a.starts_with(b);
+    let mut out: Vec<PathBuf> = Vec::new();
+    for (i, r) in others.iter().enumerate() {
+        let covered = within(r, first)
+            || others
+                .iter()
+                .enumerate()
+                .any(|(j, o)| j != i && within(r, o) && (r != o || j < i));
+        if !covered {
+            out.push(r.clone());
+        }
+    }
+    out
+}
+
+/// The entry `entry` of `.slot.toml` `roots` with a leading `~/` replaced by the home
 /// `home`, and each `${NAME}` and `${NAME:-default}` by the value of `NAME`
 /// in `vars` (`default` when it is unset or empty, as in POSIX sh). Nothing
 /// else is expanded: `$NAME` without braces, a `~` elsewhere and the text
@@ -92,12 +140,7 @@ pub fn expand<S: BuildHasher>(
     vars: &HashMap<String, String, S>,
     home: Option<&Path>,
 ) -> Result<String, String> {
-    let bad = |why: String| {
-        format!(
-            "declared tree `{entry}`: {why} ({} `trees`)",
-            repo_config::FILE
-        )
-    };
+    let bad = |why: String| format!("root `{entry}`: {why} ({})", config_origin());
     let mut out = String::new();
     let mut rest = entry;
     if let Some(after) = entry.strip_prefix("~/") {
@@ -144,7 +187,7 @@ pub fn expand<S: BuildHasher>(
     Ok(out)
 }
 
-/// Why `tree` may not be synced for a job, or `None`: it does not lie under
+/// Why root `tree` may not be synced for a job, or `None`: it does not lie under
 /// the same-path root `root`; it is no one repository's work tree
 /// (`same_path::tree_refusal`); it, its git directories or a git dependency
 /// of its lock files is on a deny list, as for the job's own tree; or one
@@ -180,30 +223,54 @@ pub fn refusal(tree: &Path, root: Option<&Path>) -> Option<String> {
             None => "no same-path root is known".into(),
         })
     }?;
-    Some(format!("{why} (declared tree {})", tree.display()))
+    Some(format!("{why} (root {})", tree.display()))
 }
 
-/// The declared trees of the checkout at `top`, expanded with the job's
-/// variables `vars` and the client's home `home` ([`resolve`]), each
-/// checked ([`refusal`]) against the same-path root `root`. A `.slot.toml`
-/// that does not parse declares none (the client reports it where it reads
-/// `local`).
+/// The roots of a job's workspace after the first, `first` (the checkout
+/// of the working directory): the roots `.slot.toml` at the checkout's top
+/// `top` names, expanded with the job's variables `vars` and the client's
+/// home `home` ([`resolve`]), then the roots `named` with `--root`
+/// ([`named`]), less each that another root holds ([`distinct`]); each
+/// checked ([`refusal`]) against the same-path root `root`. Without a
+/// checkout (`top` is `None`) only the named ones. A `.slot.toml` that does
+/// not parse names none (the client reports it where it reads `local`).
 pub fn check<S: BuildHasher>(
-    top: &Path,
+    top: Option<&Path>,
+    first: &Path,
+    named: &[PathBuf],
     root: Option<&Path>,
     vars: &HashMap<String, String, S>,
     home: Option<&Path>,
 ) -> Result<Vec<PathBuf>, Problem> {
-    let Ok(config) = RepoConfig::load(top) else {
-        return Ok(Vec::new());
-    };
-    let trees = resolve(top, &config.trees, vars, home).map_err(Problem::Missing)?;
-    for t in &trees {
-        if let Some(why) = refusal(t, root) {
+    let roots = gather(top, first, named, vars, home).map_err(Problem::Missing)?;
+    for r in &roots {
+        if let Some(why) = refusal(r, root) {
             return Err(Problem::Refused(why));
         }
     }
-    Ok(trees)
+    Ok(roots)
+}
+
+/// The roots of [`check`] before they are checked; an error names a root
+/// of `.slot.toml` that does not expand or is no directory ([`resolve`]).
+pub fn gather<S: BuildHasher>(
+    top: Option<&Path>,
+    first: &Path,
+    named: &[PathBuf],
+    vars: &HashMap<String, String, S>,
+    home: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
+    let config = top.and_then(|t| Some((t, RepoConfig::load(t).ok()?)));
+    let mut roots = match config {
+        Some((t, c)) => resolve(t, &c.roots, vars, home)?,
+        None => Vec::new(),
+    };
+    for n in named {
+        if !roots.contains(n) {
+            roots.push(n.clone());
+        }
+    }
+    Ok(distinct(first, &roots))
 }
 
 #[cfg(test)]
@@ -211,7 +278,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn declared_trees_resolve_against_the_top_once_each() {
+    fn config_roots_resolve_against_the_top_once_each() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().canonicalize().unwrap();
         let top = root.join("g/app");
@@ -270,7 +337,7 @@ mod tests {
         assert!(e.contains("${SPECS_DIR}"), "{e}");
         let e = resolve(&top, &entry, &vars(&[("SPECS_DIR", "/nope")]), None).unwrap_err();
         assert!(
-            e.contains("declared tree /nope (`${SPECS_DIR:-../specs}`) does not exist"),
+            e.contains("root /nope (`${SPECS_DIR:-../specs}`) does not exist"),
             "{e}"
         );
         let e = resolve(&top, &["~/specs".into()], &vars(&[]), None).unwrap_err();
@@ -299,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tree_outside_the_same_path_root_is_refused_by_name() {
+    fn a_root_outside_the_same_path_root_is_refused_by_name() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().canonicalize().unwrap();
         let tree = root.join("specs");
@@ -308,8 +375,70 @@ mod tests {
         let why = refusal(&tree, Some(&other)).unwrap();
         assert!(why.contains("outside the same-path root"), "{why}");
         assert!(
-            why.ends_with(&format!("(declared tree {})", tree.display())),
+            why.ends_with(&format!("(root {})", tree.display())),
             "{why}"
         );
+    }
+
+    #[test]
+    fn named_roots_resolve_against_the_working_directory_once_each() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let cwd = root.join("app/sub");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::write(root.join("file"), "").unwrap();
+        let abs = root.join("lib");
+        let got = named(&cwd, &["../../lib".into(), abs.clone()]).unwrap();
+        assert_eq!(got, [abs]);
+        let e = named(&cwd, &["../nope".into()]).unwrap_err();
+        assert!(e.starts_with("--root ../nope: root "), "{e}");
+        assert!(
+            e.contains(&format!(
+                "{} does not exist",
+                root.join("app/nope").display()
+            )),
+            "{e}"
+        );
+        let e = named(&cwd, &["../../file".into()]).unwrap_err();
+        assert!(e.contains("is not a directory"), "{e}");
+    }
+
+    #[test]
+    fn a_root_that_another_root_holds_is_dropped() {
+        let p = |s: &str| PathBuf::from(s);
+        let first = p("/w/app");
+        let got = distinct(
+            &first,
+            &[
+                p("/w/app/vendor"),
+                p("/w/lib/sub"),
+                p("/w/lib"),
+                p("/w/other"),
+                p("/w/lib"),
+                p("/w/application"),
+            ],
+        );
+        assert_eq!(got, [p("/w/lib"), p("/w/other"), p("/w/application")]);
+    }
+
+    #[test]
+    fn the_named_roots_follow_the_config_ones_and_a_bad_config_names_none() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let top = root.join("app");
+        for d in ["app", "specs", "lib"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(top.join(repo_config::FILE), "roots = [\"../specs\"]\n").unwrap();
+        let none = HashMap::new();
+        let lib = vec![root.join("lib"), root.join("specs")];
+        let got = gather(Some(&top), &top, &lib, &none, None).unwrap();
+        assert_eq!(got, [root.join("specs"), root.join("lib")]);
+        let got = gather(None, &top, &lib[..1], &none, None).unwrap();
+        assert_eq!(got, [root.join("lib")], "no checkout: only the named ones");
+        std::fs::write(top.join(repo_config::FILE), "rots = 1\n").unwrap();
+        let got = gather(Some(&top), &top, &[], &none, None).unwrap();
+        assert_eq!(got, Vec::<PathBuf>::new());
     }
 }

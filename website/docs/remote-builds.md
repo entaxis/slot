@@ -173,7 +173,7 @@ per line, `#` starts a comment. Its path is `never_sync_file` in the host config
 A job is never synced when one of these lies under a listed prefix: its working directory, its
 checkout's root, its checkout's git directories (a linked worktree's are in its main
 repository), a tree an argument names (`--manifest-path`, `-C`, `--dir`, `--directory`), or a
-tree `.slot.toml` declares ([Sibling trees](#sibling-trees)). The
+root of the job's workspace ([Workspace roots](#workspace-roots)). The
 same holds for a tree that is `/`, the home directory or a directory above it. A prefix matches
 whole path components (`/srv/work/a` does not hold `/srv/work/ab`), on the paths as written and
 with their symlinks resolved.
@@ -286,8 +286,8 @@ slot: never sync: no allowed remote (/srv/work/private): the tree is not synced 
 ```
 
 The client checks the job's own tree, with or without `SLOT_HOST`, the tree of a job the daemon
-hands to a node, and every tree `.slot.toml` declares ([Sibling trees](#sibling-trees)); a declared
-tree that is refused keeps the whole job here (`never sync: no allowed remote (declared tree
+hands to a node, and every other root of the job's workspace ([Workspace roots](#workspace-roots));
+a root that is refused keeps the whole job here (`never sync: no allowed remote (root
 /srv/u/specs)`). An empty file allows nothing. A file that cannot be read keeps every job here.
 Without the file nothing changes.
 
@@ -308,8 +308,8 @@ tree as the node sees it: a workspace mirror `<ws-root>/<id>`, or a tree below o
 (for a same-path tree, the workspace root's links to it), and prints each with the bytes freed.
 It refuses, with exit 126 and `slot shell: refused: …`, a path with `..`, a root itself, any
 other path, and a path with a symbolic link at or below its root. It refuses with exit 1 a tree
-a queued or running job of its daemon uses (the job's working directory or a declared tree in
-it, or the synced tree that holds them), and any tree while its daemon does not answer on
+a queued or running job of its daemon uses (the job's working directory or a root of its workspace
+in it, or the synced tree that holds them), and any tree while its daemon does not answer on
 `--http`, since it cannot tell which trees are in use. The target directory a mirror built into
 stays; the cache removes it as it removes any other.
 
@@ -725,24 +725,36 @@ The job then runs as on a CI runner, with everything at the workstation's paths:
 
 With `--sandbox`, the tree and the target directory are bound writable at their own paths; the
 git directory is read-only. Files the command names outside the tree are not synced: a job that
-reads them fails on the server, unless `.slot.toml` declares their tree (below).
+reads them fails on the server, unless their tree is a root of the job (below).
 
-### Sibling trees
+### Workspace roots
 
-A gate that reads a checkout beside its own (`../../specs`), or a build that runs
-`cargo build --manifest-path ../driver/Cargo.toml`, needs that tree on the server too. Declare it
-in `.slot.toml` at the repository root:
+A job's workspace is one root or several. With one, it is the repository of the working
+directory, as above. A gate that reads a checkout beside its own (`../../specs`), or a build that
+runs `cargo build --manifest-path ../driver/Cargo.toml` or reads another worktree, needs that tree
+on the server too: name it as a root of the job, on the command line or in `.slot.toml`.
 
-```toml
-trees = ["../../specs", "../driver"]
+```console
+$ slot --root ../connectors cargo test -p consumer
+$ slot --root ../../specs --root ../driver task check
 ```
 
-Each entry is a path relative to the repository's root (the worktree's root in a linked
-worktree), or an absolute path. In a linked worktree elsewhere on disk `../../specs` may lead
-nowhere; a gate that finds its sibling through a variable declares the tree through the same one:
+`--root` repeats; a relative path is relative to the working directory. A `--root` that does not
+exist or is no directory ends the call with exit 2 before anything runs
+(``slot: --root ../nope: root /srv/u/nope does not exist``). For roots every job of a repository
+has, list them in `.slot.toml` at the repository root:
 
 ```toml
-trees = ["${SPECS_DIR:-../../specs}"]
+roots = ["../../specs", "../driver"]
+```
+
+`trees` is the older name of `roots` and is still read. Each entry is a path relative to the
+repository's root (the worktree's root in a linked worktree), or an absolute path. In a linked
+worktree elsewhere on disk `../../specs` may lead nowhere; a gate that finds its sibling through a
+variable names the root through the same one:
+
+```toml
+roots = ["${SPECS_DIR:-../../specs}"]
 ```
 
 An entry may use `${NAME}` and `${NAME:-default}` (the default when `NAME` is unset or empty, as
@@ -750,34 +762,42 @@ in POSIX sh), and a leading `~/` for the home directory; a relative result is re
 repository's root. Nothing else is expanded: `$NAME` without braces, a `~` elsewhere and the text
 of a default are taken as they are, and `${NAME-default}` or `${NAME:=default}` is an error. The
 variables are those the job takes to the server: the ones its [toolchain](toolchains.md) sends
-and the names in `SLOT_ENV` ([environment](reference/environment.md)). So the tree synced is the
+and the names in `SLOT_ENV` ([environment](reference/environment.md)). So the root synced is the
 one the job reads there; run `SLOT_ENV=SPECS_DIR slot task check`, or the entry and the job on
-the server both get the default. An unset `${NAME}` without a default is a missing tree (below) that names the variable.
+the server both get the default. An unset `${NAME}` without a default is a missing root (below)
+that names the variable.
 
-In same-path mode the client syncs each declared tree to its own
-path on the server before the job, the same way as the job's tree: files git does not ignore,
-without its `target/`, within the same stall and time bounds, and its git directory beside it so
-that `git` reads work there. The job's record names them (`extra_trees`) and `slot status` shows
-them under the job as `trees: …`.
+Every root is synced alike: in same-path mode the client syncs each to its own path on the server
+before the job, by the same sync as the repository of the working directory. Files git does not
+ignore, without `target/` and cargo's build directories, compared by content, within the same
+stall and time bounds, its git directory beside it so that `git` reads work there, and the git
+dependencies of its lock files. A root another job runs in keeps what that job wrote on the
+server, as the job's own tree does, and with the return sync on, what the job changes in any root
+comes back. Each root prints its own `slot: synced to …` line, ending in `(root <path>)` for every
+root after the first. A root that lies in another root is synced once, with that one. The job's
+record names the roots after the first (`extra_trees`) and `slot status` shows them under the job
+as `roots: …`. A job this machine's daemon hands to a node takes the `--root` paths with it.
 
-- The server gets each tree as it is on this machine, uncommitted files included. It reaches none
-  of the tree's remotes: a `git fetch` in the job fails there for want of credentials. Fetch here
-  before the job, or keep such a gate here with `--here`.
-- Each declared tree passes the checks of the job's own tree: it lies under the same-path root,
-  is one repository's work tree or a plain folder, and neither it, its git directory nor a git
-  dependency of its lock files is on the [never-sync list](#trees-that-never-leave-this-machine). It is
-  also refused when one of its own remotes matches an `origin:` pattern of the list or of
-  `remote-deny-origins`. A refused tree keeps the job on this machine's daemon with the rule and
-  the tree as its reason (`never sync: /srv/u/specs (declared tree /srv/u/specs)`); nothing is
-  synced.
-- A declared tree that does not exist, or is no directory, ends a remote job:
-  ``slot: remote build on <host> did not start (declared tree /srv/u/specs does not exist
-  (.slot.toml `trees`)); the job did not run``, exit 3. An entry with a variable is named beside
-  its path (``declared tree /srv/u/specs (`${SPECS_DIR:-../../specs}`) does not exist``). A local
-  job runs, and carries that line as its reason, so no node takes it.
+- The server gets each root as it is on this machine, uncommitted files included. It reaches
+  none of the root's remotes: a `git fetch` in the job fails there for want of credentials. Fetch
+  here before the job, or keep such a gate here with `--here`.
+- Every root passes the same checks: it lies under the same-path root, is one repository's work
+  tree or a plain folder, and neither it, its git directory nor a git dependency of its lock files
+  is on the [never-sync list](#trees-that-never-leave-this-machine). It is also refused when one of
+  its own remotes matches an `origin:` pattern of the list or of `remote-deny-origins`. A refused
+  root keeps the job on this machine's daemon with the rule and the root as its reason
+  (`never sync: /srv/u/specs (root /srv/u/specs)`); nothing is synced.
+- A root `.slot.toml` names that does not exist, or is no directory, ends a remote job:
+  ``slot: remote build on <host> did not start (root /srv/u/specs does not exist
+  (.slot.toml `roots`)); the job did not run``, exit 3. An entry with a variable is named beside
+  its path (``root /srv/u/specs (`${SPECS_DIR:-../../specs}`) does not exist``). A local job
+  runs, and carries that line as its reason, so no node takes it.
 - Without `SLOT_REMOTE_SAME_PATH=1` a tree is mirrored under `<ws-root>/<id>`, where a relative
-  path to a sibling leads nowhere: a job whose `.slot.toml` declares trees does not start there
-  (exit 3) and says so.
+  path to another root leads nowhere: a job with more than one root does not start there (exit 3)
+  and says so.
+- Never copy or link one repository into another to get it synced: a copy is scanned and sent
+  again with every job, races the jobs that run in it, and comes back with the return sync. Name
+  it as a root.
 
 ## Tests that need local services
 

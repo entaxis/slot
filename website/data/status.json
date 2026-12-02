@@ -379,7 +379,7 @@
       "label": "Sibling trees go with a job",
       "status": "shipped",
       "detail": "A repository's .slot.toml trees lists the sibling checkouts its gate reads; a remote job syncs each to the node under the deny rules of its own tree (0.41.0).",
-      "href": "/docs/remote-builds#sibling-trees"
+      "href": "/docs/remote-builds#workspace-roots"
     },
     {
       "area": "Remote",

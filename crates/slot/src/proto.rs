@@ -86,11 +86,17 @@ pub struct Request {
     /// A remote request: bytes that sync sent; the record's `sync_bytes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_bytes: Option<u64>,
-    /// A remote request: the sibling trees the client synced beside the
-    /// job's own (`crate::extra_trees`); the record's `extra_trees`. A
-    /// daemon that predates it ignores it.
+    /// A remote request: the roots of the job's workspace the client
+    /// synced after the first (`crate::roots`); the record's
+    /// `extra_trees`. A daemon that predates it ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_trees: Vec<String>,
+    /// The roots the caller named with `--root`, absolute: a daemon that
+    /// hands the job to a node names them to the client it starts
+    /// (`crate::server::spill::child_argv`). A daemon that predates it
+    /// ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roots: Vec<String>,
     /// Adds what the client measured after the job ended to the record of
     /// an ended remote job, in place of running `argv`. A daemon that
     /// predates it answers "empty command".

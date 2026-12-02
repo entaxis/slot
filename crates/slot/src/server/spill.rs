@@ -244,9 +244,10 @@ pub fn sends_ignored(env: &[String]) -> bool {
     get(env, crate::sync::SYNC_IGNORED_ENV).is_some_and(|v| v != "0")
 }
 
-/// The spilled job's command: `exe run [--warm] [--timeout <s>] -- <argv>`.
-/// A warm-up stays one on the node: that daemon runs it without the
-/// client, at its lowest level.
+/// The spilled job's command: `exe run [--warm] [--timeout <s>] [--root
+/// <path>]… -- <argv>`. A warm-up stays one on the node: that daemon runs
+/// it without the client, at its lowest level. The roots the caller named
+/// go with the job; those of `.slot.toml` the client reads again.
 pub fn child_argv(exe: &Path, req: &Request) -> Vec<String> {
     let mut v = vec![exe.to_string_lossy().into_owned(), "run".into()];
     if req.warm {
@@ -255,6 +256,10 @@ pub fn child_argv(exe: &Path, req: &Request) -> Vec<String> {
     if let Some(t) = req.timeout_s {
         v.push("--timeout".into());
         v.push(t.to_string());
+    }
+    for r in &req.roots {
+        v.push("--root".into());
+        v.push(r.clone());
     }
     v.push("--".into());
     v.extend(req.argv.iter().cloned());
@@ -742,6 +747,23 @@ mod tests {
                 "cargo",
                 "build"
             ]
+        );
+        let mut rooted = req(&["cargo", "test"]);
+        rooted.roots = vec!["/w/c".into(), "/w/d".into()];
+        assert_eq!(
+            child_argv(Path::new("/usr/bin/slot"), &rooted),
+            [
+                "/usr/bin/slot",
+                "run",
+                "--root",
+                "/w/c",
+                "--root",
+                "/w/d",
+                "--",
+                "cargo",
+                "test"
+            ],
+            "the roots named on the command line go with the job"
         );
         let mut w = req(&["cargo", "test", "--no-run"]);
         w.warm = true;
