@@ -162,10 +162,10 @@ pub fn render_promote_after(v: &PriorityView, asked: PromoteAfter) -> String {
         PromoteAfter::Seconds(_) => "",
     };
     if v.promote_after_s == 0 {
-        return format!("no queued job goes as high for waiting{source}\n");
+        return format!("no queued job goes up a level for waiting{source}\n");
     }
     format!(
-        "a job queued longer than {} goes as high{source}\n",
+        "a job queued longer than {} goes up a level{source}\n",
         promote_after_text(v)
     )
 }
@@ -467,7 +467,7 @@ pub fn render_priority(v: &PriorityView) -> String {
     if v.promote_after_s > 0 {
         let _ = writeln!(
             out,
-            "a job queued longer than {} goes as high",
+            "a job queued longer than {} goes up a level",
             promote_after_text(v)
         );
     }
@@ -655,6 +655,14 @@ pub(crate) fn line(j: &Job, now: i64) -> String {
         if j.collected > 0 {
             use std::fmt::Write as _;
             let _ = write!(s, ", holds {} of {}", j.collected, j.tokens);
+        }
+        if let (Some(used), Some(fair)) = (j.repo_cpus, j.repo_fair_cpus) {
+            use std::fmt::Write as _;
+            let _ = write!(
+                s,
+                "\n       behind other repositories: {} uses {used:.1} CPUs, its fair share {fair:.1}",
+                j.repo
+            );
         }
     }
     if !j.phase.is_empty() {
@@ -907,6 +915,8 @@ mod tests {
             collected: 0,
             ahead: false,
             queue_class: None,
+            repo_cpus: None,
+            repo_fair_cpus: None,
             share: None,
             share_used: None,
             lent_s: 0.0,
@@ -1701,7 +1711,7 @@ mod tests {
         };
         assert_eq!(
             render_priority(&v),
-            "repo-a  high\nweb-*   low\na job queued longer than 30m00s goes as high\n"
+            "repo-a  high\nweb-*   low\na job queued longer than 30m00s goes up a level\n"
         );
         assert_eq!(
             render_priority(&PriorityView::default()),
@@ -1717,23 +1727,23 @@ mod tests {
         };
         assert_eq!(
             render_promote_after(&view(300), PromoteAfter::Seconds(300)),
-            "a job queued longer than 5m00s goes as high\n"
+            "a job queued longer than 5m00s goes up a level\n"
         );
         assert_eq!(
             render_promote_after(&view(0), PromoteAfter::Seconds(0)),
-            "no queued job goes as high for waiting\n"
+            "no queued job goes up a level for waiting\n"
         );
         assert_eq!(
             render_promote_after(&view(1800), PromoteAfter::Default),
-            "a job queued longer than 30m00s goes as high, the daemon's --promote-after\n"
+            "a job queued longer than 30m00s goes up a level, the daemon's --promote-after\n"
         );
         assert_eq!(
             render_promote_after(&view(0), PromoteAfter::Default),
-            "no queued job goes as high for waiting, the daemon's --promote-after\n"
+            "no queued job goes up a level for waiting, the daemon's --promote-after\n"
         );
         let far = view(u64::MAX);
         assert!(
-            render_priority(&far).ends_with("goes as high\n"),
+            render_priority(&far).ends_with("goes up a level\n"),
             "no overflow"
         );
         assert_eq!(
@@ -2023,6 +2033,25 @@ mod tests {
             format!("{e:#}").contains("older than this slot and has no CPU limit"),
             "{e:#}"
         );
+    }
+
+    /// A queued job of a repository over its fair share of the CPUs says
+    /// what that repository uses against its share.
+    #[test]
+    fn a_job_behind_other_repositories_says_what_its_repository_uses() {
+        let mut j = job(41, JobState::Queued, 1);
+        j.repo = "bulk".into();
+        j.repo_cpus = Some(31.8);
+        j.repo_fair_cpus = Some(10.7);
+        let out = line(&j, 40_000);
+        assert!(
+            out.ends_with(
+                "\n       behind other repositories: bulk uses 31.8 CPUs, its fair share 10.7"
+            ),
+            "{out}"
+        );
+        j.repo_cpus = None;
+        assert!(!line(&j, 40_000).contains("behind"));
     }
 
     /// A queued job names the slots it collected, and one moved ahead of

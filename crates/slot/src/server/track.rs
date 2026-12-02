@@ -86,6 +86,8 @@ fn row(id: i64, req: &Request, t: &Track, now: i64) -> Job {
         read_bytes: None,
         direct: true,
         needs: Vec::new(),
+        repo_cpus: None,
+        repo_fair_cpus: None,
     }
 }
 
