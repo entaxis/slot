@@ -188,6 +188,18 @@ ahead?: boolean,
  */
 queue_class?: number, 
 /**
+ * A queued job whose repository's running jobs use their fair share
+ * of the CPUs or more while a job of another repository waits: the
+ * CPUs they use. The job then stands behind the jobs of its level
+ * whose repository does not. Absent otherwise.
+ */
+repo_cpus?: number, 
+/**
+ * With `repo_cpus`: the repository's fair share, the CPUs over the
+ * repositories with a queued or running job.
+ */
+repo_fair_cpus?: number, 
+/**
  * The share of the CPUs the job asked for while admission is by share
  * (`slot admission shares`): predicted from earlier runs of the same
  * command, or the slots its client named. Absent with admission by
