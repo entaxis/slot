@@ -772,9 +772,10 @@ enum At {
 /// ([`device_verdict`]) and passes or waits on, each passed job claims
 /// under the same verdict or goes back to look, each holder ends. Returns
 /// the orders in which the waiting jobs claimed, one per end state. Panics
-/// when more jobs hold the device than it has units, or when a state is
-/// reached from which no step moves and a job has not ended (a job that
-/// waits forever).
+/// when more jobs hold the device than it has units, when a job claims a
+/// unit that a job ahead of it in the line (higher level, else older)
+/// still waits for, or when a state is reached from which no step moves
+/// and a job has not ended (a job that waits forever).
 fn device_line_orders(jobs: &[(i64, Priority, At)], units: u32) -> BTreeSet<Vec<i64>> {
     let have = crate::devices::parse(&format!("gpu={units}")).unwrap();
     let gpu = vec!["gpu".to_string()];
@@ -808,6 +809,23 @@ fn device_line_orders(jobs: &[(i64, Priority, At)], units: u32) -> BTreeSet<Vec<
                 At::Passed => (At::Waits, false),
                 At::Waits | At::Ended => continue,
             };
+            if claims {
+                // A unit stays for every job served before it that still
+                // waits: the order of the line, read from the model's
+                // state, not from the verdict.
+                let ahead = jobs
+                    .iter()
+                    .zip(&at)
+                    .filter(|((o, p, _), a)| {
+                        matches!(a, At::Waits | At::Passed) && (*p, *o) < (*priority, *id)
+                    })
+                    .count();
+                assert!(
+                    holders + 1 + ahead <= units as usize,
+                    "job {id} took a unit of {units} with {holders} held and {ahead} \
+                     job(s) ahead waiting: {at:?}, claimed {claimed:?}"
+                );
+            }
             let mut s = (at.clone(), claimed.clone());
             s.0[i] = to;
             if claims {
@@ -834,7 +852,9 @@ fn device_line_orders(jobs: &[(i64, Priority, At)], units: u32) -> BTreeSet<Vec<
 /// The acceptance of #193 on every interleaving of the jobs' looks: job 1
 /// holds the one GPU, jobs 2 and 3 queued in that order; job 2 claims it
 /// before job 3, and no job waits forever. A job on a higher level is
-/// served first; with two units the line keeps its order too.
+/// served first. With two units no job takes the unit of a job ahead of it
+/// (checked at every claim); two jobs granted units at the same moment
+/// claim in either order.
 #[test]
 fn the_device_goes_in_queue_order_on_every_interleaving() {
     use Priority::{High, Normal};
@@ -857,7 +877,8 @@ fn the_device_goes_in_queue_order_on_every_interleaving() {
         (3, Normal, At::Waits),
         (4, Normal, At::Waits),
     ];
-    assert_eq!(device_line_orders(&two, 2), line(&[2, 3, 4]));
+    let orders = device_line_orders(&two, 2);
+    assert!(orders.contains(&vec![2, 3, 4]), "{orders:?}");
 }
 
 /// A job that needs a device neither this host nor a node has is refused
