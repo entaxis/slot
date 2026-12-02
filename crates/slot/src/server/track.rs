@@ -23,6 +23,7 @@ use tokio::net::unix::OwnedReadHalf;
 use super::{Done, Server, now_ms};
 use crate::proto::{Request, Track, TrackUpdate};
 use crate::types::{Event, Job, JobState};
+use crate::waits::Holding;
 
 /// Bytes of a line a tracking client may send.
 const LINE_MAX: u64 = 4096;
@@ -87,8 +88,20 @@ fn row(id: i64, req: &Request, t: &Track, now: i64) -> Job {
     }
 }
 
-/// Applies `u` to `j` at `now`; whether the job ended.
-fn apply(j: &mut Job, u: &TrackUpdate, now: i64) -> bool {
+/// Applies `u` to `j` at `now`, `holding` the reason that holds it;
+/// whether the job ended. A client that waits for its node's draining
+/// daemon ([`crate::track::NODE_DRAINING`]) holds the job by the wait
+/// reason [`crate::waits::NODE_DRAINING`], its phase still `queued on`;
+/// any other word of its client ends that wait.
+fn apply(j: &mut Job, holding: &mut Option<Holding>, u: &TrackUpdate, now: i64) -> bool {
+    if u.phase == crate::track::NODE_DRAINING {
+        let w = crate::waits::NODE_DRAINING;
+        crate::waits::set(j, holding, w, w, now);
+        return false;
+    }
+    if u.exit.is_some() || u.started || !u.phase.is_empty() {
+        crate::waits::clear(j, holding, now);
+    }
     if let Some(code) = u.exit {
         j.ended_ms = now;
         if j.started_ms == 0 {
@@ -150,6 +163,9 @@ impl Server {
         self.publish_tracked(id, t.job.is_some());
         let mut lines = rd.take(LINE_MAX).lines();
         let mut ended = false;
+        // The reason that holds a row of its own; a handed job keeps its in
+        // its live entry.
+        let mut holding = None;
         loop {
             let Ok(Some(line)) = lines.next_line().await else {
                 break;
@@ -158,19 +174,25 @@ impl Server {
             let Ok(u) = serde_json::from_str::<TrackUpdate>(&line) else {
                 continue;
             };
-            ended = self.update_tracked(id, t.job.is_some(), &u);
+            ended = self.update_tracked(id, t.job.is_some(), &u, &mut holding);
             if ended {
                 break;
             }
         }
         if !ended {
-            self.close_tracked(id, t.job.is_some());
+            self.close_tracked(id, t.job.is_some(), &mut holding);
         }
     }
 
     /// Applies `u` to tracked job `id` (`handed`: a row of `active`);
     /// whether it ended.
-    fn update_tracked(&self, id: i64, handed: bool, u: &TrackUpdate) -> bool {
+    fn update_tracked(
+        &self,
+        id: i64,
+        handed: bool,
+        u: &TrackUpdate,
+        holding: &mut Option<Holding>,
+    ) -> bool {
         let now = now_ms();
         let job = {
             let mut g = self.inner.lock().expect("server lock");
@@ -180,17 +202,18 @@ impl Server {
                 };
                 // The daemon runs and ends a handed job itself.
                 if u.started || u.exit.is_some() {
+                    crate::waits::clear(&mut l.job, &mut l.holding, now);
                     l.job.phase.clear();
                     l.job.read_bytes = None;
                 } else {
-                    apply(&mut l.job, u, now);
+                    apply(&mut l.job, &mut l.holding, u, now);
                 }
                 l.job.clone()
             } else {
                 let Some(j) = g.tracked.get_mut(&id) else {
                     return true;
                 };
-                if apply(j, u, now) {
+                if apply(j, holding, u, now) {
                     let job = j.clone();
                     g.tracked.remove(&id);
                     g.done.push_back(Done {
@@ -213,13 +236,15 @@ impl Server {
 
     /// The tracking connection of job `id` closed before its exit: a handed
     /// job's phase is cleared, a row of its own ends as cancelled.
-    fn close_tracked(&self, id: i64, handed: bool) {
+    fn close_tracked(&self, id: i64, handed: bool, holding: &mut Option<Holding>) {
+        let now = now_ms();
         let job = {
             let mut g = self.inner.lock().expect("server lock");
             if handed {
                 let Some(l) = g.active.get_mut(&id) else {
                     return;
                 };
+                crate::waits::clear(&mut l.job, &mut l.holding, now);
                 l.job.phase.clear();
                 l.job.read_bytes = None;
                 l.job.clone()
@@ -227,9 +252,11 @@ impl Server {
                 let Some(mut job) = g.tracked.remove(&id) else {
                     return;
                 };
+                // A job cancelled while held keeps the hold in its record.
+                crate::waits::count(&mut job, holding, now);
                 job.state = JobState::Cancelled;
                 job.exit = -1;
-                job.ended_ms = now_ms();
+                job.ended_ms = now;
                 job.cancel_reason = if job.phase.is_empty() {
                     "its client ended".into()
                 } else {
@@ -297,13 +324,13 @@ mod tests {
             read_bytes: Some(4096),
             ..TrackUpdate::default()
         };
-        assert!(!apply(&mut j, &syncing, 150));
+        assert!(!apply(&mut j, &mut None, &syncing, 150));
         assert_eq!(j.read_bytes, Some(4096));
         let started = TrackUpdate {
             started: true,
             ..TrackUpdate::default()
         };
-        assert!(!apply(&mut j, &started, 200));
+        assert!(!apply(&mut j, &mut None, &started, 200));
         assert_eq!(
             (j.state, j.started_ms, j.phase.as_str()),
             (JobState::Running, 200, "")
@@ -312,7 +339,62 @@ mod tests {
             exit: Some(101),
             ..TrackUpdate::default()
         };
-        assert!(apply(&mut j, &exit, 300));
+        assert!(apply(&mut j, &mut None, &exit, 300));
         assert_eq!((j.state, j.exit, j.ended_ms), (JobState::Failed, 101, 300));
+    }
+
+    /// A job whose node drains waits for it: its wait reason says so while
+    /// it is queued on that node, and the time goes to its wait history
+    /// each time it is sent again or starts.
+    #[test]
+    fn a_tracked_job_whose_node_drains_waits_for_it_and_keeps_the_time() {
+        let req = Request {
+            cwd: "/w/tree".into(),
+            repo: "tree".into(),
+            ..Request::default()
+        };
+        let queued = crate::track::queued_on("build-1");
+        let t = Track {
+            argv: vec!["cargo".into(), "test".into()],
+            host: "build-1".into(),
+            job: None,
+            phase: queued.clone(),
+        };
+        let mut j = row(4, &req, &t, 100);
+        let mut holding = None;
+        let draining = TrackUpdate {
+            phase: crate::track::NODE_DRAINING.into(),
+            ..TrackUpdate::default()
+        };
+        let again = TrackUpdate {
+            phase: queued.clone(),
+            ..TrackUpdate::default()
+        };
+        assert!(!apply(&mut j, &mut holding, &draining, 1_000));
+        assert_eq!(
+            (j.phase.as_str(), j.wait_reason.as_str()),
+            (queued.as_str(), crate::waits::NODE_DRAINING)
+        );
+        assert!(!apply(&mut j, &mut holding, &again, 4_000));
+        assert_eq!(
+            (j.phase.as_str(), j.wait_reason.as_str()),
+            (queued.as_str(), "")
+        );
+        let drained = |ms| {
+            vec![crate::types::Wait {
+                reason: crate::waits::NODE_DRAINING.into(),
+                ms,
+                text: crate::waits::NODE_DRAINING.into(),
+            }]
+        };
+        assert_eq!(j.waits, drained(3_000));
+        assert!(!apply(&mut j, &mut holding, &draining, 5_000));
+        let started = TrackUpdate {
+            started: true,
+            ..TrackUpdate::default()
+        };
+        assert!(!apply(&mut j, &mut holding, &started, 6_500));
+        assert_eq!((j.state, j.wait_reason.as_str()), (JobState::Running, ""));
+        assert_eq!(j.waits, drained(4_500));
     }
 }

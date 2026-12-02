@@ -289,7 +289,7 @@ function crowded(): Scenario {
   // A remote build whose client still scans and sends its tree: shown before it is queued anywhere.
   waiting.push({ ...queued(124, -40), remote: true, direct: true, node: 'build-1', phase: 'syncing', read_bytes: 1_250_000_000, tokens: 0 });
   // A remote build whose node drains: its client waits and sends it again when the node answers.
-  waiting.push({ ...queued(125, -30), remote: true, direct: true, node: 'build-1', phase: 'waiting: node draining', tokens: 0 });
+  waiting.push({ ...queued(125, -30), remote: true, direct: true, node: 'build-1', phase: 'queued on build-1', wait_reason: 'node draining', tokens: 0 });
   const finished = Array.from({ length: 40 }, (_, i) => done(60 + i, -900 + i * 20, i % 7 === 0 ? { state: 'failed', exit: 1 } : {}));
   const st = state([...running, ...waiting], finished, 20, 30);
   const long: Chunk[] = Array.from({ length: 80 }, (_, i) => ({

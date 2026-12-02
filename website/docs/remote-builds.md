@@ -420,9 +420,10 @@ Four calls are never sent again:
   `SLOT_HOST` so that a failed start never runs on the workstation, waits like any other call:
   up to 0.40.0 its job ended with exit 3 at once while the node's daemon drained.
 
-While a job waits, `slot status`, `/api/state` and the live view on the workstation list it as
-`waiting: node draining` ([The job on the workstation](#the-job-on-the-workstation)), and as
-`queued on <host>` again each time it is sent. A daemon that drains says so in its own node row:
+While a job waits, `slot status` and the live view on the workstation list it as `queued on
+<host>` with `waiting: node draining` ([The job on the workstation](#the-job-on-the-workstation));
+its `wait_reason` is `node draining` until it is sent again, and its `waits` and `slot usage`
+count the time under `node draining`. A daemon that drains says so in its own node row:
 an endpoint lists such a node as `Draining` in `slot nodes list` and the live view, not `Ready`,
 and hands it no job until its daemon answers again.
 

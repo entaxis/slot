@@ -41,9 +41,13 @@ const TARGET = 'target directory ';
 /** How the daemon starts the reason of a job held while the pool and the compile cache use more CPUs than the CPU limit. */
 const HOST_BUSY = 'host busy';
 
+/** The reason of a remote job whose client waits for its node's draining daemon. */
+const NODE_DRAINING = 'node draining';
+
 /** What a queued job waits for: a slot, or what the daemon's admission names in `wait_reason`. */
-export function waitsFor(j: Job): 'disk space' | 'memory' | 'the CPU limit' | 'a target directory' | 'slots' {
+export function waitsFor(j: Job): 'disk space' | 'memory' | 'the CPU limit' | 'a target directory' | 'a draining node' | 'slots' {
   if (!j.wait_reason) return 'slots';
+  if (j.wait_reason === NODE_DRAINING) return 'a draining node';
   if (j.wait_reason.startsWith(TARGET)) return 'a target directory';
   if (j.wait_reason.startsWith(HOST_BUSY)) return 'the CPU limit';
   return j.wait_reason.includes('filesystem') ? 'disk space' : 'memory';
@@ -73,7 +77,7 @@ export function phaseWord(j: Job): string {
  * "waits for its target directory: in use by job 12"; empty for a job that waits for a slot.
  */
 export function waitReasonText(j: Job): string {
-  if (j.phase) return phaseText(j);
+  if (j.phase) return j.wait_reason ? `${phaseText(j)}, waiting: ${j.wait_reason}` : phaseText(j);
   if (!j.wait_reason) return '';
   if (j.wait_reason.startsWith(TARGET)) return `waits for its target directory: ${j.wait_reason.slice(TARGET.length)}`;
   return `waits for ${waitsFor(j)}: ${j.wait_reason}`;
@@ -90,7 +94,7 @@ export function queuePlace(queue: readonly Job[], key: string): { pos: number; o
  * "waiting for slots" only when no listed job waits for disk space, memory or a target directory.
  */
 export function queueHeading(queue: readonly Job[]): string {
-  const kinds = (['disk space', 'memory', 'the CPU limit', 'a target directory', 'slots'] as const).filter((k) => queue.some((j) => waitsFor(j) === k));
+  const kinds = (['disk space', 'memory', 'the CPU limit', 'a target directory', 'a draining node', 'slots'] as const).filter((k) => queue.some((j) => waitsFor(j) === k));
   const what = kinds.length > 1 ? `${kinds.slice(0, -1).join(', ')} and ${kinds[kinds.length - 1]}` : (kinds[0] ?? 'slots');
   return `Queue: waiting for ${what}, by level, oldest first`;
 }
