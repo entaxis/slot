@@ -479,7 +479,9 @@ fn rsync(
     }
     rsync.arg(format!("{}/", local.display()));
     let (st, out) = bounded(rsync, bounds)?;
-    if !st.success() {
+    // A file of a fetched directory that vanished on the node while rsync
+    // read it is gone there: the rest arrived.
+    if !st.success() && st.code() != Some(crate::sync::RSYNC_VANISHED) {
         bail!("rsync exited with {st}");
     }
     Ok(bytes_received(&out).unwrap_or(0))
