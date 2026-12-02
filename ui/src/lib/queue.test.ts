@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Job } from '../generated/types.ts';
 import { jobId } from './job.ts';
-import { failedStats, levelText, percentile, queueHeading, queuePlace, queueSummary, servedQueue, waitReasonText, waitStats } from './queue.ts';
+import { failedStats, levelText, percentile, phaseWord, queueHeading, queuePlace, queueSummary, servedQueue, waitReasonText, waitStats } from './queue.ts';
 
 test('a queued job has a place in the served order, and its reason reads as a line', () => {
   const q = servedQueue([job({ id: 5, enqueued_ms: 3000 }), job({ id: 6, enqueued_ms: 1000 }), job({ id: 7, state: 'running', started_ms: 9 })]);
@@ -30,6 +30,18 @@ test('a queued job has a place in the served order, and its reason reads as a li
     waitReasonText(job({ wait_reason: 'target directory goes to job 12 first' })),
     'waits for its target directory: goes to job 12 first',
   );
+  const gpu = job({ wait_reason: 'device gpu: in use by job 7' });
+  assert.equal(waitReasonText(gpu), 'waits for device gpu: in use by job 7');
+  assert.equal(queueHeading([gpu]), 'Queue: waiting for a device, by level, oldest first');
+});
+
+test('a remote job in its sync reads as what its client does', () => {
+  const syncing = job({ direct: true, node: 'build-1', phase: 'syncing', read_bytes: 1_500_000 });
+  assert.equal(waitReasonText(syncing), 'syncing to build-1, 1.5 MB read');
+  assert.equal(phaseWord(syncing), 'syncing');
+  assert.equal(waitReasonText(job({ phase: 'queued on build-1', node: 'build-1' })), 'queued on build-1');
+  assert.equal(phaseWord(job({ phase: 'waiting: node draining' })), 'waiting');
+  assert.equal(phaseWord(job({})), '');
 });
 
 function job(over: Partial<Job>): Job {

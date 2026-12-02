@@ -86,7 +86,16 @@ current directory.
    `SLOT_SYNC_LIMIT` nor `SLOT_SYNC_STALL`, which start with rsync. It is sent compressed at
    most at `SLOT_UPLOAD_BWLIMIT` (2000 KiB/s), so three at once stay under about 50 Mbit/s.
    rsync compares every file by its content (`--checksum`), not by size and modification time, so a file changed at the same size
-   and time is sent too; this reads every file on both sides on each sync. The mirror does not
+   and time is sent too. The first sync of a tree reads every file on both sides. After a sync
+   the client keeps, per mirror and server, each file's size, modification time, inode and change
+   time; the next sync first runs the same rsync as a dry run, which reads no file, and only the
+   files whose stamp changed here, or that the server lacks or holds at another size, go by
+   content; the sync line then says `, 3 of 41200 files read (the others unchanged since the
+   last sync)`. A repeat sync of an unchanged tree reads no file. A file changed at the same size
+   and modification time has another change time, which no program can set back, so it still
+   goes. More than 2,000 changed files, or a dry run that fails (a server whose `slot shell`
+   predates the dry run refuses it), sync every file by content as before. Not seen: a file a job
+   changed on the server at the same size while the return sync is off. The mirror does not
    take the workstation's modification times (`--no-times`): a file whose content changed gets
    the server's time of the sync, and a file whose content did not change keeps the time it has
    on the server. cargo decides by modification time, so a change that was made on the
@@ -173,7 +182,7 @@ per line, `#` starts a comment. Its path is `never_sync_file` in the host config
 A job is never synced when one of these lies under a listed prefix: its working directory, its
 checkout's root, its checkout's git directories (a linked worktree's are in its main
 repository), a tree an argument names (`--manifest-path`, `-C`, `--dir`, `--directory`), or a
-tree `.slot.toml` declares ([Sibling trees](#sibling-trees)). The
+root of the job's workspace ([Workspace roots](#workspace-roots)). The
 same holds for a tree that is `/`, the home directory or a directory above it. A prefix matches
 whole path components (`/srv/work/a` does not hold `/srv/work/ab`), on the paths as written and
 with their symlinks resolved.
@@ -286,8 +295,8 @@ slot: never sync: no allowed remote (/srv/work/private): the tree is not synced 
 ```
 
 The client checks the job's own tree, with or without `SLOT_HOST`, the tree of a job the daemon
-hands to a node, and every tree `.slot.toml` declares ([Sibling trees](#sibling-trees)); a declared
-tree that is refused keeps the whole job here (`never sync: no allowed remote (declared tree
+hands to a node, and every other root of the job's workspace ([Workspace roots](#workspace-roots));
+a root that is refused keeps the whole job here (`never sync: no allowed remote (root
 /srv/u/specs)`). An empty file allows nothing. A file that cannot be read keeps every job here.
 Without the file nothing changes.
 
@@ -308,8 +317,8 @@ tree as the node sees it: a workspace mirror `<ws-root>/<id>`, or a tree below o
 (for a same-path tree, the workspace root's links to it), and prints each with the bytes freed.
 It refuses, with exit 126 and `slot shell: refused: …`, a path with `..`, a root itself, any
 other path, and a path with a symbolic link at or below its root. It refuses with exit 1 a tree
-a queued or running job of its daemon uses (the job's working directory or a declared tree in
-it, or the synced tree that holds them), and any tree while its daemon does not answer on
+a queued or running job of its daemon uses (the job's working directory or a root of its workspace
+in it, or the synced tree that holds them), and any tree while its daemon does not answer on
 `--http`, since it cannot tell which trees are in use. The target directory a mirror built into
 stays; the cache removes it as it removes any other.
 
@@ -355,6 +364,20 @@ ends because a file vanished (exit 24) or changed while it was read (exit 23), `
 again, at most twice more within `SLOT_SYNC_LIMIT`; a file that still vanishes is taken as gone,
 and the rest reaches the server. Any other rsync failure fails the sync as above.
 
+## The job on the workstation
+
+From before it scans the tree to the job's end, the client shows its job on the workstation's
+daemon, in `slot status`, `/api/state` and the live view. The job is queued with the phase
+`syncing` while the client scans and sends the tree, with the bytes it read so far
+(`syncing to buildbox, 812.4 MB read`), then `queued on <host>` until the server starts it; it
+runs, and ends with its exit code. It holds no slot of the workstation: `slot status` counts such
+jobs on a line of their own (`direct: 2 jobs to buildbox`) and the job's `direct` field is set.
+The row ends as cancelled when the client goes away before the job ended. It is not written to
+the workstation's job log: the server logs the job. A job the workstation's daemon handed to a
+node ([Hand queued jobs to a node](#hand-queued-jobs-to-a-node)) shows `syncing` on its own row
+while its client syncs. With no daemon on the workstation, or one that predates the step, the job
+runs as before, without a row.
+
 ## When the server's daemon does not answer
 
 A server can be reached while its daemon takes no job: a daemon that was told to stop removes its
@@ -397,8 +420,8 @@ Four calls are never sent again:
   `SLOT_HOST` so that a failed start never runs on the workstation, waits like any other call:
   up to 0.40.0 its job ended with exit 3 at once while the node's daemon drained.
 
-While a job waits, `slot status` on the workstation does not list it: the waiting call is not a
-job of the workstation's daemon, and the node's daemon does not answer.
+While a job waits, `slot status` on the workstation lists it as `queued on <host>` ([The job on
+the workstation](#the-job-on-the-workstation)).
 
 ## Target directories on the server
 
@@ -656,7 +679,9 @@ slot --fetch target/debug/mytool cargo build -p mytool
 `PATH` is relative to the repository root. A path under `target/` is read from the job's target
 directory on the server (the server sets `CARGO_TARGET_DIR` per workspace); any other path from
 the server's copy of the repository, for output a build writes into the source tree. Repeat
-`--fetch` for more paths. A failed copy prints `slot: fetch …` and makes the exit code 1. With no
+`--fetch` for more paths. A fetched directory takes the server's content over what is already
+here, an entry that changed from a directory to a file or a link (or back) included; local entries
+the server lacks stay. A failed copy prints `slot: fetch …` and makes the exit code 1. With no
 `SLOT_HOST`, or for a command `.slot.toml` keeps local, the output is already here and `--fetch`
 does nothing. Fetching from `target/` needs slot 0.8.0 or later on the server, which reports the
 target directory when the job starts.
@@ -725,24 +750,36 @@ The job then runs as on a CI runner, with everything at the workstation's paths:
 
 With `--sandbox`, the tree and the target directory are bound writable at their own paths; the
 git directory is read-only. Files the command names outside the tree are not synced: a job that
-reads them fails on the server, unless `.slot.toml` declares their tree (below).
+reads them fails on the server, unless their tree is a root of the job (below).
 
-### Sibling trees
+### Workspace roots
 
-A gate that reads a checkout beside its own (`../../specs`), or a build that runs
-`cargo build --manifest-path ../driver/Cargo.toml`, needs that tree on the server too. Declare it
-in `.slot.toml` at the repository root:
+A job's workspace is one root or several. With one, it is the repository of the working
+directory, as above. A gate that reads a checkout beside its own (`../../specs`), or a build that
+runs `cargo build --manifest-path ../driver/Cargo.toml` or reads another worktree, needs that tree
+on the server too: name it as a root of the job, on the command line or in `.slot.toml`.
 
-```toml
-trees = ["../../specs", "../driver"]
+```console
+$ slot --root ../connectors cargo test -p consumer
+$ slot --root ../../specs --root ../driver task check
 ```
 
-Each entry is a path relative to the repository's root (the worktree's root in a linked
-worktree), or an absolute path. In a linked worktree elsewhere on disk `../../specs` may lead
-nowhere; a gate that finds its sibling through a variable declares the tree through the same one:
+`--root` repeats; a relative path is relative to the working directory. A `--root` that does not
+exist or is no directory ends the call with exit 2 before anything runs
+(``slot: --root ../nope: root /srv/u/nope does not exist``). For roots every job of a repository
+has, list them in `.slot.toml` at the repository root:
 
 ```toml
-trees = ["${SPECS_DIR:-../../specs}"]
+roots = ["../../specs", "../driver"]
+```
+
+`trees` is the older name of `roots` and is still read. Each entry is a path relative to the
+repository's root (the worktree's root in a linked worktree), or an absolute path. In a linked
+worktree elsewhere on disk `../../specs` may lead nowhere; a gate that finds its sibling through a
+variable names the root through the same one:
+
+```toml
+roots = ["${SPECS_DIR:-../../specs}"]
 ```
 
 An entry may use `${NAME}` and `${NAME:-default}` (the default when `NAME` is unset or empty, as
@@ -750,34 +787,42 @@ in POSIX sh), and a leading `~/` for the home directory; a relative result is re
 repository's root. Nothing else is expanded: `$NAME` without braces, a `~` elsewhere and the text
 of a default are taken as they are, and `${NAME-default}` or `${NAME:=default}` is an error. The
 variables are those the job takes to the server: the ones its [toolchain](toolchains.md) sends
-and the names in `SLOT_ENV` ([environment](reference/environment.md)). So the tree synced is the
+and the names in `SLOT_ENV` ([environment](reference/environment.md)). So the root synced is the
 one the job reads there; run `SLOT_ENV=SPECS_DIR slot task check`, or the entry and the job on
-the server both get the default. An unset `${NAME}` without a default is a missing tree (below) that names the variable.
+the server both get the default. An unset `${NAME}` without a default is a missing root (below)
+that names the variable.
 
-In same-path mode the client syncs each declared tree to its own
-path on the server before the job, the same way as the job's tree: files git does not ignore,
-without its `target/`, within the same stall and time bounds, and its git directory beside it so
-that `git` reads work there. The job's record names them (`extra_trees`) and `slot status` shows
-them under the job as `trees: …`.
+Every root is synced alike: in same-path mode the client syncs each to its own path on the server
+before the job, by the same sync as the repository of the working directory. Files git does not
+ignore, without `target/` and cargo's build directories, compared by content, within the same
+stall and time bounds, its git directory beside it so that `git` reads work there, and the git
+dependencies of its lock files. A root another job runs in keeps what that job wrote on the
+server, as the job's own tree does, and with the return sync on, what the job changes in any root
+comes back. Each root prints its own `slot: synced to …` line, ending in `(root <path>)` for every
+root after the first. A root that lies in another root is synced once, with that one. The job's
+record names the roots after the first (`extra_trees`) and `slot status` shows them under the job
+as `roots: …`. A job this machine's daemon hands to a node takes the `--root` paths with it.
 
-- The server gets each tree as it is on this machine, uncommitted files included. It reaches none
-  of the tree's remotes: a `git fetch` in the job fails there for want of credentials. Fetch here
-  before the job, or keep such a gate here with `--here`.
-- Each declared tree passes the checks of the job's own tree: it lies under the same-path root,
-  is one repository's work tree or a plain folder, and neither it, its git directory nor a git
-  dependency of its lock files is on the [never-sync list](#trees-that-never-leave-this-machine). It is
-  also refused when one of its own remotes matches an `origin:` pattern of the list or of
-  `remote-deny-origins`. A refused tree keeps the job on this machine's daemon with the rule and
-  the tree as its reason (`never sync: /srv/u/specs (declared tree /srv/u/specs)`); nothing is
-  synced.
-- A declared tree that does not exist, or is no directory, ends a remote job:
-  ``slot: remote build on <host> did not start (declared tree /srv/u/specs does not exist
-  (.slot.toml `trees`)); the job did not run``, exit 3. An entry with a variable is named beside
-  its path (``declared tree /srv/u/specs (`${SPECS_DIR:-../../specs}`) does not exist``). A local
-  job runs, and carries that line as its reason, so no node takes it.
+- The server gets each root as it is on this machine, uncommitted files included. It reaches
+  none of the root's remotes: a `git fetch` in the job fails there for want of credentials. Fetch
+  here before the job, or keep such a gate here with `--here`.
+- Every root passes the same checks: it lies under the same-path root, is one repository's work
+  tree or a plain folder, and neither it, its git directory nor a git dependency of its lock files
+  is on the [never-sync list](#trees-that-never-leave-this-machine). It is also refused when one of
+  its own remotes matches an `origin:` pattern of the list or of `remote-deny-origins`. A refused
+  root keeps the job on this machine's daemon with the rule and the root as its reason
+  (`never sync: /srv/u/specs (root /srv/u/specs)`); nothing is synced.
+- A root `.slot.toml` names that does not exist, or is no directory, ends a remote job:
+  ``slot: remote build on <host> did not start (root /srv/u/specs does not exist
+  (.slot.toml `roots`)); the job did not run``, exit 3. An entry with a variable is named beside
+  its path (``root /srv/u/specs (`${SPECS_DIR:-../../specs}`) does not exist``). A local job
+  runs, and carries that line as its reason, so no node takes it.
 - Without `SLOT_REMOTE_SAME_PATH=1` a tree is mirrored under `<ws-root>/<id>`, where a relative
-  path to a sibling leads nowhere: a job whose `.slot.toml` declares trees does not start there
-  (exit 3) and says so.
+  path to another root leads nowhere: a job with more than one root does not start there (exit 3)
+  and says so.
+- Never copy or link one repository into another to get it synced: a copy is scanned and sent
+  again with every job, races the jobs that run in it, and comes back with the return sync. Name
+  it as a root.
 
 ## Tests that need local services
 
@@ -792,6 +837,45 @@ A command whose first words are one of the entries runs on this machine's daemon
 local pool, and slot prints `slot: .slot.toml lists `cargo test -p integration` as local: running
 on this machine`. For a one-off, `slot --local <command>` runs the command here without the
 daemon.
+
+## Jobs that need a device
+
+A test that runs on a GPU (a Vulkan test binary, say) fails on a node without one. Name the
+device the job needs:
+
+```sh
+slot --needs gpu cargo test -p render
+```
+
+or, for every run of such a command, in `.slot.toml`:
+
+```toml
+[needs]
+gpu = ["cargo test -p render", "./target/debug/vk-check"]
+```
+
+A host has the devices `slot serve --devices` names (`gpu`, `gpu=2`, `gpu,fpga=1`, `none`;
+`SLOT_DEVICES` sets the default); without the option the daemon counts one `gpu` per render node
+in `/dev/dri` (`renderD*`) when it starts. A node advertises its devices in its row of
+`GET /api/nodes` (`devices`), and the endpoint reads them from the node's answer.
+
+- The job goes to this machine's daemon whatever `SLOT_HOST` says (the node-mode wrapper passes
+  it on too), and the daemon places it: here when this host has the device, else on a node of
+  the [host configuration file](#hand-queued-jobs-to-a-node) that advertises it. It is never
+  handed to a node without the device, however much room that node has.
+- While it runs it holds one unit of each device it needs. With `gpu` (one unit) a second job
+  that needs the GPU waits, outside the queue for slots, until the first ended; jobs that need
+  no device start meanwhile. `gpu=2` lets two share it. The node's daemon does the same for the
+  jobs it is handed.
+- `slot status` prints the reason under the job: `local: needs gpu` when no node that takes
+  jobs advertises the device, and `waiting: device gpu: in use by job 12` while it waits for a
+  unit (`device gpu: not on this host; waiting for a build node with it` while it waits for a
+  node). The job's `waits` counts that time as `device`.
+- A job that needs a device neither this host nor a node has (nor a node that has not answered
+  yet) is refused before it queues, with exit 2: `slot: the job needs gpu: this host has no gpu
+  (slot serve --devices: none) and no build node that takes jobs has it; not queued`.
+
+Use `--needs` for a device, and `--here` only for a step that needs this host's credentials.
 
 ## Show the server in the web view
 
@@ -910,6 +994,16 @@ its output and exit code reach the caller as before, `slot status` prints `spill
 <node>`, and the job's record in `GET /api/state` has `node` set to the node. The node's own
 row of the same job appears beside it, with the node's id and `from_node: true`.
 
+`slot cancel` reaches the jobs of the nodes too. With no id it lists the queued and running jobs,
+here and on the nodes, each with the call that cancels it. `slot cancel 12` cancels a local job,
+a handed one included: the daemon ends its client, the connection to the node closes and the node
+ends the job. `slot cancel 7089 --node build-1` cancels the job the node `build-1` gave the id
+7089, through `<ssh> <slot_path> cancel 7089` from the host configuration file (a step the
+node's `slot shell` admits); the node's daemon ends the job's process group. `slot cancel --tree
+<dir>` and `slot cancel --session [<id>]` cancel every job of a directory (and below it) or of an
+agent session, here and on the nodes; `--node <name>` keeps them to one node. A node's row of a
+handed job is cancelled through the handed job.
+
 ```toml
 spill_after_s = 0
 
@@ -927,7 +1021,8 @@ spill = true
   names the mode in `sync_ignored`.
 
 A node takes at most its free slots from its last answer, less the jobs handed to it in the last
-15 s, and none while it has a queue of its own. Every job goes but a job nested in another, one
+15 s, and none while it has a queue of its own. A job that needs a device goes only to a node
+that advertises it ([Jobs that need a device](#jobs-that-need-a-device)). Every job goes but a job nested in another, one
 submitted with `slot --local` (which never reaches the daemon) or with `SLOT_NO_REMOTE=1` in its
 environment, a remote client's job and a gate's hold. When the client ends with exit 3 (the sync
 or ssh failed, or the connection to the node was lost) the job goes back to the local queue once
@@ -941,7 +1036,8 @@ A job that runs or waits here while a node takes jobs carries the reason in `loc
 `local requested` (`SLOT_NO_REMOTE=1`, or a command `.slot.toml` lists as local), `cache rule`
 (the working directory or an argument under the caller's `~/.cache`), `nested job`, `gated job`,
 `remote job`, `sent back by a node`, `slots free here first` (it got slots here before a node
-took it), or `sync failed: <first line of the error>` from a remote-mode client whose start
+took it), `needs gpu` (a [job that needs a device](#jobs-that-need-a-device) no node
+advertises), or `sync failed: <first line of the error>` from a remote-mode client whose start
 failed and that ran the job on this machine's daemon instead (`SLOT_REMOTE_FALLBACK=local`). A wrapper sets its own reason with
 `SLOT_LOCAL_REASON=<text>`; a job with a reason is not handed to a node.
 `slot --here <command>` keeps a job that needs this host's credentials while it runs (a clone, a
@@ -980,8 +1076,9 @@ node](#remove-a-tree-from-a-node)) and the `priority-rule` step (`slot priority-
 rules on, [Priority](how-it-works.md#priority); a pattern of letters, digits, `._-+@/` and `*`).
 Anything else
 exits 126 with `slot shell: refused: …`. rsync options that name another file or program (`-e`,
-`--rsync-path`, `--log-file`, `--files-from`, `-T`, `--write-batch`) are refused, and
-`--copy-dest` is taken only as `../<id>`, a sibling mirror in the workspace root. Also refused:
+`--rsync-path`, `--log-file`, `--files-from`, `-T`, `--write-batch`) are refused,
+`--log-format` is taken only as `%i` (the dry run of a sync), and `--copy-dest` only as `../<id>`,
+a sibling mirror in the workspace root. Also refused:
 `..` in paths, shell operators and quotes that would expand. `restrict` turns off
 port, agent and X11 forwarding and the terminal. Pass `--ws-root`, `--cache-root` or
 `--state-dir` to `slot shell` when `slot serve` uses other values.

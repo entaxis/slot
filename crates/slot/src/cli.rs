@@ -29,6 +29,24 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub here: bool,
 
+    /// A device the job needs, such as `gpu` for a test that runs on the
+    /// GPU: the daemon runs the job only where the device is, here when this
+    /// host has it (`slot serve --devices`), else on a build node that has
+    /// it, never on one without it, and the job holds one unit of it while
+    /// it runs, so two GPU jobs on one host run one after the other. Repeat,
+    /// or separate with `,`, for more. With `SLOT_HOST` the job still goes
+    /// to this machine's daemon, which places it. `slot status` shows
+    /// `local: needs gpu` under such a job, and `waiting: device gpu: in use
+    /// by job N` while it waits for the device.
+    #[arg(
+        long,
+        global = true,
+        env = "SLOT_NEEDS",
+        value_name = "DEVICE",
+        value_delimiter = ','
+    )]
+    pub needs: Vec<String>,
+
     /// Slots the job holds, in place of the count slot derives from the
     /// command. For work the daemon cannot see, such as a script that
     /// starts `docker run --cpus 4`: `slot --tokens 4 ./build.sh`. The
@@ -63,6 +81,18 @@ pub struct Cli {
     /// output is already here and this does nothing.
     #[arg(long, global = true, value_name = "PATH")]
     pub fetch: Vec<String>,
+
+    /// A root of the job's workspace beside the repository of the working
+    /// directory: another checkout the job reads (`--root ../driver`).
+    /// With a build node every root is synced to its own path there before
+    /// the job, by the same sync and under the same rules as that
+    /// repository. A relative path is relative to the working directory;
+    /// one that does not exist ends the call with exit 2. Repeat for more;
+    /// `.slot.toml` `roots` names roots every job of a repository has.
+    /// Without a build node the roots are here already and this only
+    /// checks them.
+    #[arg(long = "root", global = true, value_name = "PATH")]
+    pub roots: Vec<PathBuf>,
 
     /// Subcommand, or the build command to run.
     #[command(subcommand)]
@@ -130,8 +160,9 @@ pub enum Cmd {
     /// Show or set how queued jobs are admitted: by slots of the pool, or
     /// by a share of the CPUs while that share is free.
     Admission(AdmissionArgs),
-    /// Cancel a queued or running job you submitted; a running job's
-    /// processes get SIGTERM, then SIGKILL after 5 s.
+    /// Cancel a queued or running job you submitted, here or on a build
+    /// node, or list the jobs to cancel; a running job's processes get
+    /// SIGTERM, then SIGKILL after 5 s.
     Cancel(CancelArgs),
     /// After a merge to `main`: build the tests of a checkout of `main` at
     /// the lowest level, so the next worktree of the repository starts from
@@ -346,6 +377,15 @@ pub struct ServeArgs {
         value_delimiter = ':'
     )]
     pub same_path_root: Vec<PathBuf>,
+    /// The devices of this host that jobs may need, with their units:
+    /// `gpu` (one unit), `gpu=2` (two jobs share it), `gpu,fpga=1`, or
+    /// `none`. A job that names a device (`slot --needs gpu`) holds one unit
+    /// of it while it runs, so with `gpu=1` two GPU jobs run one after the
+    /// other; a node with the device takes such jobs, one without it never
+    /// does. Without this option the daemon counts one `gpu` per render node
+    /// in `/dev/dri` (`renderD*`) when it starts.
+    #[arg(long, env = "SLOT_DEVICES", value_name = "LIST")]
+    pub devices: Option<String>,
 }
 
 /// `slot proxy` options.
@@ -774,9 +814,57 @@ pub struct PriorityListArgs {
 /// `slot cancel` arguments.
 #[derive(Debug, Clone, Args)]
 pub struct CancelArgs {
-    /// Job id, as `slot status` shows it (`#12` or `12`).
+    /// Job id, as `slot status` shows it (`#12` or `12`); a node's job with
+    /// `--node`. Without an id, `--tree` or `--session`: list the queued and
+    /// running jobs, here and on the nodes, each with the call that cancels
+    /// it.
     #[arg(value_parser = parse_job_id)]
-    pub id: i64,
+    pub id: Option<i64>,
+    /// The build node that runs the job: the id is the one that node gave
+    /// it (`slot status` shows `#7089 on <node>`), and the node ends it.
+    /// With `--tree` or `--session`, or to list: only that node's jobs
+    /// (`local` for this machine's).
+    #[arg(long)]
+    pub node: Option<String>,
+    /// Cancel every queued or running job whose directory is this one or
+    /// lies below it, here and on the nodes.
+    #[arg(long, conflicts_with = "id")]
+    pub tree: Option<PathBuf>,
+    /// Cancel every queued or running job of this agent session, here and
+    /// on the nodes; without a value, the session of this shell
+    /// (`CLAUDE_CODE_SESSION_ID`).
+    #[arg(long, conflicts_with = "id", num_args = 0..=1, default_missing_value = "")]
+    pub session: Option<String>,
+    /// The daemon's web address, for the jobs it and its nodes run.
+    #[arg(long, env = "SLOT_HTTP", default_value = "127.0.0.1:7411")]
+    pub http: String,
+    /// The host configuration file, for the ssh line of a node.
+    #[arg(long, env = "SLOT_CLUSTER_FILE", default_value_os_t = crate::hostconfig::default_path())]
+    pub cluster_file: PathBuf,
+}
+
+impl CancelArgs {
+    /// What the call names: `--tree` made absolute against the working
+    /// directory, an empty `--session` replaced with this shell's.
+    pub fn selector(&self) -> crate::cancel::Selector {
+        let tree = self.tree.as_ref().map(|t| {
+            let abs = std::path::absolute(t).unwrap_or_else(|_| t.clone());
+            abs.canonicalize().unwrap_or(abs)
+        });
+        let session = self.session.as_ref().map(|s| {
+            if s.is_empty() {
+                std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default()
+            } else {
+                s.clone()
+            }
+        });
+        crate::cancel::Selector {
+            id: self.id,
+            node: self.node.clone(),
+            tree,
+            session,
+        }
+    }
 }
 
 fn parse_job_id(s: &str) -> Result<i64, String> {
@@ -1070,6 +1158,10 @@ impl ServeArgs {
             cluster_file: (self.cluster_file.as_os_str() != "off")
                 .then(|| self.cluster_file.clone()),
             same_path_roots: self.same_path_root.clone(),
+            devices: match &self.devices {
+                Some(spec) => crate::devices::parse(spec).map_err(anyhow::Error::msg)?,
+                None => crate::devices::detect(),
+            },
         })
     }
 }
@@ -1092,6 +1184,29 @@ mod tests {
         assert!(cli.here);
         assert!(matches!(cli.command, Cmd::Run(_)));
         assert!(!parse(&["git", "clone", "x"]).unwrap().here);
+    }
+
+    #[test]
+    fn needs_is_a_global_flag_that_repeats_and_splits_at_commas() {
+        let cli = parse(&["--needs", "gpu", "cargo", "test"]).unwrap();
+        assert_eq!(cli.needs, ["gpu"]);
+        let cli = parse(&["run", "--needs", "gpu,fpga", "--needs", "x", "--", "make"]).unwrap();
+        assert_eq!(cli.needs, ["gpu", "fpga", "x"]);
+        assert!(matches!(cli.command, Cmd::Run(_)));
+        let Cmd::Serve(s) = parse(&["serve", "--devices", "gpu=2"]).unwrap().command else {
+            panic!("serve");
+        };
+        assert_eq!(s.devices.as_deref(), Some("gpu=2"));
+    }
+
+    #[test]
+    fn root_is_a_global_flag_that_repeats() {
+        let cli = parse(&["--root", "../c", "--root", "/w/d", "cargo", "test"]).unwrap();
+        assert_eq!(cli.roots, [PathBuf::from("../c"), PathBuf::from("/w/d")]);
+        assert!(matches!(cli.command, Cmd::External(_)));
+        let cli = parse(&["run", "--root", "/w/c", "--", "make"]).unwrap();
+        assert_eq!(cli.roots, [PathBuf::from("/w/c")]);
+        assert_eq!(parse(&["make"]).unwrap().roots, Vec::<PathBuf>::new());
     }
 
     #[test]

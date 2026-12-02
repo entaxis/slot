@@ -209,10 +209,14 @@ pub fn daemon_request(dir: &Path, id: &str, client: Request, exe: &Path) -> Requ
         sync_ms: None,
         sync_bytes: None,
         extra_trees: Vec::new(),
+        roots: Vec::new(),
         amend: None,
         // The sandboxed client runs the command and waits for it: a hold
         // without a client would keep its slots for nothing.
         warm: false,
+        // The sandboxed command holds the devices it needs on this host.
+        needs: client.needs,
+        track: None,
     }
 }
 

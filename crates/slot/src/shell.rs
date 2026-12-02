@@ -52,7 +52,8 @@
 //! Anything else is refused with exit 126. rsync options are checked
 //! against a list that leaves out the ones that name other files or
 //! programs (`--rsync-path`, `-e`, `--log-file`, `--files-from`,
-//! `--write-batch` and the like). The one that names a directory,
+//! `--write-batch` and the like). `--log-format` is taken only as `%i`, what
+//! `--itemize-changes` sends. The one that names a directory,
 //! `--copy-dest`, is taken only as `../<id>` of a sync, a sibling mirror
 //! under the workspace root.
 //!
@@ -174,6 +175,11 @@ const RSYNC_LONG_VALUE: &[&str] = &[
     "--compress-choice",
     "--checksum-choice",
 ];
+
+/// What rsync's client sends for `--itemize-changes` (`-i`): the receiver
+/// names each change in its output and opens nothing more. A sync's dry run
+/// (`-n -i`) reads it to send only the files that changed.
+const ITEMIZE: &str = "--log-format=%i";
 
 /// Short-option letters rsync's client sends in server mode that open no
 /// other file or program. `e` is the protocol capability string after `.`
@@ -370,7 +376,8 @@ fn forget_path(home: &Path, path: &str, roots: &Roots<'_>) -> Result<PathBuf, St
 }
 
 /// What a queued or running job of the node daemon works in: its id and
-/// its directories (its working directory and its declared trees).
+/// its directories (its working directory and the other roots of its
+/// workspace).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Busy {
     /// Job id on this node.
@@ -380,7 +387,7 @@ pub struct Busy {
 }
 
 /// The queued and running jobs of `/api/state` (`state`), this daemon's
-/// own: their working directories and declared trees.
+/// own: their working directories and the other roots of their workspaces.
 pub fn busy_of(state: &str) -> Result<Vec<Busy>, String> {
     let v: serde_json::Value =
         serde_json::from_str(state).map_err(|e| format!("/api/state: {e}"))?;
@@ -571,6 +578,8 @@ fn rsync(args: &[String], home: &Path, roots: &Roots<'_>) -> Result<Vec<String>,
                     value.unwrap_or("")
                 ));
             }
+        } else if a == ITEMIZE {
+            longs.push("--log-format".into());
         } else if let Some(long) = a.strip_prefix("--") {
             let name = long.split_once('=').map_or(long, |(n, _)| n);
             let full = format!("--{name}");
@@ -1202,6 +1211,8 @@ mod tests {
             "rsync --server --rsync-path=sh . .local/state/slot/ws/x/",
             "rsync --server --log-file=/srv/u/.bashrc . .local/state/slot/ws/x/",
             "rsync --server --files-from=/etc/passwd . .local/state/slot/ws/x/",
+            "rsync --server --log-format=%f . .local/state/slot/ws/x/",
+            "rsync --server --log-format %i . .local/state/slot/ws/x/",
             "rsync --server . .ssh/",
             "rsync --server . .local/state/slot/ws/../../../.ssh/",
             "rsync --server . .local/state/slot/ws",
@@ -1219,6 +1230,9 @@ mod tests {
     fn a_sync_may_copy_from_sibling_mirrors_and_count_its_bytes() {
         let sync = "rsync --server -logDtpre.iLsfxCIvu --delete --stats --copy-dest ../00aa --copy-dest=../00bb/ --mkpath . .local/state/slot/ws/0123abcd/";
         assert!(matches!(p(sync), Ok(Plan::Rsync(_))), "{:?}", p(sync));
+        // A sync's dry run (`-n -i`): it lists what would change.
+        let dry = "rsync --server -nlogDpre.iLsfxCIvu --log-format=%i --delete --mkpath . .local/state/slot/ws/0123abcd/";
+        assert!(matches!(p(dry), Ok(Plan::Rsync(_))), "{:?}", p(dry));
         // What the client's `rsync -a --checksum` sends: `c` among the flags.
         let checksum = "rsync --server -logDtprce.iLsfxCIvu --delete --stats --copy-dest=../00aa --mkpath . .local/state/slot/ws/0123abcd/";
         assert!(

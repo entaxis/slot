@@ -19,6 +19,84 @@
   CPUs, and every other repository's job waited. The fair share is the CPUs over the repositories
   with a queued or running job. `slot status` says `behind other repositories: <repo> uses 31.8
   CPUs, its fair share 10.7` under such a job; new job fields `repo_cpus`, `repo_fair_cpus`.
+- A job that needs a device has a route (#185). Before, a test that runs on the GPU (a Vulkan
+  test binary) could be handed to a build node without one and fail there, and the only way to
+  keep it on the GPU host was `--here`, whose reason `here: needs this host` was the wrong one.
+  `slot --needs gpu <command>` (repeatable, `SLOT_NEEDS`, or `[needs] gpu = ["<command
+  prefix>"]` in `.slot.toml`) names the devices a job needs. `slot serve --devices gpu[=N]`
+  (`SLOT_DEVICES`, `none`) names a host's devices; without it the daemon counts one `gpu` per
+  render node in `/dev/dri`. A node advertises its devices in its row (`devices` in
+  `GET /api/nodes`), and the daemon hands a job only to a node that has every device it needs.
+  A job that needs a device goes to this machine's daemon whatever `SLOT_HOST` says (the
+  node-mode wrapper passes it on), runs here when this host has the device and holds one unit of
+  it while it runs, so with one GPU two GPU jobs run one after the other; the second waits
+  outside the queue for slots with `waiting: device gpu: in use by job N`, counted as `device`
+  in its `waits`. `slot status` shows `local: needs gpu` for such a job when no node advertises
+  the device. A job that needs a device no host has is refused with exit 2 before it queues.
+- A remote job is shown from before its client scans the tree. In a tree of 3 GB each client
+  read 3.4 GB and waited 5 to 8.5 minutes before its job was queued anywhere, and neither
+  `slot status`, `/api/state` nor the live view listed it. The client now registers its job on
+  the workstation's daemon first: queued with the phase `syncing` and the bytes read so far,
+  then `queued on <host>`, running, and ended with its exit code (`direct: N jobs to <host>` in
+  `slot status`; not written to the job log). A job the daemon handed to a node shows `syncing`
+  while its client syncs. New fields of a job: `phase`, `read_bytes`, `direct`.
+- A repeat sync of an unchanged tree reads no file. A sync still compares files by content, and
+  rsync read every file of the tree on both sides each time. The client now keeps the size,
+  modification time, inode and change time of every file a sync listed; the next sync of that
+  mirror runs a dry run that reads nothing, and only files changed here (a change at the same
+  size and time has another change time) or missing or of another size on the server go by
+  content. Two jobs of one tree that sync at once read it once: the second waits for the first
+  and then reads nothing. The sync line says `, 3 of 41200 files read (the others unchanged
+  since the last sync)`. A server's `slot shell` now admits the dry run's `--log-format=%i`; a
+  server that predates it refuses the dry run, and every file goes by content as before.
+- A job keeps what held it in the queue (#187). Before, `wait_reason` was cleared when the job
+  started, so an ended job's record, the job log and `slot usage` could not say why it had
+  waited (such as several seconds under the CPU limit while slots were free). Every job now
+  carries `waits`: one entry per kind of reason (`host busy` for the CPU limit, `disk`,
+  `memory`, `target directory`, `share`) with the milliseconds it held in all and its last full
+  text, in `/api/state` (queued, running and ended jobs), `/api/events` and `jobs.jsonl`. A job
+  cancelled while held keeps the hold too, and a queued job's history goes with it across a
+  reload. `slot usage` prints a second table, `wait s by reason`, when something besides slots
+  held a job: the queue wait of all jobs and of each group split by reason, with `slots` for the
+  rest, so the split adds up to the wait; `--json` and `GET /api/usage` have it per row as
+  `wait_by_reason_s`.
+- `slot --fetch <dir>` replaces what an earlier fetch left in the checkout. rsync refused a local
+  directory that is not empty where the node has a file or a link (`cannot delete non-empty
+  directory`, exit 23), so a fetched `run/` whose `run/latest` had turned from a directory into a
+  link failed until the entry was deleted by hand. The fetch passes `--force`; local entries the
+  node lacks still stay.
+- `slot cancel` reaches the jobs of build nodes. With no id it lists the queued and running jobs,
+  here and on the nodes, each with the call that cancels it. `slot cancel <id> --node <name>`
+  cancels the job that node gave the id through the node's `slot cancel <id>` step (the one its
+  `slot shell` already admitted), and the node's daemon ends the job's process group.
+  `slot cancel --tree <dir>` and `slot cancel --session [<id>]` cancel every job of a directory
+  or of an agent session, here and on the nodes; `--node` keeps them to one node. A job handed to
+  a node is cancelled here, which ends its client and so the node's job; the node's row of it is
+  not cancelled a second time. Before, `slot cancel` took a local id only, and a node's job
+  (`#7089 on build-1` in `slot status`) could be stopped only by killing its client.
+
+- `slot cargo clean` (and `slot go clean`) runs here and is no job. In remote mode, and in node
+  mode through the `slot` wrapper, it went to the build node, cleaned the node's copy and left
+  the local `target/`, so freeing this machine's disk needed `SLOT_SHIM_OFF=1`. The client now
+  runs a command that only deletes build output directly and says so on stderr. A plain
+  `cargo clean` through the PATH shim already ran here.
+
+## 0.48.0 — 2026-12-02
+
+- A job's workspace is one root or several, and every root is synced alike. `slot --root <path>`
+  (repeatable, relative to the working directory) names a root beside the repository of the
+  working directory, such as a worktree of another repository the build reads; `.slot.toml`
+  `roots` names the roots every job of a repository has (`trees`, its older name, is still read).
+  On a build node each root is synced to its own path by the same sync as the job's own tree:
+  the same filters and bounds, the same rule while another job runs in it (only what is gone
+  here is deleted there; before, a declared tree was always synced with a full delete and under
+  a lock of its own, so a parallel job of that tree lost its files on the node), the same return
+  sync, and the git dependencies of its lock files. Each prints its own `synced to` line ending
+  in `(root <path>)`. A root that another root holds is synced once, with that one. A `--root`
+  that does not exist ends the call with exit 2; a job the daemon hands to a node takes the
+  `--root` paths with it. `slot status` shows a job's other roots as `roots: …` (was `trees:`).
+  The `slot:building` skill says to name another repository as a root and never to mirror one
+  repository into another to make slot sync it.
 - A remote job no longer fails to start when another job of the same tree writes or deletes a
   file while the sync reads the tree (#175). rsync ended with 24 (`file has vanished`) or 23 (a
   file changed while it was read), in the listing before the sync or in the sync, and slot took

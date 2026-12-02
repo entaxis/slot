@@ -135,7 +135,18 @@ Outside any git checkout the working directory is the tree, unless it is the sam
 above it, lies directly under it, or holds a repository within two levels
 (`same_path::tree_refusal`, checked before any sync; a folder that cannot be read is refused):
 the job ends with exit 3 and nothing is synced. A folder of several repositories was once synced
-whole, with every git-ignored file in it. The request carries
+whole, with every git-ignored file in it.
+
+A job's workspace is one root or several (`roots.rs`): the tree above, every `--root` and every
+`.slot.toml` `roots` entry, less a root another one holds. Every root goes through the one tree
+sync (`sync::sync`) under its own workspace id: the same filters, the same per-id lock and sent
+list, the same keep rules while another job of that root runs (a job registers every root it
+runs in), its git directories and lock-file git dependencies, and the return sync. Before, a
+declared tree went through the extra-path sync with a full `--delete` and a lock of its own id,
+so a job whose working directory was that tree and a job that declared it raced, and the first
+lost what it wrote on the node; agents then copied one repository into another to get it synced,
+which scanned and returned the copy with every job. The request carries `roots` (the `--root`
+paths) only so a daemon that hands the job to a node names them to its client. The request carries
 `workspace.target_dir`: `CARGO_TARGET_DIR` of the client, else `cargo metadata`'s
 `target_directory` for the command's manifest, else `target` beside the nearest lock file; empty
 for a command that is not cargo. The daemon admits it only below a `--same-path-root`, binds it

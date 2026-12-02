@@ -197,6 +197,15 @@ impl RemoteNode {
         Ok(argv)
     }
 
+    /// The command that runs the `cancel` step on the node for its job
+    /// `id`: the node daemon ends the job as its client going away would.
+    pub fn cancel_command(&self, id: i64) -> Vec<String> {
+        let mut argv = self.state_command();
+        argv.pop();
+        argv.extend(["cancel".to_string(), id.to_string()]);
+        argv
+    }
+
     /// The command that runs the `forget` step on the node for `path`,
     /// quoted for the node's forced command, which splits words as a shell
     /// does: a path of letters, digits and `/._-` as it is, any other in
@@ -628,6 +637,10 @@ ssh = "ssh build-2.example"
         assert_eq!(
             nodes[1].output_command(7, 12),
             ["ssh", "build-2.example", "slot", "output", "7", "12"]
+        );
+        assert_eq!(
+            nodes[1].cancel_command(7),
+            ["ssh", "build-2.example", "slot", "cancel", "7"]
         );
         assert_eq!(
             nodes[1].forget_command("/srv/u/src/a-b_c.d"),

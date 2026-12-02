@@ -17,15 +17,20 @@
 //! split at whitespace (`warm = "task warm"`), or `false` for no warm-up.
 //! Without it the warm-up is [`DEFAULT_WARM`].
 //!
-//! `trees` lists sibling trees a remote job needs beside its own
-//! (`trees = ["../../specs", "../driver"]`): paths relative to the
-//! repository top, or absolute. An entry may use `${NAME}`,
-//! `${NAME:-default}` and a leading `~/` (`trees =
+//! `roots` lists the roots of a job's workspace beside the repository
+//! (`roots = ["../../specs", "../driver"]`; `trees` is its older name):
+//! paths relative to the repository top, or absolute. An entry may use
+//! `${NAME}`, `${NAME:-default}` and a leading `~/` (`roots =
 //! ["${SPECS_DIR:-../../specs}"]`), expanded with the variables the job
-//! takes to the node; nothing else is expanded (`crate::extra_trees::expand`).
-//! In same-path remote mode each is synced to its own path on the node
-//! before the job (`crate::extra_trees`).
+//! takes to the node; nothing else is expanded (`crate::roots::expand`).
+//! In same-path remote mode every root is synced to its own path on the
+//! node before the job, as the repository is (`crate::roots`).
+//!
+//! `[needs]` names the devices a command needs, with the command prefixes
+//! that need each (`gpu = ["cargo test -p render"]`): such a job runs only
+//! where the device is, as with `slot --needs gpu` (`crate::devices`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -51,9 +56,13 @@ pub struct RepoConfig {
     /// The warm-up after a merge to `main` (`slot warm`).
     #[serde(default)]
     pub warm: Option<Warm>,
-    /// Sibling trees a remote job takes along (`crate::extra_trees`).
+    /// The other roots of the workspace (`crate::roots`); `trees` is the
+    /// older name.
+    #[serde(default, alias = "trees")]
+    pub roots: Vec<String>,
+    /// Devices and the command prefixes that need them (`crate::devices`).
     #[serde(default)]
-    pub trees: Vec<String>,
+    pub needs: BTreeMap<String, Vec<String>>,
 }
 
 /// The `warm` entry: on or off, or the command.
@@ -82,18 +91,33 @@ impl RepoConfig {
     pub fn parse(text: &str) -> Result<Self, String> {
         toml::from_str(text).map_err(|e| e.message().to_string())
     }
+}
 
+/// Whether `argv` starts with the words of `prefix`; an empty prefix
+/// matches nothing.
+fn starts(prefix: &str, argv: &[String]) -> bool {
+    let words: Vec<&str> = prefix.split_whitespace().collect();
+    !words.is_empty()
+        && words.len() <= argv.len()
+        && words.iter().zip(argv).all(|(w, a)| *w == a.as_str())
+}
+
+impl RepoConfig {
     /// The `local` entry that `argv` starts with, if any.
     pub fn local_match(&self, argv: &[String]) -> Option<&str> {
         self.local
             .iter()
-            .find(|p| {
-                let words: Vec<&str> = p.split_whitespace().collect();
-                !words.is_empty()
-                    && words.len() <= argv.len()
-                    && words.iter().zip(argv).all(|(w, a)| *w == a.as_str())
-            })
+            .find(|p| starts(p, argv))
             .map(String::as_str)
+    }
+
+    /// The devices of `[needs]` with an entry that `argv` starts with.
+    pub fn needs_for(&self, argv: &[String]) -> Vec<String> {
+        self.needs
+            .iter()
+            .filter(|(_, prefixes)| prefixes.iter().any(|p| starts(p, argv)))
+            .map(|(d, _)| d.clone())
+            .collect()
     }
 
     /// The warm-up command, or `None` when `warm` switches it off (`false`
@@ -138,6 +162,28 @@ mod tests {
     }
 
     #[test]
+    fn needs_names_the_devices_of_a_command_by_its_prefixes() {
+        let c = RepoConfig::parse(
+            "[needs]\ngpu = [\"cargo test -p render\", \"./target/debug/vk-check\"]\nfpga = [\"make sim\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.needs_for(&argv("cargo test -p render -- --nocapture")),
+            ["gpu"]
+        );
+        assert_eq!(c.needs_for(&argv("./target/debug/vk-check")), ["gpu"]);
+        assert_eq!(
+            c.needs_for(&argv("cargo test -p core")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            RepoConfig::default().needs_for(&argv("make sim")),
+            Vec::<String>::new()
+        );
+        assert!(RepoConfig::parse("needs = [\"gpu\"]").is_err());
+    }
+
+    #[test]
     fn empty_entry_matches_nothing() {
         let c = RepoConfig::parse(r#"local = ["", "  "]"#).unwrap();
         assert_eq!(c.local_match(&argv("cargo test")), None);
@@ -158,11 +204,14 @@ mod tests {
     }
 
     #[test]
-    fn trees_name_sibling_checkouts() {
-        let c = RepoConfig::parse(r#"trees = ["../../specs", "/srv/driver"]"#).unwrap();
-        assert_eq!(c.trees, ["../../specs", "/srv/driver"]);
-        assert_eq!(RepoConfig::default().trees, Vec::<String>::new());
-        assert!(RepoConfig::parse(r#"trees = "../specs""#).is_err());
+    fn roots_name_the_other_roots_of_the_workspace_and_trees_is_their_old_name() {
+        let c = RepoConfig::parse(r#"roots = ["../../specs", "/srv/driver"]"#).unwrap();
+        assert_eq!(c.roots, ["../../specs", "/srv/driver"]);
+        let old = RepoConfig::parse(r#"trees = ["../../specs", "/srv/driver"]"#).unwrap();
+        assert_eq!(old.roots, c.roots);
+        assert_eq!(RepoConfig::default().roots, Vec::<String>::new());
+        assert!(RepoConfig::parse(r#"roots = "../specs""#).is_err());
+        assert!(RepoConfig::parse("roots = [\"a\"]\ntrees = [\"b\"]").is_err());
     }
 
     #[test]

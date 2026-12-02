@@ -17,10 +17,12 @@ slot [OPTIONS] <COMMAND>
 
 - `--local`: Run the command here, without the daemon (default `false`)
 - `--here`: Keep the job in this host's pool, never on a build node: for a step that needs this host's credentials while it runs (a clone, a fetch, a push). `slot status` shows `local: here: needs this host` under it (default `false`)
+- `--needs`: A device the job needs, such as `gpu` for a test that runs on the GPU: the daemon runs the job only where the device is, here when this host has it (`slot serve --devices`), else on a build node that has it, never on one without it, and the job holds one unit of it while it runs, so two GPU jobs on one host run one after the other. Repeat, or separate with `,`, for more. With `SLOT_HOST` the job still goes to this machine's daemon, which places it. `slot status` shows `local: needs gpu` under such a job, and `waiting: device gpu: in use by job N` while it waits for the device (env `SLOT_NEEDS`)
 - `--tokens`: Slots the job holds, in place of the count slot derives from the command. For work the daemon cannot see, such as a script that starts `docker run --cpus 4`: `slot --tokens 4 ./build.sh`. The daemon caps it at the slots in circulation (the pool less the headroom), so the job never waits forever. Ignored with `--local` (env `SLOT_TOKENS`)
 - `--priority`: The job's queue level: queued `urgent` jobs get free slots first, then `high`, `normal` and `low` ones; with no slot free, an `urgent` job starts on one the headroom holds back. A rule set with `slot priority set` for the job's repository wins over it. Ignored with `--local` (env `SLOT_PRIORITY`)
 - `--timeout`: How long the job may run, counted from its start, in place of the daemon's run-time limit (`slot run-limit`): seconds, or a number with `s`, `m` or `h`, such as `90s`, `30m` or `1h`. The daemon ends a job that runs longer (SIGTERM, SIGKILL 5 s later) and the job exits 124. It is capped at the most a job may name, 1 h unless `slot run-limit --max` changed it. A `timeout` command in front of the job's command does not extend it. Ignored with `--local` (env `SLOT_TIMEOUT`)
 - `--fetch`: With `SLOT_HOST` set: after the job exits 0, copy PATH back from the build server into the checkout. PATH is relative to the repository root; `target/…` is read from the job's target directory on the server. Repeat for more paths. Without `SLOT_HOST` the output is already here and this does nothing
+- `--root`: A root of the job's workspace beside the repository of the working directory: another checkout the job reads (`--root ../driver`). With a build node every root is synced to its own path there before the job, by the same sync and under the same rules as that repository. A relative path is relative to the working directory; one that does not exist ends the call with exit 2. Repeat for more; `.slot.toml` `roots` names roots every job of a repository has. Without a build node the roots are here already and this only checks them
 
 ### `slot serve`
 
@@ -62,6 +64,7 @@ slot serve [OPTIONS]
 - `--sandbox-write`: One more path a sandboxed job may write, for example a package manager's store; repeat for more
 - `--sandbox-fixed-paths`: With --sandbox: mount each job's checkout at /work/src and its target directory at /work/target, so every worktree of a repository builds at the same paths. The job then runs without a rustc wrapper: the compile cache server outside the sandbox cannot read sources at those paths (default `false`)
 - `--same-path-root`: A directory under which a remote client may mirror its tree at the tree's own absolute path (`SLOT_REMOTE_SAME_PATH=1` on the client), so absolute paths into the tree work on this server. Repeat for more; `SLOT_SAME_PATH_ROOTS` lists them separated by `:`. Give `slot shell` the same list (env `SLOT_SAME_PATH_ROOTS`)
+- `--devices`: The devices of this host that jobs may need, with their units: `gpu` (one unit), `gpu=2` (two jobs share it), `gpu,fpga=1`, or `none`. A job that names a device (`slot --needs gpu`) holds one unit of it while it runs, so with `gpu=1` two GPU jobs run one after the other; a node with the device takes such jobs, one without it never does. Without this option the daemon counts one `gpu` per render node in `/dev/dri` (`renderD*`) when it starts (env `SLOT_DEVICES`)
 
 ### `slot proxy`
 
@@ -265,13 +268,18 @@ slot admission [OPTIONS] [shares|slots]
 
 ### `slot cancel`
 
-Cancel a queued or running job you submitted; a running job's processes get SIGTERM, then SIGKILL after 5 s
+Cancel a queued or running job you submitted, here or on a build node, or list the jobs to cancel; a running job's processes get SIGTERM, then SIGKILL after 5 s
 
 ```text
-slot cancel [OPTIONS] <ID>
+slot cancel [OPTIONS] [ID]
 ```
 
-- `<ID>`: Job id, as `slot status` shows it (`#12` or `12`)
+- `<ID>`: Job id, as `slot status` shows it (`#12` or `12`); a node's job with `--node`. Without an id, `--tree` or `--session`: list the queued and running jobs, here and on the nodes, each with the call that cancels it
+- `--node`: The build node that runs the job: the id is the one that node gave it (`slot status` shows `#7089 on <node>`), and the node ends it. With `--tree` or `--session`, or to list: only that node's jobs (`local` for this machine's)
+- `--tree`: Cancel every queued or running job whose directory is this one or lies below it, here and on the nodes
+- `--session`: Cancel every queued or running job of this agent session, here and on the nodes; without a value, the session of this shell (`CLAUDE_CODE_SESSION_ID`)
+- `--http`: The daemon's web address, for the jobs it and its nodes run (env `SLOT_HTTP`, default `127.0.0.1:7411`)
+- `--cluster-file`: The host configuration file, for the ssh line of a node (env `SLOT_CLUSTER_FILE`)
 
 ### `slot warm`
 

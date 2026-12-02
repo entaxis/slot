@@ -41,21 +41,47 @@ const TARGET = 'target directory ';
 /** How the daemon starts the reason of a job held while the pool and the compile cache use more CPUs than the CPU limit. */
 const HOST_BUSY = 'host busy';
 
+/** How the daemon starts the reason of a job that waits for a device it needs (`slot --needs gpu`). */
+const DEVICE = 'device ';
+
 /** What a queued job waits for: a slot, or what the daemon's admission names in `wait_reason`. */
-export function waitsFor(j: Job): 'disk space' | 'memory' | 'the CPU limit' | 'a target directory' | 'slots' {
+export function waitsFor(j: Job): 'disk space' | 'memory' | 'the CPU limit' | 'a target directory' | 'a device' | 'slots' {
   if (!j.wait_reason) return 'slots';
   if (j.wait_reason.startsWith(TARGET)) return 'a target directory';
+  if (j.wait_reason.startsWith(DEVICE)) return 'a device';
   if (j.wait_reason.startsWith(HOST_BUSY)) return 'the CPU limit';
   return j.wait_reason.includes('filesystem') ? 'disk space' : 'memory';
 }
 
+/** The phase a remote job's client names before the job runs on its server. */
+const SYNCING = 'syncing';
+
+/**
+ * What the client of a remote job does before the job runs there: "syncing to build-1, 1.5 MB read",
+ * "queued on build-1"; empty for any other job.
+ */
+export function phaseText(j: Job): string {
+  if (!j.phase) return '';
+  const to = j.phase === SYNCING && j.node ? ` to ${j.node}` : '';
+  const read = j.read_bytes === undefined ? '' : `, ${(j.read_bytes / 1e6).toFixed(1)} MB read`;
+  return `${j.phase}${to}${read}`;
+}
+
+/** The first word of a remote job's phase (`syncing`, `queued`, `waiting`), for its state cell; empty without one. */
+export function phaseWord(j: Job): string {
+  return (j.phase ?? '').split(/[ :]/)[0];
+}
+
 /**
  * The daemon's reason as a line of text: "waits for disk space: free space … is below 25 GB",
- * "waits for its target directory: in use by job 12"; empty for a job that waits for a slot.
+ * "waits for its target directory: in use by job 12", "waits for device gpu: in use by job 7"; empty
+ * for a job that waits for a slot.
  */
 export function waitReasonText(j: Job): string {
+  if (j.phase) return phaseText(j);
   if (!j.wait_reason) return '';
   if (j.wait_reason.startsWith(TARGET)) return `waits for its target directory: ${j.wait_reason.slice(TARGET.length)}`;
+  if (j.wait_reason.startsWith(DEVICE)) return `waits for ${j.wait_reason}`;
   return `waits for ${waitsFor(j)}: ${j.wait_reason}`;
 }
 
@@ -67,10 +93,10 @@ export function queuePlace(queue: readonly Job[], key: string): { pos: number; o
 
 /**
  * The Queue's heading. It names what the listed jobs wait for, slots last, so it says
- * "waiting for slots" only when no listed job waits for disk space, memory or a target directory.
+ * "waiting for slots" only when no listed job waits for disk space, memory, a target directory or a device.
  */
 export function queueHeading(queue: readonly Job[]): string {
-  const kinds = (['disk space', 'memory', 'the CPU limit', 'a target directory', 'slots'] as const).filter((k) => queue.some((j) => waitsFor(j) === k));
+  const kinds = (['disk space', 'memory', 'the CPU limit', 'a target directory', 'a device', 'slots'] as const).filter((k) => queue.some((j) => waitsFor(j) === k));
   const what = kinds.length > 1 ? `${kinds.slice(0, -1).join(', ')} and ${kinds[kinds.length - 1]}` : (kinds[0] ?? 'slots');
   return `Queue: waiting for ${what}, by level, oldest first`;
 }

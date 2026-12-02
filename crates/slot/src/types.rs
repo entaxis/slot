@@ -103,6 +103,14 @@ pub struct Job {
     /// its target directory); empty otherwise.
     #[serde(default)]
     pub wait_reason: String,
+    /// What the job waited for besides slots before it started (or ended
+    /// without starting): one entry per kind of reason, in the order each
+    /// first held, with the time it held in all. The rest of its queue wait
+    /// (`started_ms - enqueued_ms`) was for slots. A queued job's current
+    /// reason is added when it stops holding. Absent when nothing else held
+    /// the job, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits: Vec<Wait>,
     /// Cargo target directory a local Rust job builds into; empty otherwise.
     #[serde(default)]
     pub target_dir: String,
@@ -200,7 +208,8 @@ pub struct Job {
     /// Why the job runs on this machine while a remote node is configured:
     /// `local requested`, `cache rule`, `sync failed: …`, `nested job`,
     /// `gated job`, `remote job`, `sent back by a node`, `slots free here
-    /// first` or the text of `SLOT_LOCAL_REASON`. Empty for a job that
+    /// first`, `needs gpu` (a device no node advertises) or the text of
+    /// `SLOT_LOCAL_REASON`. Empty for a job that
     /// went to a node and without nodes.
     #[serde(default)]
     pub local_reason: String,
@@ -226,10 +235,10 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub sync_bytes: Option<u64>,
-    /// A remote job: the sibling trees its repository's `.slot.toml`
-    /// declares (`trees`), each synced to its own path on the node before
-    /// the job. Absent when there were none, and from an older client or
-    /// daemon.
+    /// A remote job: the roots of its workspace after the first (`--root`,
+    /// `.slot.toml` `roots`), each synced to its own path on the node
+    /// before the job. Absent when there were none, and from an older
+    /// client or daemon.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_trees: Vec<String>,
     /// A remote job: milliseconds its client took to copy the cargo
@@ -289,6 +298,46 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub sync_ignored: Option<bool>,
+    /// The devices the job needs (`slot --needs gpu`): it runs only where
+    /// each is, holding one unit of each while it runs. Absent when it needs
+    /// none, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
+    /// A remote job before it runs on its node, as its client reports it
+    /// ([`crate::proto::Track`]): `syncing` while the client scans and
+    /// sends the tree, `queued on <host>` once it sent the job. Empty for
+    /// any other job, once the job runs, and from an older daemon or
+    /// client.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub phase: String,
+    /// With `phase` `syncing`: bytes the client and its rsync read so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub read_bytes: Option<u64>,
+    /// A job whose client sent it to a build server itself (`SLOT_HOST`):
+    /// this daemon shows it from before the sync to its end and runs
+    /// nothing of it. `node` is the server's ssh host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
+}
+
+/// The time a job waited for one kind of reason ([`Job::waits`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct Wait {
+    /// The kind of reason, a short key that stays the same while the text
+    /// changes: `host busy` (the CPU limit, `slot cpu-limit`), `disk`,
+    /// `memory`, `target directory` (another job builds in its target
+    /// directory), `share` (admission by share) or `device` (a device the
+    /// job needs, `slot --needs`).
+    #[serde(default)]
+    pub reason: String,
+    /// Milliseconds the reason held, summed over every time it held.
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub ms: u64,
+    /// The reason's last full text, as `wait_reason` showed it.
+    #[serde(default)]
+    pub text: String,
 }
 
 /// Id of the daemon's own machine as a node.
@@ -444,6 +493,12 @@ pub struct Node {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub ended_hours: Option<Vec<HourOutcomes>>,
+    /// The devices the node has and their units (`gpu: 1`), as its daemon
+    /// was started with (`slot serve --devices`) or found; a job that needs
+    /// a device goes only to a node that has it. Absent when it has none,
+    /// and from a daemon that predates it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub devices: crate::devices::Devices,
 }
 
 /// Finished jobs by result: ok, failed by cause, cancelled.

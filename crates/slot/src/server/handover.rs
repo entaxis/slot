@@ -136,6 +136,10 @@ pub struct Queued {
     /// Index into [`State::conns`].
     #[serde(default)]
     pub conn: Option<usize>,
+    /// What held it in the queue so far ([`Job::waits`]). Absent from an
+    /// older writer: the job's wait history then starts again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits: Vec<crate::types::Wait>,
 }
 
 impl State {

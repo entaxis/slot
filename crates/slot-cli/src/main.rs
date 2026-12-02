@@ -33,6 +33,7 @@ fn main() -> ExitCode {
             s.warm = true;
             s.priority = Some(slot::types::Priority::Low);
             s.timeout = args.timeout.or(cli.timeout);
+            s.roots.clone_from(&cli.roots);
             Ok(client::run(&args.command, &s))
         }
         Cmd::Warm(args) => warm(args.dir.as_deref(), cli.timeout),
@@ -44,6 +45,8 @@ fn main() -> ExitCode {
             args.priority.or(cli.priority),
             args.timeout.or(cli.timeout),
             cli.here,
+            &cli.roots,
+            &cli.needs,
         )),
         Cmd::Status(args) => slot::status::fetch(&args.http).map(|s| {
             print!("{}", slot::status::render(&s));
@@ -89,7 +92,12 @@ fn main() -> ExitCode {
                 0
             })
         }
-        Cmd::Cancel(args) => Ok(client::cancel(args.id, &Settings::from_env())),
+        Cmd::Cancel(args) => Ok(slot::cancel::run(
+            &args.selector(),
+            &args.http,
+            &args.cluster_file,
+            &Settings::from_env(),
+        )),
         Cmd::Sessions(args) => {
             let r = slot::sessions::report(&args.http, args.window, args.min_cores);
             if args.json {
@@ -116,6 +124,8 @@ fn main() -> ExitCode {
                 cli.priority,
                 cli.timeout,
                 cli.here,
+                &cli.roots,
+                &cli.needs,
             ))
         }
     };
@@ -128,6 +138,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build(
     argv: &[String],
     local: bool,
@@ -136,12 +147,23 @@ fn build(
     priority: Option<slot::types::Priority>,
     timeout: Option<u64>,
     here: bool,
+    roots: &[std::path::PathBuf],
+    needs: &[String],
 ) -> i32 {
     if local {
         return client::run_local(argv);
     }
+    if slot::runs_here::deletes_output_only(argv) {
+        eprintln!(
+            "slot: `{}` deletes build output: it runs here, not as a job",
+            argv.join(" ")
+        );
+        return client::run_local(argv);
+    }
     let mut s = Settings::from_env();
     s.here = here;
+    s.roots = roots.to_vec();
+    s.needs = needs.to_vec();
     s.fetch = fetch.to_vec();
     s.tokens = tokens;
     s.priority = priority;

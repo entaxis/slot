@@ -10,6 +10,24 @@ export type Checkout = { "kind": "repository" } | { "kind": "worktree",
  */
 name: string, } | { "kind": "directory" };
 
+export type Wait = { 
+/**
+ * The kind of reason, a short key that stays the same while the text
+ * changes: `host busy` (the CPU limit, `slot cpu-limit`), `disk`,
+ * `memory`, `target directory` (another job builds in its target
+ * directory), `share` (admission by share) or `device` (a device the
+ * job needs, `slot --needs`).
+ */
+reason: string, 
+/**
+ * Milliseconds the reason held, summed over every time it held.
+ */
+ms: number, 
+/**
+ * The reason's last full text, as `wait_reason` showed it.
+ */
+text: string, };
+
 export type Job = { 
 /**
  * Job id, increasing.
@@ -93,6 +111,15 @@ peak_rss: number,
  * its target directory); empty otherwise.
  */
 wait_reason: string, 
+/**
+ * What the job waited for besides slots before it started (or ended
+ * without starting): one entry per kind of reason, in the order each
+ * first held, with the time it held in all. The rest of its queue wait
+ * (`started_ms - enqueued_ms`) was for slots. A queued job's current
+ * reason is added when it stops holding. Absent when nothing else held
+ * the job, and from an older daemon.
+ */
+waits?: Array<Wait>, 
 /**
  * Cargo target directory a local Rust job builds into; empty otherwise.
  */
@@ -200,7 +227,8 @@ admission?: Admission,
  * Why the job runs on this machine while a remote node is configured:
  * `local requested`, `cache rule`, `sync failed: …`, `nested job`,
  * `gated job`, `remote job`, `sent back by a node`, `slots free here
- * first` or the text of `SLOT_LOCAL_REASON`. Empty for a job that
+ * first`, `needs gpu` (a device no node advertises) or the text of
+ * `SLOT_LOCAL_REASON`. Empty for a job that
  * went to a node and without nodes.
  */
 local_reason: string, 
@@ -229,10 +257,10 @@ sync_ms?: number,
  */
 sync_bytes?: number, 
 /**
- * A remote job: the sibling trees its repository's `.slot.toml`
- * declares (`trees`), each synced to its own path on the node before
- * the job. Absent when there were none, and from an older client or
- * daemon.
+ * A remote job: the roots of its workspace after the first (`--root`,
+ * `.slot.toml` `roots`), each synced to its own path on the node
+ * before the job. Absent when there were none, and from an older
+ * client or daemon.
  */
 extra_trees?: Array<string>, 
 /**
@@ -293,7 +321,31 @@ cancel_reason?: string,
  * `spill_sync_ignored`). Absent for a job that ran here and from an
  * older daemon.
  */
-sync_ignored?: boolean, };
+sync_ignored?: boolean, 
+/**
+ * The devices the job needs (`slot --needs gpu`): it runs only where
+ * each is, holding one unit of each while it runs. Absent when it needs
+ * none, and from an older daemon.
+ */
+needs?: Array<string>, 
+/**
+ * A remote job before it runs on its node, as its client reports it
+ * ([`crate::proto::Track`]): `syncing` while the client scans and
+ * sends the tree, `queued on <host>` once it sent the job. Empty for
+ * any other job, once the job runs, and from an older daemon or
+ * client.
+ */
+phase?: string, 
+/**
+ * With `phase` `syncing`: bytes the client and its rsync read so far.
+ */
+read_bytes?: number, 
+/**
+ * A job whose client sent it to a build server itself (`SLOT_HOST`):
+ * this daemon shows it from before the sync to its end and runs
+ * nothing of it. `node` is the server's ssh host.
+ */
+direct?: boolean, };
 
 export type Unit = { 
 /**
@@ -702,6 +754,13 @@ wait_p50_s: number,
  * Longest queue wait, seconds.
  */
 wait_max_s: number, 
+/**
+ * Queue wait seconds by kind of reason (`crate::waits`): what held
+ * the jobs that started in the window besides slots, and `slots` for
+ * the rest; the values add up to `wait_s`. Absent when no job
+ * waited, and from an older daemon.
+ */
+wait_by_reason_s?: Record<string, number>, 
 /**
  * `slot_s` over the total, 0 to 1.
  */
@@ -1121,6 +1180,13 @@ ended_hour?: Outcomes,
  * last 25 hours, oldest first; hours without a job are left out. A
  * reader sums the hours from its own midnight for "today".
  */
-ended_hours?: Array<HourOutcomes>, };
+ended_hours?: Array<HourOutcomes>, 
+/**
+ * The devices the node has and their units (`gpu: 1`), as its daemon
+ * was started with (`slot serve --devices`) or found; a job that needs
+ * a device goes only to a node that has it. Absent when it has none,
+ * and from a daemon that predates it.
+ */
+devices?: { [key in string]?: number }, };
 
 export type GoneReason = "Drained" | "Lost" | "Deadline" | "RefusedAtJoin" | "Reclaimed";

@@ -7,7 +7,7 @@
 //! be far below slot time for jobs that hold slots while they wait on
 //! something else. Both are shown because they answer different questions.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::BufRead;
 
 use serde::{Deserialize, Serialize};
@@ -75,6 +75,13 @@ pub struct UsageRow {
     /// Longest queue wait, seconds.
     #[serde(default)]
     pub wait_max_s: f64,
+    /// Queue wait seconds by kind of reason (`crate::waits`): what held
+    /// the jobs that started in the window besides slots, and `slots` for
+    /// the rest; the values add up to `wait_s`. Absent when no job
+    /// waited, and from an older daemon.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[ts(type = "Record<string, number>")]
+    pub wait_by_reason_s: BTreeMap<String, f64>,
     /// `slot_s` over the total, 0 to 1.
     #[serde(default)]
     pub slot_share: f64,
@@ -263,6 +270,9 @@ fn aggregate_jobs<'a>(
                 acc.row.cpu_s += job.cpu_s;
                 acc.row.wait_s += wait;
                 acc.row.wait_max_s = acc.row.wait_max_s.max(wait);
+                for (reason, s) in crate::waits::by_reason(job) {
+                    *acc.row.wait_by_reason_s.entry(reason).or_default() += s;
+                }
                 acc.waits.push(wait);
             }
         }
@@ -363,7 +373,7 @@ pub fn render(u: &Usage, top: usize) -> String {
         "{by:<28} {:>5} {:>7} {:>6} {:>6} {:>6} {:>8}",
         "jobs", "slot-h", "share", "cpu-h", "share", "wait p50"
     );
-    for r in u.rows.iter().take(top) {
+    let label = |r: &UsageRow| {
         let mut key = if r.title.is_empty() {
             r.key.clone()
         } else {
@@ -375,6 +385,10 @@ pub fn render(u: &Usage, top: usize) -> String {
         if key.chars().count() > 28 {
             key = key.chars().take(27).chain(std::iter::once('…')).collect();
         }
+        key
+    };
+    for r in u.rows.iter().take(top) {
+        let key = label(r);
         let _ = writeln!(
             out,
             "{key:<28} {:>5} {:>7.1} {:>5.1}% {:>6.1} {:>5.1}% {:>7.0}s",
@@ -385,6 +399,34 @@ pub fn render(u: &Usage, top: usize) -> String {
             r.cpu_share * 100.0,
             r.wait_p50_s
         );
+    }
+    // The queue wait by reason, longest first, when something besides
+    // slots held a job.
+    let mut reasons: Vec<(&str, f64)> = t
+        .wait_by_reason_s
+        .iter()
+        .map(|(k, v)| (k.as_str(), *v))
+        .collect();
+    if reasons.iter().all(|(k, _)| *k == crate::waits::SLOTS) {
+        return out;
+    }
+    reasons.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let _ = write!(out, "\n{:<28}", "wait s by reason");
+    for (k, _) in &reasons {
+        let _ = write!(out, " {k:>7}");
+    }
+    out.push('\n');
+    let total = UsageRow {
+        key: "(all)".into(),
+        ..t.clone()
+    };
+    for r in std::iter::once(&total).chain(u.rows.iter().take(top)) {
+        let _ = write!(out, "{:<28}", label(r));
+        for (k, _) in &reasons {
+            let s = r.wait_by_reason_s.get(*k).copied().unwrap_or(0.0);
+            let _ = write!(out, " {s:>w$.0}", w = k.chars().count().max(7));
+        }
+        out.push('\n');
     }
     out
 }
@@ -424,6 +466,7 @@ mod tests {
             compile_server_cpu_s: 0.0,
             peak_rss: 0,
             wait_reason: String::new(),
+            waits: Vec::new(),
             local_reason: String::new(),
             target_dir: String::new(),
             priority: crate::types::Priority::default(),
@@ -456,6 +499,10 @@ mod tests {
             warm: false,
             cancel_reason: String::new(),
             sync_ignored: None,
+            needs: Vec::new(),
+            phase: String::new(),
+            read_bytes: None,
+            direct: false,
         };
         serde_json::to_string(&j).unwrap()
     }
@@ -735,5 +782,80 @@ mod tests {
             "{text}"
         );
         assert_eq!(render(&u, 1).lines().count(), 3, "top limits the rows");
+    }
+
+    /// The queue wait splits by reason: what each job's record says held
+    /// it, and `slots` for the rest, adding up to the wait; the text shows
+    /// a column per reason, longest first.
+    #[test]
+    fn the_wait_splits_by_reason_and_adds_up() {
+        let held = |line: String, waits: &[(&str, u64)]| {
+            let mut j: Job = serde_json::from_str(&line).unwrap();
+            j.waits = waits
+                .iter()
+                .map(|(r, ms)| crate::types::Wait {
+                    reason: (*r).into(),
+                    ms: *ms,
+                    text: String::new(),
+                })
+                .collect();
+            serde_json::to_string(&j).unwrap()
+        };
+        let log = [
+            held(
+                job(1, "api", "team-a", "s", 1, (0, 30_000, 31_000), 0.0),
+                &[("host busy", 20_000), ("target directory", 4_000)],
+            ),
+            held(
+                job(2, "cli", "team-b", "s", 1, (0, 12_000, 13_000), 0.0),
+                &[("host busy", 12_000)],
+            ),
+            job(3, "cli", "team-b", "s", 1, (0, 2_000, 3_000), 0.0),
+        ]
+        .join("\n");
+        let u = aggregate(log.as_bytes(), 0, 60_000, By::Project, &mut none);
+        let split = |r: &UsageRow| -> Vec<(String, f64)> {
+            r.wait_by_reason_s
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect()
+        };
+        assert_eq!(
+            split(&u.total),
+            [
+                ("host busy".to_string(), 32.0),
+                ("slots".to_string(), 8.0),
+                ("target directory".to_string(), 4.0),
+            ]
+        );
+        let sum: f64 = u.total.wait_by_reason_s.values().sum();
+        assert!((sum - u.total.wait_s).abs() < 1e-9, "{u:?}");
+        let b = u.rows.iter().find(|r| r.key == "team-b").unwrap();
+        assert_eq!(
+            split(b),
+            [("host busy".to_string(), 12.0), ("slots".to_string(), 2.0)]
+        );
+        let text = render(&u, 10);
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("wait s by reason"))
+            .expect(&text);
+        let head: Vec<usize> = ["host busy", "slots", "target directory"]
+            .iter()
+            .map(|k| lines[at].find(k).expect(&text))
+            .collect();
+        assert!(head.windows(2).all(|w| w[0] < w[1]), "{text}");
+        let all: Vec<&str> = lines[at + 1].split_whitespace().collect();
+        assert_eq!(all, ["(all)", "32", "8", "4"], "{text}");
+        // Nothing but slots held a job: no table.
+        let plain = aggregate(
+            job(3, "cli", "team-b", "s", 1, (0, 2_000, 3_000), 0.0).as_bytes(),
+            0,
+            60_000,
+            By::Project,
+            &mut none,
+        );
+        assert!(!render(&plain, 10).contains("by reason"));
     }
 }

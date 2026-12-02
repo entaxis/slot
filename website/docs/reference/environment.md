@@ -32,6 +32,7 @@ description: Variables slot reads, variables it sets in a job, and variables it 
 | `SLOT_LOCAL_FALLBACK` | unset | `1`: with no daemon answering, run the command here at once, outside the pool. Unset or `0`: wait up to 60 s for the socket, then exit with 125 without running it. See [Getting started](../getting-started.md#when-the-daemon-is-not-running). |
 | `SLOT_TOKENS` | unset | slots a job holds, as `slot --tokens N` (which wins over it); capped at the slots in circulation, ignored with `--local`; by share (`slot admission shares`) the job asks for a share of N CPUs, at most the budget, and holds no slot. See [Toolchains](../toolchains.md#naming-the-slots) and [Admission by share](../how-it-works.md#admission-by-share). |
 | `SLOT_PRIORITY` | unset (`normal`) | a job's queue level, `urgent`, `high`, `normal` or `low`, as `slot --priority` (which wins over it); a rule set with `slot priority set` for the repository wins over both; ignored with `--local`. See [Priority](../how-it-works.md#priority). |
+| `SLOT_NEEDS` | unset | devices a job needs, comma separated (`gpu`), as `slot --needs` (which wins over it): the job goes to this machine's daemon whatever `SLOT_HOST` says and runs only where each device is, holding one unit of each. See [Jobs that need a device](../remote-builds.md#jobs-that-need-a-device). |
 | `SLOT_TIMEOUT` | unset | how long a job may run before the daemon ends it, in place of the daemon's run-time limit: seconds, or a number with `s`, `m` or `h` (`90s`, `30m`, `1h`), as `slot --timeout` (which wins over it); capped at the most a job may name (1 h unless `slot run-limit --max` changed it); ignored with `--local`. See [Run-time limit](../how-it-works.md#run-time-limit). |
 | `SLOT_GATE` | unset | a gate directory `slot gate` serves: the client queues through its FIFOs instead of the socket and runs the command itself, for a sandbox that cannot reach the socket. See [Agent integration](../agent-integration.md#builds-in-a-sandbox-the-gate). |
 | `SLOT_HTTP` | `127.0.0.1:7411` | the daemon's web address for `slot status`, `slot headroom`, `slot priority`, `slot run-limit`, `slot job-parallel`, `slot min-free-disk`, `slot cpu-limit`, `slot admission` and `slot sessions` |
@@ -46,6 +47,7 @@ description: Variables slot reads, variables it sets in a job, and variables it 
 | `XDG_RUNTIME_DIR` | directory of the default socket; without it `/run/user/<uid>` when that exists, else `slot-<uid>.sock` in the temporary directory |
 | `XDG_STATE_HOME` | the default state directory is `$XDG_STATE_HOME/slot`, otherwise `~/.local/state/slot` |
 | `SLOT_CLUSTER_FILE` | default for `slot serve --cluster-file`: the host configuration file whose `[remote.<name>]` tables are the nodes the daemon polls; `off` reads none |
+| `SLOT_DEVICES` | default for `slot serve --devices`: the devices of this host and their units (`gpu`, `gpu=2`, `none`); without both the daemon counts one `gpu` per render node in `/dev/dri` |
 | `XDG_CONFIG_HOME` | the default host configuration file is `$XDG_CONFIG_HOME/slot/cluster.toml`, otherwise `~/.config/slot/cluster.toml` |
 
 ## Set in every job
@@ -156,14 +158,15 @@ unknown, never 0.
 
 | field | job | value |
 |---|---|---|
-| `sync_ms` | remote | milliseconds the client took to send the tree to the node, git directories, a same-path working directory and the declared sibling trees included |
+| `sync_ms` | remote | milliseconds the client took to send the tree to the node, git directories, a same-path working directory and the other roots of the workspace included |
 | `sync_bytes` | remote | bytes that sync sent, as rsync counted them |
-| `extra_trees` | remote, same-path | the sibling trees the repository's `.slot.toml` declares (`trees`), each synced to its own path on the node before the job ([Sibling trees](../remote-builds.md#sibling-trees)); absent when there were none |
+| `extra_trees` | remote, same-path | the roots of the job's workspace after the first (`--root`, `.slot.toml` `roots`), each synced to its own path on the node before the job ([Workspace roots](../remote-builds.md#workspace-roots)); absent when there were none |
 | `back_ms` | remote | milliseconds the client took to copy the cargo products and the `--fetch` paths back after the job ended; absent when nothing came back |
 | `compile_ms` | cargo `test`, `nextest`, `bench` | milliseconds from the start to the first test binary, as the job's output shows it: cargo's `Running …` or `Doc-tests …` line, nextest's `Starting N tests across …` line or cargo's JSON `build-finished` message; the whole run when no test binary ran |
 | `test_ms` | cargo `test`, `nextest`, `bench` | milliseconds from the first test binary to the end; absent when no test binary ran |
 | `node_target_dir` | remote cargo | the target directory the job built into on the node |
 | `seeded_from` | remote cargo | what that directory held when the job queued: the workspace id of the sibling it was seeded from by a copy (reflink, or a byte copy with `slot serve --seed-copy copy`), `kept` (the build of an earlier job of the same tree) or `empty` |
+| `waits` | queued | what held the job in the queue besides slots, one entry per kind of reason: `reason` (`host busy` for the CPU limit, `disk`, `memory`, `target directory`, `share`), `ms` (the time it held, summed over every time it held) and `text` (its last full text, as `wait_reason` showed it); the rest of `started_ms - enqueued_ms` was the wait for slots; absent when nothing else held it |
 
 A node's record gets `sync_ms`, `sync_bytes` and `extra_trees` with the job's request. `back_ms` is measured
 after the job ended: the client sends it to the node in a second request, and the node appends

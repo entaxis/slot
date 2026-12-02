@@ -71,6 +71,10 @@ What the shim sends through slot:
 - `ignite build`, `test`, `conformance`.
 - `make`, every target, when linked as `make`.
 
+`slot cargo clean` and `slot go clean`, written with `slot` in front, also run here and are no
+job: they delete this machine's build output, and on a build node they would clean the node's
+copy and leave the local `target/`.
+
 Everything else runs directly: `go run`, `go mod`, `ignite check`, `ignite run`. A
 command inside a slot job (`SLOT_JOB` set) runs directly, so `slot task check` does not queue its
 cargo calls a second time. `SLOT_SHIM_OFF=1` runs one command outside the pool. Without `slot` on
@@ -98,7 +102,9 @@ its helpers `tree-cd.sh`, `env-names.sh` and `refusal-log.sh` in `~/.local/share
   `~/.cache`, `--here` for a compile, and a script under the session scratch directory run on a
   tree outside it.
 - `--here` keeps a step that needs this machine's credentials in its pool; `--local` runs a job
-  here. Jobs under `~/.cache`, trees listed in `~/.config/slot/remote-deny` and the home
+  here. `--needs gpu` (or `SLOT_NEEDS`) sends a job that needs a device to this machine's
+  daemon, which runs it where the device is, here or on a node that has it
+  ([Jobs that need a device](remote-builds.md#jobs-that-need-a-device)). Jobs under `~/.cache`, trees listed in `~/.config/slot/remote-deny` and the home
   directory run here.
 - A `--manifest-path` in another checkout moves the job to that checkout's tree; the job's
   variables go along (`SLOT_ENV`) except this session's and credential-like ones; the return
