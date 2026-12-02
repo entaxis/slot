@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- A job keeps what held it in the queue (#187). Before, `wait_reason` was cleared when the job
+  started, so an ended job's record, the job log and `slot usage` could not say why it had
+  waited (such as several seconds under the CPU limit while slots were free). Every job now
+  carries `waits`: one entry per kind of reason (`host busy` for the CPU limit, `disk`,
+  `memory`, `target directory`, `share`) with the milliseconds it held in all and its last full
+  text, in `/api/state` (queued, running and ended jobs), `/api/events` and `jobs.jsonl`. A job
+  cancelled while held keeps the hold too, and a queued job's history goes with it across a
+  reload. `slot usage` prints a second table, `wait s by reason`, when something besides slots
+  held a job: the queue wait of all jobs and of each group split by reason, with `slots` for the
+  rest, so the split adds up to the wait; `--json` and `GET /api/usage` have it per row as
+  `wait_by_reason_s`.
 - `slot --fetch <dir>` replaces what an earlier fetch left in the checkout. rsync refused a local
   directory that is not empty where the node has a file or a link (`cannot delete non-empty
   directory`, exit 23), so a fetched `run/` whose `run/latest` had turned from a directory into a
