@@ -18,6 +18,11 @@
   and then reads nothing. The sync line says `, 3 of 41200 files read (the others unchanged
   since the last sync)`. A server's `slot shell` now admits the dry run's `--log-format=%i`; a
   server that predates it refuses the dry run, and every file goes by content as before.
+- A job that waits for a node whose daemon drains is shown as `waiting: node draining` in `slot
+  status`, `/api/state` and the live view of the workstation, and as `queued on <host>` again
+  each time it is sent. The node is listed as `Draining` in `slot nodes list` and the live view of
+  its endpoint, not `Ready`, and is handed no job: a draining daemon now says so in its own node
+  row, and the endpoint keeps that state from its answer.
 
 ## 0.47.0 — 2026-12-02
 

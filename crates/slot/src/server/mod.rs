@@ -5219,7 +5219,11 @@ fn local_node(f: &LocalFacts<'_>) -> Node {
         node_id: LOCAL_NODE.to_string(),
         cluster_id: f.cluster.to_string(),
         kind: NodeKind::Local,
-        state: NodeState::Ready,
+        state: if f.draining {
+            NodeState::Draining
+        } else {
+            NodeState::Ready
+        },
         cpus: f.cpus,
         slots: f.slots,
         slots_in_use: running().map(|j| j.tokens).sum::<u32>().min(f.slots),

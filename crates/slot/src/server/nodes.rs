@@ -2,7 +2,8 @@
 //! the read-only `state` step of `slot shell` and shows the node's row and
 //! its jobs beside its own (`GET /api/nodes`, `GET /api/state`, job events).
 //!
-//! A node is Joining until its first answer, Ready while it answers, and
+//! A node is Joining until its first answer, Ready while it answers (Draining
+//! while its answer says its daemon drains: it is handed no job), and
 //! Gone with reason Lost after three missed polls in a row; an answer
 //! after that makes it Ready again. A poll that fails or takes longer than
 //! 4 s is a miss; the node keeps the last row it sent. The first miss and
@@ -385,7 +386,10 @@ impl Remotes {
                     row.slot_version = a.slot_version;
                 }
                 configure(&mut row, &e.conf, cluster);
-                row.state = NodeState::Ready;
+                // A daemon that drains says so; any other answer is Ready.
+                if row.state != NodeState::Draining {
+                    row.state = NodeState::Ready;
+                }
                 if row.slots_in_use > row.slots {
                     eprintln!(
                         "slot: node {}: {} slots in use of {}; not taken",

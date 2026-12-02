@@ -1601,11 +1601,13 @@ fn send_waiting(
             let _ = err.flush();
         }
         again = true;
+        waiting(true);
         // A conversation that sent nothing installed no signal thread.
         handle_signals();
         if let Some(sig) = pause(w.poll.min(left)) {
             return Ok(Ended::Signalled(sig));
         }
+        waiting(false);
     }
 }
 
