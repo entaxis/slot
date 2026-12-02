@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.47.0 — 2026-12-02
+
 - A large deletion in a tree whose other job runs on a build node no longer stops every new job
   of that tree with `rsync: Argument list too long`. The sync beside a running job named each
   path to delete on the node as one rsync argument (`--filter=R /<path>`); with 43,122 deleted
@@ -28,6 +30,11 @@
   while the file is still coming. The stall watch read the bytes of the rsync process alone; when
   rsync receives, its forked receiver and its ssh move the bytes and rsync itself waits. It now
   counts every process below rsync too, for a sync, a fetch and the return sync alike.
+- `slot shell` refuses a git dependency copy whose cargo home is a link that cannot be resolved
+  ("cargo home `…` cannot be resolved"), where it admitted the copy and rsync then failed. rsync
+  is handed the resolved entry, so it does not resolve the link a second time after the check.
+  A cargo git database that is not `<cargo home>/git/db` is refused, not checked from a guessed
+  cargo home.
 
 ## 0.46.0 — 2026-12-02
 
@@ -39,11 +46,6 @@
   database when the cargo home was a link ("`<home>/.cargo` is a symbolic link", then "git
   dependencies not copied"). It now resolves the cargo home once and refuses a link only below
   it: at the entry, the database or `git/`.
-- `slot shell` refuses a git dependency copy whose cargo home is a link that cannot be resolved
-  ("cargo home `…` cannot be resolved"), where it admitted the copy and rsync then failed. rsync
-  is handed the resolved entry, so it does not resolve the link a second time after the check.
-  A cargo git database that is not `<cargo home>/git/db` is refused, not checked from a guessed
-  cargo home.
 - `slot min-free-disk [GB|default] [--light GB|default]` changes the disk floors on the running
   daemon, without a reload or a restart: the build floor replaces `--min-free-disk`, `--light`
   replaces `--min-free-disk-light`, 0 turns the hold off, `default` forgets them. Without

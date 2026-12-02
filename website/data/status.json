@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
   "asOf": "2026-12-02",
-  "source": "CHANGELOG.md 0.1.0 to 0.46.0 and docs/design.md sections 10 to 26",
+  "source": "CHANGELOG.md 0.1.0 to 0.47.0 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -196,7 +196,7 @@
       "area": "Remote",
       "label": "Fetch artifacts back",
       "status": "shipped",
-      "detail": "slot --fetch PATH copies named build outputs from the server into the checkout after the job exits 0 (0.8.0).",
+      "detail": "slot --fetch PATH copies named build outputs from the server into the checkout after the job exits 0 (0.8.0); a large file over a slow link is not taken for a stall (0.47.0).",
       "href": "/docs/remote-builds#fetch-build-output-back"
     },
     {
@@ -266,7 +266,7 @@
       "area": "Agents",
       "label": "Claude Code plugin",
       "status": "shipped",
-      "detail": "A PreToolUse hook refuses builds outside the pool, also behind shell keywords, timeout and env options and eval (0.19.1); the slot-warden agent lists sessions that bypass it (0.4.0).",
+      "detail": "A PreToolUse hook refuses builds outside the pool, also behind shell keywords, timeout and env options and eval (0.19.1), cargo run and a build tool named by its path (0.47.0); the slot-warden agent lists sessions that bypass it (0.4.0).",
       "href": "/docs/claude-code-plugin"
     },
     {
