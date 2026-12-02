@@ -141,6 +141,9 @@ pub struct Settings {
     /// `SLOT_RETURN_SYNC`, and `SLOT_SHIM_PID` of a host wrapper: whether a
     /// remote job's changes to its tree come back ([`return_sync::wanted`]).
     pub return_sync: bool,
+    /// `--root`: roots of the job's workspace beside the repository of the
+    /// working directory, as named (`crate::roots`).
+    pub roots: Vec<PathBuf>,
 }
 
 /// Names how long a job sent to a server waits for the server's daemon.
@@ -288,6 +291,7 @@ impl Settings {
                 var(return_sync::ENV).as_deref(),
                 var(return_sync::WRAPPER_ENV).as_deref(),
             ),
+            roots: Vec::new(),
         }
     }
 }
@@ -304,7 +308,19 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
         repo,
         checkout,
     } = checkout_info(&cwd);
+    // The roots named with `--root`: one that is not there ends the call.
+    let named = match crate::roots::named(&cwd, &s.roots) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("slot: {e}");
+            return 2;
+        }
+    };
     let mut req = new_request(argv, s, repo, checkout);
+    req.roots = named
+        .iter()
+        .map(|r| r.to_string_lossy().into_owned())
+        .collect();
     // The never-sync list holds whatever `SLOT_HOST` says: its reason also
     // keeps the daemon from handing the job to a node. So does a git
     // dependency of the checkout on a deny list, and, when the host has an
@@ -317,25 +333,28 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
     })
     .or_else(|| crate::git_deps::of_job(top.as_deref(), &cwd))
     .or_else(|| crate::allow_origins::of_job(top.as_deref(), &cwd));
-    // The sibling trees `.slot.toml` declares pass the same rules: one that
-    // is refused keeps the job here; one that is missing ends a remote job
-    // (`remote`), and a local one names it so no node takes it.
-    let declared = match (&never, top.as_deref()) {
-        (None, Some(top)) => crate::extra_trees::check(
-            top,
+    // The other roots of the workspace pass the same rules: one that is
+    // refused keeps the job here; one `.slot.toml` names that is missing
+    // ends a remote job (`remote`), and a local one names it so no node
+    // takes it.
+    let declared = match &never {
+        None => crate::roots::check(
+            top.as_deref(),
+            top.as_deref().unwrap_or(&cwd),
+            &named,
             same_path_root().as_deref(),
             &node_vars(argv, s),
             std::env::var_os("HOME").map(PathBuf::from).as_deref(),
         ),
-        _ => Ok(Vec::new()),
+        Some(_) => Ok(Vec::new()),
     };
     let never = never.or_else(|| match &declared {
-        Err(crate::extra_trees::Problem::Refused(why)) => Some(why.clone()),
+        Err(crate::roots::Problem::Refused(why)) => Some(why.clone()),
         _ => None,
     });
     if let Some(reason) = &never {
         req.local_reason.clone_from(reason);
-    } else if let Err(crate::extra_trees::Problem::Missing(why)) = &declared
+    } else if let Err(crate::roots::Problem::Missing(why)) = &declared
         && req.local_reason.is_empty()
     {
         req.local_reason.clone_from(why);
@@ -392,33 +411,39 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
             (go, None)
         };
         let mut go_before = None;
-        // The tree on the node before the job, and what the sync sent: the
-        // return sync compares both with what the job left.
-        let mut back_before = None;
-        let mut sent_files = return_sync::Sent::default();
+        // Each root of the workspace: what its sync sent, and the root on
+        // the node before the job. The return sync compares both with what
+        // the job left.
+        let mut back_before = Vec::new();
+        let mut sent_files: Vec<(PathBuf, return_sync::Sent)> = Vec::new();
         // The tree is synced once; the request is sent until the server's
         // daemon answers, each time with a collector of its own.
         let mut collector = None;
         // While this job runs on the node, from its start frame to the end
-        // of what comes back, a sync of the same tree by another job deletes
-        // there only what is gone here. Not while the job waits for a daemon
-        // that does not answer or is queued there, nor when it runs here.
-        let mut tree_job: Option<sync::TreeJob> = None;
-        let register = || {
-            top.as_deref()
-                .zip(sync::tree_jobs_dir())
-                .and_then(|(top, dir)| sync::TreeJob::register(&dir, top))
+        // of what comes back, a sync of one of its roots by another job
+        // deletes there only what is gone here. Not while the job waits for
+        // a daemon that does not answer or is queued there, nor when it runs
+        // here.
+        let mut tree_jobs: Option<Vec<sync::TreeJob>> = None;
+        let register = |roots: &[(PathBuf, return_sync::Sent)]| {
+            let dir = sync::tree_jobs_dir();
+            roots
+                .iter()
+                .filter_map(|(root, _)| sync::TreeJob::register(dir.as_deref()?, root))
+                .collect::<Vec<_>>()
         };
         let sent = remote(host, top.as_deref(), &cwd, &declared, &mut req, s).and_then(|files| {
             sent_files = files;
-            if let Some(top) = top.as_deref().filter(|_| s.return_sync && !s.warm) {
-                let tree = mirror_path(top, &req, s);
-                let node = artifacts::Source {
-                    host,
-                    ssh: &s.ssh,
-                    target: &tree,
-                };
-                back_before = Some(return_sync::list(&node, &s.sync));
+            if s.return_sync && !s.warm {
+                for (root, _) in &sent_files {
+                    let tree = mirror_path(root, &req, s);
+                    let node = artifacts::Source {
+                        host,
+                        ssh: &s.ssh,
+                        target: &tree,
+                    };
+                    back_before.push(return_sync::list(&node, &s.sync));
+                }
             }
             // After the sync, which may delete below the path, and before
             // the job: what the path holds on the node without this job.
@@ -439,8 +464,8 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
                     collector = plan.as_ref().map(|p| artifacts::Collector::new(p.strip));
                     // Registered at the start frame: the job then runs there.
                     talk_with(c, &req, collector.as_mut(), &mut || {
-                        if tree_job.is_none() {
-                            tree_job = register();
+                        if tree_jobs.is_none() {
+                            tree_jobs = Some(register(&sent_files));
                         }
                     })
                 },
@@ -475,19 +500,19 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
                     };
                     code = go_back(&src, top, s, g, before);
                 }
-                // A job that exits 3 may not have run: its tree is left as it is.
-                if let (Some(before), Some(top)) = (&back_before, top.as_deref())
-                    && ran
-                    && job_code != crate::server::spill::INFRA_EXIT
-                {
+                // A job that exits 3 may not have run: its roots are left as
+                // they are.
+                if !back_before.is_empty() && ran && job_code != crate::server::spill::INFRA_EXIT {
                     came_back = true;
-                    let tree = mirror_path(top, &req, s);
-                    let node = artifacts::Source {
-                        host,
-                        ssh: &s.ssh,
-                        target: &tree,
-                    };
-                    return_sync::back(&node, top, before, &sent_files, &s.sync);
+                    for ((root, sent), before) in sent_files.iter().zip(&back_before) {
+                        let tree = mirror_path(root, &req, s);
+                        let node = artifacts::Source {
+                            host,
+                            ssh: &s.ssh,
+                            target: &tree,
+                        };
+                        return_sync::back(&node, root, before, sent, &s.sync);
+                    }
                 }
                 let skipped = skipped
                     .as_ref()
@@ -513,7 +538,7 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
             Err(e) => format!("{e:#}"),
         };
         // The job did not run on the node: it names no tree there.
-        drop(tree_job);
+        drop(tree_jobs);
         // A job the daemon handed to a node goes back to the daemon's queue.
         if std::env::var_os(crate::server::spill::SPILLED_ENV).is_some_and(|v| !v.is_empty()) {
             eprintln!("slot: remote build on {host} did not start ({why})");
@@ -1310,30 +1335,24 @@ fn local(socket: &Path) -> Result<Conn> {
     })
 }
 
-/// Syncs what a same-path job needs beside its tree at `top`: the sibling
-/// trees `.slot.toml` declares (`trees`; a failed sync is the caller's
-/// error, as the job's own tree's is), the git directories of the tree and
-/// of each sibling (a failed sync is reported, and the job runs without
-/// them), and the working directory when the tree's sync left it out (a
-/// failed sync is the caller's error: the job could not start there).
+/// Syncs what a same-path job needs beside the roots of its workspace,
+/// whose first is the tree at `top` and the rest `others`: the git
+/// directories of every root (a failed sync is reported, and the job runs
+/// without them), and the working directory when the tree's sync left it
+/// out (a failed sync is the caller's error: the job could not start
+/// there).
 fn same_path_extras(
     top: &Path,
     cwd: &Path,
     excludes: &[&str],
-    trees: &[PathBuf],
+    others: &[PathBuf],
     r: &sync::Remote<'_>,
     s: &Settings,
 ) -> Result<()> {
     use same_path::{Extra, Kind};
     let mut git_dirs = same_path::git_dirs(top);
-    for tree in trees {
-        let e = Extra {
-            path: tree.clone(),
-            kind: Kind::Tree,
-        };
-        sync::sync_extra(&e, r, &s.sync, sync::Delete::All)
-            .with_context(|| format!("sync of the declared tree {}", tree.display()))?;
-        for g in same_path::git_dirs(tree) {
+    for root in others {
+        for g in same_path::git_dirs(root) {
             if !git_dirs.contains(&g) {
                 git_dirs.push(g);
             }
@@ -1357,27 +1376,26 @@ fn same_path_extras(
     Ok(())
 }
 
-/// Syncs the tree at `top` to `host`, with the sibling trees `.slot.toml`
-/// declares (`declared`, checked by [`crate::extra_trees::check`]), and
-/// makes `req` the request of a job that runs in it there; the files the
-/// sync sent. The connection is the caller's ([`proxy`]).
+/// Syncs the roots of the job's workspace to `host`: the tree at `top`
+/// first, then the others (`others`, checked by [`crate::roots::check`]),
+/// each by the same sync ([`sync::sync`]), and makes `req` the request of a
+/// job that runs in the first there; each root with the files its sync
+/// sent, the first first. The connection is the caller's ([`proxy`]).
 fn remote(
     host: &str,
     top: Option<&Path>,
     cwd: &Path,
-    declared: &Result<Vec<PathBuf>, crate::extra_trees::Problem>,
+    others: &Result<Vec<PathBuf>, crate::roots::Problem>,
     req: &mut Request,
     s: &Settings,
-) -> Result<return_sync::Sent> {
+) -> Result<Vec<(PathBuf, return_sync::Sent)>> {
     let top = top.ok_or_else(|| anyhow!("remote mode needs a git repository"))?;
     if let Some(why) = same_path::tree_refusal(top, same_path_root().as_deref()) {
         return Err(anyhow!(why));
     }
-    let extra = match declared {
-        Ok(trees) => trees.as_slice(),
-        Err(
-            crate::extra_trees::Problem::Missing(why) | crate::extra_trees::Problem::Refused(why),
-        ) => {
+    let extra = match others {
+        Ok(roots) => roots.as_slice(),
+        Err(crate::roots::Problem::Missing(why) | crate::roots::Problem::Refused(why)) => {
             return Err(anyhow!("{why}"));
         }
     };
@@ -1385,8 +1403,8 @@ fn remote(
     let same_path = keeps_path(s, top);
     if !same_path && !extra.is_empty() {
         return Err(anyhow!(
-            "{} declares trees, which keep their paths only in same-path mode ({}=1); nothing is synced",
-            repo_config::FILE,
+            "the job's workspace has {} roots, which keep their paths only in same-path mode ({}=1); nothing is synced",
+            extra.len() + 1,
             crate::server::spill::SAME_PATH_ENV
         ));
     }
@@ -1414,6 +1432,23 @@ fn remote(
         jobs.as_deref(),
     )?;
     eprintln!("{}", synced.line(host));
+    let mut bytes = synced.bytes;
+    let mut sent = vec![(top.to_path_buf(), synced.sent)];
+    // Every other root goes by the same sync, to its own path.
+    for root in extra {
+        let synced = sync::sync(
+            root,
+            &workspace_id(root),
+            tc.sync_excludes(),
+            &target,
+            &s.sync,
+            jobs.as_deref(),
+        )
+        .with_context(|| format!("sync of the root {}", root.display()))?;
+        eprintln!("{} (root {})", synced.line(host), root.display());
+        bytes = bytes.zip(synced.bytes).map(|(a, b)| a + b);
+        sent.push((root.clone(), synced.sent));
+    }
     // Where the job builds, for the record, eviction and the products; and
     // whether cargo finds that directory by itself, so the server need not
     // export it.
@@ -1437,26 +1472,30 @@ fn remote(
         .map(|t| t.dir.to_string_lossy().into_owned())
         .unwrap_or_default();
     req.sync_ms = Some(millis(t0.elapsed()));
-    req.sync_bytes = synced.bytes;
-    // The git dependencies the lock files name, from this machine's cargo
-    // git database: the node may have no way to their sources. The lists
-    // are read again: what is copied is checked as it is copied.
+    req.sync_bytes = bytes;
+    // The git dependencies the lock files of every root name, from this
+    // machine's cargo git database: the node may have no way to their
+    // sources. The lists are read again: what is copied is checked as it
+    // is copied.
     let lists = crate::git_deps::lists()
         .map_err(|e| anyhow!("{}list unreadable ({e})", crate::git_deps::REASON_PREFIX))?;
-    match crate::git_deps::carry(top, cwd, &req.argv, &lists, &target, &s.sync) {
-        Ok(Some(line)) => eprintln!("{line}"),
-        Ok(None) => {}
-        Err(crate::git_deps::CarryError::Skip(e)) => {
-            eprintln!("slot: git dependencies not copied to {host}: {e}");
+    let roots = std::iter::once((top, cwd)).chain(extra.iter().map(|r| (r.as_path(), r.as_path())));
+    for (root, dir) in roots {
+        match crate::git_deps::carry(root, dir, &req.argv, &lists, &target, &s.sync) {
+            Ok(Some(line)) => eprintln!("{line}"),
+            Ok(None) => {}
+            Err(crate::git_deps::CarryError::Skip(e)) => {
+                eprintln!("slot: git dependencies not copied to {host}: {e}");
+            }
+            Err(crate::git_deps::CarryError::Refuse(e)) => return Err(anyhow!("{e}")),
         }
-        Err(crate::git_deps::CarryError::Refuse(e)) => return Err(anyhow!("{e}")),
     }
-    let (sent, held) = toolchain::remote_env(
+    let (vars, held) = toolchain::remote_env(
         std::env::vars(),
         |k| tc.client_env(k),
         |k| s.extra_env.contains(k),
     );
-    req.env.extend(sent);
+    req.env.extend(vars);
     if !held.is_empty() {
         eprintln!(
             "slot: not sent to {host}, the names look like a credential: {}",
@@ -1471,7 +1510,7 @@ fn remote(
         target_dir,
         target_default,
     });
-    Ok(synced.sent)
+    Ok(sent)
 }
 
 /// Whole milliseconds of `d`.
