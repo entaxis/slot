@@ -813,10 +813,11 @@ pub struct PriorityListArgs {
 /// `slot cancel` arguments.
 #[derive(Debug, Clone, Args)]
 pub struct CancelArgs {
-    /// Job id, as `slot status` shows it (`#12` or `12`); a node's job with
-    /// `--node`. Without an id, `--tree` or `--session`: list the queued and
-    /// running jobs, here and on the nodes, each with the call that cancels
-    /// it.
+    /// Job id, as `slot status` shows it (`#12` or `12`): a job here, or,
+    /// when none here has the id, the node's job shown as `#7089 on <node>`;
+    /// with `--node`, that node's job. Without an id, `--tree` or
+    /// `--session`: list the queued and running jobs, here and on the nodes,
+    /// each with the call that cancels it.
     #[arg(value_parser = parse_job_id)]
     pub id: Option<i64>,
     /// The build node that runs the job: the id is the one that node gave
