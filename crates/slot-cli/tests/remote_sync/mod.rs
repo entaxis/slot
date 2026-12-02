@@ -692,6 +692,80 @@ fn a_remote_cargo_test_no_run_leaves_the_test_binary() {
     eprintln!("took {:?}", t0.elapsed());
 }
 
+/// Every regular file below `dir`, relative to it, with its size.
+fn files_with_sizes(dir: &Path) -> Vec<(String, u64)> {
+    fn walk(top: &Path, dir: &Path, out: &mut Vec<(String, u64)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.filter_map(Result::ok) {
+            let p = e.path();
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            if m.is_dir() {
+                walk(top, &p, out);
+            } else {
+                let rel = p.strip_prefix(top).unwrap().to_string_lossy().into_owned();
+                out.push((rel, m.len()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// A remote `cargo test` ran its tests on the node: the local target
+/// directory keeps its files and size, and `--fetch target/debug/tiny`
+/// brings that one file and nothing else.
+#[test]
+fn a_remote_cargo_test_leaves_the_local_target_dir_as_it_was() {
+    let t0 = Instant::now();
+    let d = Daemon::start();
+    let t = tempfile::tempdir().unwrap();
+    let repo = tiny_crate(t.path(), "");
+    let ssh = forced_ssh(t.path(), &d, "");
+    let cargo = logging_cargo(t.path());
+    let cargo = cargo.to_str().unwrap();
+    let target = repo.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("mine.txt"), "mine\n").unwrap();
+    let before = files_with_sizes(&target);
+    let out = remote_cargo(&d, &ssh, &repo, &[cargo, "test"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let so = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        so.contains("test adds ... ok"),
+        "the test ran there: {so}{err}"
+    );
+    assert_eq!(
+        hashed_binaries(&node_target(&d).join("debug/deps"), "it").len(),
+        1,
+        "the test binary is on the node: {err}"
+    );
+    assert_eq!(files_with_sizes(&target), before, "{err}");
+    assert!(!err.contains("slot: fetched"), "{err}");
+    let out = remote_cargo(
+        &d,
+        &ssh,
+        &repo,
+        &["--fetch", "target/debug/tiny", cargo, "test"],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let node = std::fs::metadata(node_target(&d).join("debug/tiny")).unwrap();
+    let mut want = before.clone();
+    want.push(("debug/tiny".into(), node.len()));
+    want.sort();
+    assert_eq!(files_with_sizes(&target), want, "{err}");
+    assert!(
+        err.lines().any(|l| l == "slot: fetched target/debug/tiny"),
+        "{err}"
+    );
+    eprintln!("took {:?}", t0.elapsed());
+}
+
 /// Executables in `deps` whose name starts with `<stem>-`, without the
 /// sibling files that have an extension.
 fn hashed_binaries(deps: &Path, stem: &str) -> Vec<String> {
@@ -706,7 +780,7 @@ fn hashed_binaries(deps: &Path, stem: &str) -> Vec<String> {
 }
 
 #[test]
-fn two_remote_test_runs_of_a_rebuilt_target_leave_one_test_binary_here() {
+fn two_remote_test_builds_of_a_rebuilt_target_leave_one_test_binary_here() {
     let t0 = Instant::now();
     let d = Daemon::start();
     let t = tempfile::tempdir().unwrap();
@@ -714,7 +788,7 @@ fn two_remote_test_runs_of_a_rebuilt_target_leave_one_test_binary_here() {
     let ssh = forced_ssh(t.path(), &d, "");
     let cargo = logging_cargo(t.path());
     let cargo = cargo.to_str().unwrap();
-    let out = remote_cargo(&d, &ssh, &repo, &[cargo, "test"]);
+    let out = remote_cargo(&d, &ssh, &repo, &[cargo, "test", "--no-run"]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{err}");
     let deps = repo.join("target/debug/deps");
@@ -726,7 +800,7 @@ fn two_remote_test_runs_of_a_rebuilt_target_leave_one_test_binary_here() {
         let s = std::fs::read_to_string(&p).unwrap();
         std::fs::write(&p, s.replace("0.1.0", "0.1.1")).unwrap();
     }
-    let out = remote_cargo(&d, &ssh, &repo, &[cargo, "test"]);
+    let out = remote_cargo(&d, &ssh, &repo, &[cargo, "test", "--no-run"]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{err}");
     let node = hashed_binaries(&node_target(&d).join("debug/deps"), "it");
