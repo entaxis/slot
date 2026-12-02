@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
-  "asOf": "2026-11-27",
-  "source": "CHANGELOG.md 0.1.0 to 0.45.0 and docs/design.md sections 10 to 26",
+  "asOf": "2026-12-02",
+  "source": "CHANGELOG.md 0.1.0 to 0.46.0 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -42,7 +42,7 @@
       "area": "Pool",
       "label": "Waits for disk and memory",
       "status": "shipped",
-      "detail": "A job queues while its filesystem has under 25 GB free or available memory is below its expected peak (0.5.0).",
+      "detail": "A job queues while its filesystem has under 25 GB free or available memory is below its expected peak (0.5.0); slot min-free-disk changes the floor on the running daemon (0.46.0).",
       "href": "/docs/how-it-works#waiting-for-disk-and-memory"
     },
     {
