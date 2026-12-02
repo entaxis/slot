@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.48.0 — 2026-12-02
+
+- A job's workspace is one root or several, and every root is synced alike. `slot --root <path>`
+  (repeatable, relative to the working directory) names a root beside the repository of the
+  working directory, such as a worktree of another repository the build reads; `.slot.toml`
+  `roots` names the roots every job of a repository has (`trees`, its older name, is still read).
+  On a build node each root is synced to its own path by the same sync as the job's own tree:
+  the same filters and bounds, the same rule while another job runs in it (only what is gone
+  here is deleted there; before, a declared tree was always synced with a full delete and under
+  a lock of its own, so a parallel job of that tree lost its files on the node), the same return
+  sync, and the git dependencies of its lock files. Each prints its own `synced to` line ending
+  in `(root <path>)`. A root that another root holds is synced once, with that one. A `--root`
+  that does not exist ends the call with exit 2; a job the daemon hands to a node takes the
+  `--root` paths with it. `slot status` shows a job's other roots as `roots: …` (was `trees:`).
+  The `slot:building` skill says to name another repository as a root and never to mirror one
+  repository into another to make slot sync it.
 - A remote job no longer fails to start when another job of the same tree writes or deletes a
   file while the sync reads the tree (#175). rsync ended with 24 (`file has vanished`) or 23 (a
   file changed while it was read), in the listing before the sync or in the sync, and slot took
