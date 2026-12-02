@@ -695,6 +695,37 @@ fn client_disconnect_kills_job_and_returns_token() {
     wait_for("the slot to come back", || f.server.pool().free() == 1);
 }
 
+/// A queued job whose client leaves is off the list at once, with its
+/// place in the queue: the next job takes the slot, and the left one never
+/// starts.
+#[test]
+fn a_queued_job_whose_client_leaves_is_dropped_at_once() {
+    let f = start(1);
+    let marker = f.root.join("pid");
+    let running = send(
+        &f.socket,
+        sh(
+            &f.root,
+            &format!("echo $$ > {}; sleep 30", marker.display()),
+        ),
+    );
+    pid_in(&marker);
+    let started = f.root.join("left-started");
+    let (left, id) = submit(&f, sh(&f.root, &format!("touch {}", started.display())));
+    assert_eq!(state_of(&f, id), JobState::Queued);
+    drop(left);
+    wait_for("the left job to leave the list", || {
+        active_job(&f, id).is_none()
+    });
+    assert_eq!(done_job(&f, id).state, JobState::Cancelled);
+    assert_eq!(f.server.pool().waiting(), 0, "it still waits for slots");
+    let r = cancel(&f, id);
+    assert!(r.info.contains("not queued or running"), "{r:?}");
+    drop(running);
+    wait_for("the slot to come back", || f.server.pool().free() == 1);
+    assert!(!started.exists(), "the left job started");
+}
+
 /// The process id a job wrote to `marker`, polled for up to [`WAIT`].
 fn pid_in(marker: &Path) -> i32 {
     let read = || {
