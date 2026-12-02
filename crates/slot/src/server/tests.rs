@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -697,6 +698,166 @@ fn two_gpu_jobs_on_one_host_run_one_after_the_other() {
         "{:?}",
         jb.waits
     );
+}
+
+/// Three jobs need the one GPU: the first runs, the second and the third
+/// queue in that order. With the first gone the line gives the device to
+/// the second, whichever of them looks first; when the first ends the
+/// second starts and the third waits on until the second ended (#193).
+#[test]
+fn gpu_jobs_get_the_device_in_the_order_they_queued() {
+    let devices = crate::devices::parse("gpu").unwrap();
+    let f = start_cfg(4, |c| c.devices = devices.clone());
+    let gpu = vec!["gpu".to_string()];
+    let (first, a) = submit(&f, gpu_job(&f, "while [ ! -e go ]; do sleep 0.02; done"));
+    wait_for("the first GPU job to run", || {
+        state_of(&f, a) == JobState::Running
+    });
+    let (second, b) = submit(
+        &f,
+        gpu_job(
+            &f,
+            "while [ ! -e go2 ]; do sleep 0.02; done; echo second >> order",
+        ),
+    );
+    wait_for_jobs(&f, "the second GPU job to wait for the device", || {
+        reason_of(&f, b) == format!("device gpu: in use by job {a}")
+    });
+    let (third, c) = submit(&f, gpu_job(&f, "echo third >> order"));
+    wait_for_jobs(&f, "the third GPU job to wait for the device", || {
+        reason_of(&f, c) == format!("device gpu: in use by job {a}")
+    });
+    {
+        let g = f.server.inner.lock().unwrap();
+        let line: Vec<DeviceSeat<'_>> = device_seats(&g.active).filter(|s| s.id != a).collect();
+        assert_eq!(
+            device_verdict(line.clone(), &devices, (Priority::Normal, b), &gpu),
+            None,
+            "{line:?}"
+        );
+        assert_eq!(
+            device_verdict(line.clone(), &devices, (Priority::Normal, c), &gpu),
+            Some(format!("device gpu: goes to job {b} first")),
+            "{line:?}"
+        );
+    }
+    std::fs::write(f.root.join("go"), "").unwrap();
+    assert_eq!(collect(first).code, 0);
+    wait_for_jobs(&f, "the second GPU job to run", || {
+        state_of(&f, b) == JobState::Running
+    });
+    wait_for_jobs(&f, "the third GPU job to wait for the second", || {
+        reason_of(&f, c) == format!("device gpu: in use by job {b}")
+    });
+    assert_eq!(state_of(&f, c), JobState::Queued);
+    std::fs::write(f.root.join("go2"), "").unwrap();
+    assert_eq!(collect(second).code, 0);
+    assert_eq!(collect(third).code, 0);
+    assert_eq!(order(&f), ["second", "third"]);
+}
+
+/// Where a job of [`device_line_orders`] stands: looking at its devices
+/// ([`Server::device_ready`]), past that look and about to claim its start,
+/// holding them, or ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum At {
+    Waits,
+    Passed,
+    Holds,
+    Ended,
+}
+
+/// Every interleaving of the steps of the jobs `jobs` (id, level, where it
+/// starts) that need one device of `units` units: each waiting job looks
+/// ([`device_verdict`]) and passes or waits on, each passed job claims
+/// under the same verdict or goes back to look, each holder ends. Returns
+/// the orders in which the waiting jobs claimed, one per end state. Panics
+/// when more jobs hold the device than it has units, or when a state is
+/// reached from which no step moves and a job has not ended (a job that
+/// waits forever).
+fn device_line_orders(jobs: &[(i64, Priority, At)], units: u32) -> BTreeSet<Vec<i64>> {
+    let have = crate::devices::parse(&format!("gpu={units}")).unwrap();
+    let gpu = vec!["gpu".to_string()];
+    let seats = |at: &[At]| -> Vec<DeviceSeat<'_>> {
+        jobs.iter()
+            .zip(at)
+            .filter(|(_, a)| **a != At::Ended)
+            .map(|((id, priority, _), a)| DeviceSeat {
+                id: *id,
+                priority: *priority,
+                needs: &gpu,
+                holds: *a == At::Holds,
+                waits: matches!(a, At::Waits | At::Passed),
+            })
+            .collect()
+    };
+    let start: (Vec<At>, Vec<i64>) = (jobs.iter().map(|j| j.2).collect(), Vec::new());
+    let mut seen = HashSet::from([start.clone()]);
+    let mut todo = vec![start];
+    let mut orders = BTreeSet::new();
+    while let Some((at, claimed)) = todo.pop() {
+        let holders = at.iter().filter(|a| **a == At::Holds).count();
+        assert!(holders <= units as usize, "{holders} hold {units}: {at:?}");
+        let mut next = Vec::new();
+        for (i, (id, priority, _)) in jobs.iter().enumerate() {
+            let free = || device_verdict(seats(&at), &have, (*priority, *id), &gpu).is_none();
+            let (to, claims) = match at[i] {
+                At::Holds => (At::Ended, false),
+                At::Waits if free() => (At::Passed, false),
+                At::Passed if free() => (At::Holds, true),
+                At::Passed => (At::Waits, false),
+                At::Waits | At::Ended => continue,
+            };
+            let mut s = (at.clone(), claimed.clone());
+            s.0[i] = to;
+            if claims {
+                s.1.push(*id);
+            }
+            next.push(s);
+        }
+        if next.is_empty() {
+            assert!(
+                at.iter().all(|a| *a == At::Ended),
+                "a job waits forever: {at:?}, claimed {claimed:?}"
+            );
+            orders.insert(claimed);
+        }
+        for s in next {
+            if seen.insert(s.clone()) {
+                todo.push(s);
+            }
+        }
+    }
+    orders
+}
+
+/// The acceptance of #193 on every interleaving of the jobs' looks: job 1
+/// holds the one GPU, jobs 2 and 3 queued in that order; job 2 claims it
+/// before job 3, and no job waits forever. A job on a higher level is
+/// served first; with two units the line keeps its order too.
+#[test]
+fn the_device_goes_in_queue_order_on_every_interleaving() {
+    use Priority::{High, Normal};
+    let line = |v: &[i64]| BTreeSet::from([v.to_vec()]);
+    let queued = [
+        (1, Normal, At::Holds),
+        (2, Normal, At::Waits),
+        (3, Normal, At::Waits),
+    ];
+    assert_eq!(device_line_orders(&queued, 1), line(&[2, 3]));
+    let high = [
+        (1, Normal, At::Holds),
+        (2, Normal, At::Waits),
+        (3, High, At::Waits),
+    ];
+    assert_eq!(device_line_orders(&high, 1), line(&[3, 2]));
+    let two = [
+        (1, Normal, At::Holds),
+        (2, Normal, At::Waits),
+        (3, Normal, At::Waits),
+        (4, Normal, At::Waits),
+    ];
+    assert_eq!(device_line_orders(&two, 2), line(&[2, 3, 4]));
 }
 
 /// A job that needs a device neither this host nor a node has is refused

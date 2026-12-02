@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Jobs that wait for a device get it in the order of the queue (#193). Each waiting job looked
+  at the device on its own, and the first to look after a unit came free took it: with three
+  jobs that need the one GPU, the third could start before the second (a counterexample of the
+  model checker on the device-placement contract). A job now stands in the device's line from
+  its first look until it claims its start, and a free unit goes to the job of the line served
+  first, by level and then age, as slots do; the others wait with `waiting: device gpu: goes
+  to job N first`. A test walks every interleaving of the jobs' looks and claims.
 - A remote `cargo test` or `cargo bench` leaves the local target directory as it was (#190).
   The client copied every test binary of the workspace back after a test run, and with cargo
   1.100 each one lands in a build-unit directory of its own (`<profile>/build/<pkg>/<hash>/`),
