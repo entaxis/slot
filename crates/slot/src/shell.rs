@@ -38,6 +38,8 @@
 //!   `r` and `t` and the long options `--server` and `--mkpath`. Every
 //!   other one is refused, `-a` (which keeps links and special files) and
 //!   `--copy-dest` among them, and so is an entry that is a symbolic link.
+//!   The cargo home may be a link; it is resolved once, a link that cannot
+//!   be resolved is refused, and rsync is handed the resolved entry.
 //!
 //! With `--same-path-root DIR`, a sync, a fetch and the sibling step may
 //! also name an absolute path below DIR: a tree mirrored at the client's own
@@ -565,6 +567,9 @@ fn rsync(args: &[String], home: &Path, roots: &Roots<'_>) -> Result<Vec<String>,
     }
     let target = absolute(home, &cache_root.join("target").to_string_lossy())?;
     let git_db = absolute(home, &roots.cargo_git_db.to_string_lossy())?;
+    // The resolved entry of a database copy: rsync is handed it in place
+    // of the path the client named, so it does not resolve a link again.
+    let mut resolved = None;
     for path in paths {
         let p = absolute(home, path)?;
         let under = |root: &Path| p.starts_with(root) && p != root;
@@ -576,7 +581,12 @@ fn rsync(args: &[String], home: &Path, roots: &Roots<'_>) -> Result<Vec<String>,
                 .and_then(|n| n.to_str())
                 .is_some_and(crate::git_deps::valid_entry);
         if db_entry {
-            db_copy(&p, &shorts, &longs)?;
+            let entry = db_copy(&p, &git_db, &shorts, &longs)?;
+            let Some(entry) = entry.to_str() else {
+                return Err(format!("`{}` is not UTF-8", entry.display()));
+            };
+            let slash = if path.ends_with('/') { "/" } else { "" };
+            resolved = Some(format!("{entry}{slash}"));
         }
         if !(under(&ws) || same || (sender && under(&target)) || db_entry) {
             return Err(format!(
@@ -590,7 +600,12 @@ fn rsync(args: &[String], home: &Path, roots: &Roots<'_>) -> Result<Vec<String>,
             ));
         }
     }
-    Ok(args.to_vec())
+    let mut out = args.to_vec();
+    // A copy names one path, the last word.
+    if let (Some(r), Some(last)) = (resolved, out.last_mut()) {
+        *last = r;
+    }
+    Ok(out)
 }
 
 /// rsync short options a copy into the cargo git database may carry: the
@@ -603,11 +618,13 @@ const DB_SHORT: &str = "rt";
 /// client's, and nothing else (no `--copy-dest`, no delete, no link).
 const DB_LONG: &[&str] = &["--server", "--mkpath"];
 
-/// Whether a copy into the database entry `entry` with these options may
-/// run: only [`DB_SHORT`] and [`DB_LONG`], and below the cargo home,
-/// resolved once (it may be a link), neither the entry nor the database
-/// nor `git/` is a symbolic link.
-fn db_copy(entry: &Path, shorts: &str, longs: &[String]) -> Result<(), String> {
+/// Whether a copy into the database entry `entry` of the database `db`
+/// with these options may run, and the entry rsync is handed: only
+/// [`DB_SHORT`] and [`DB_LONG`]; `db` is `<cargo home>/git/db`; the cargo
+/// home is resolved once (it may be a link, never one that cannot be
+/// resolved), and below it neither `git/` nor the database nor the entry is
+/// a symbolic link. The entry returned lies below the resolved cargo home.
+fn db_copy(entry: &Path, db: &Path, shorts: &str, longs: &[String]) -> Result<PathBuf, String> {
     if let Some(c) = shorts.chars().find(|c| !DB_SHORT.contains(*c)) {
         return Err(format!(
             "rsync option `-{c}` is not allowed into the cargo git database"
@@ -621,23 +638,41 @@ fn db_copy(entry: &Path, shorts: &str, longs: &[String]) -> Result<(), String> {
     // The cargo home is resolved once: a node keeps it on its instance
     // store behind a link. Below it, the entry, the database and `git/`: a
     // link at any of them would send the copy elsewhere.
-    let Some(cargo_home) = entry.ancestors().nth(3) else {
-        return Err(format!(
-            "`{}` is not in a cargo git database",
-            entry.display()
-        ));
-    };
+    let cargo_home = cargo_home_of(db)
+        .ok_or_else(|| format!("`{}` is not `<cargo home>/git/db`", db.display()))?;
     let below = entry.strip_prefix(cargo_home).map_err(|e| e.to_string())?;
-    let mut p = cargo_home
-        .canonicalize()
-        .unwrap_or_else(|_| cargo_home.to_path_buf());
+    let mut p = match cargo_home.canonicalize() {
+        Ok(p) => p,
+        // Not there yet: rsync's `--mkpath` makes it, no link on the way.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(cargo_home).is_err() =>
+        {
+            cargo_home.to_path_buf()
+        }
+        Err(e) => {
+            return Err(format!(
+                "cargo home `{}` cannot be resolved: {e}",
+                cargo_home.display()
+            ));
+        }
+    };
     for c in below.components() {
         p.push(c);
         if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(format!("`{}` is a symbolic link", p.display()));
         }
     }
-    Ok(())
+    Ok(p)
+}
+
+/// The cargo home of the database `db`, which must be `<cargo home>/git/db`.
+fn cargo_home_of(db: &Path) -> Option<&Path> {
+    let git = db
+        .parent()
+        .filter(|_| db.file_name() == Some("db".as_ref()))?;
+    git.parent()
+        .filter(|_| git.file_name() == Some("git".as_ref()))
 }
 
 /// `path` made absolute against `home`, with `.` removed; `..` is refused.
@@ -803,6 +838,124 @@ mod tests {
                 .is_err_and(|e| e.contains("is a symbolic link")),
             "a database that is a link below a linked cargo home: {got:?}"
         );
+    }
+
+    /// The database copy of `line` planned under `home`, whose cargo git
+    /// database is `.cargo/git/db`.
+    fn db_plan(home: &Path, line: &str) -> Result<Plan, String> {
+        let db = home.join(".cargo/git/db");
+        plan(
+            line,
+            home,
+            &Roots {
+                ws: &home.join("ws"),
+                cache: &home.join("cache"),
+                same_path: &[],
+                cargo_git_db: &db,
+            },
+        )
+    }
+
+    const DB_LINE: &str =
+        "rsync --server -rte.iLsfxCIvu --mkpath . .cargo/git/db/dep-00ff00ff00ff00ff/";
+
+    /// `git/` that is a link below a cargo home that is a link: refused.
+    #[test]
+    fn a_link_at_git_below_a_linked_cargo_home_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap();
+        let store = home.join("store/cargo");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(home.join("elsewhere/git/db")).unwrap();
+        std::os::unix::fs::symlink(home.join("elsewhere/git"), store.join("git")).unwrap();
+        std::os::unix::fs::symlink(&store, home.join(".cargo")).unwrap();
+        let got = db_plan(&home, DB_LINE);
+        assert!(
+            got.as_ref()
+                .is_err_and(|e| e.contains("is a symbolic link")),
+            "{got:?}"
+        );
+    }
+
+    /// A cargo home that is a link whose target does not exist cannot be
+    /// resolved: refused, not handed to rsync unresolved.
+    #[test]
+    fn a_dangling_cargo_home_link_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink(home.join("gone/cargo"), home.join(".cargo")).unwrap();
+        let got = db_plan(&home, DB_LINE);
+        assert!(
+            got.as_ref()
+                .is_err_and(|e| e.contains("cannot be resolved")),
+            "{got:?}"
+        );
+    }
+
+    /// A cargo home that is a relative link is resolved against its own
+    /// directory, and rsync is handed the resolved entry, trailing `/` kept.
+    #[test]
+    fn a_relative_cargo_home_link_is_resolved_and_rsync_gets_the_resolved_entry() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap();
+        let store = home.join("store/cargo");
+        std::fs::create_dir_all(store.join("git/db")).unwrap();
+        std::os::unix::fs::symlink("store/cargo", home.join(".cargo")).unwrap();
+        let got = db_plan(&home, DB_LINE);
+        let want = format!(
+            "{}/",
+            store.join("git/db/dep-00ff00ff00ff00ff").to_string_lossy()
+        );
+        match got {
+            Ok(Plan::Rsync(args)) => {
+                assert_eq!(args.last(), Some(&want), "{args:?}");
+                assert_eq!(
+                    args[..args.len() - 1],
+                    DB_LINE.split(' ').collect::<Vec<_>>()[1..5]
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Without a trailing `/` and under a cargo home that is no link, rsync
+    /// still gets the absolute entry, written as the client wrote it.
+    #[test]
+    fn rsync_gets_the_absolute_entry_under_a_plain_cargo_home() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap();
+        std::fs::create_dir_all(home.join(".cargo/git/db")).unwrap();
+        let l = "rsync --server -rte.iLsfxCIvu --mkpath . .cargo/git/db/dep-00ff00ff00ff00ff";
+        let want = home
+            .join(".cargo/git/db/dep-00ff00ff00ff00ff")
+            .to_string_lossy()
+            .into_owned();
+        match db_plan(&home, l) {
+            Ok(Plan::Rsync(args)) => assert_eq!(args.last(), Some(&want), "{args:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A database root that is not `<cargo home>/git/db` is refused, not
+    /// checked from a guessed cargo home.
+    #[test]
+    fn a_database_root_not_at_git_db_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap();
+        let db = home.join("cargo-db");
+        std::fs::create_dir_all(&db).unwrap();
+        let roots = Roots {
+            ws: &home.join("ws"),
+            cache: &home.join("cache"),
+            same_path: &[],
+            cargo_git_db: &db,
+        };
+        let got = plan(
+            "rsync --server -rte.iLsfxCIvu --mkpath . cargo-db/dep-00ff00ff00ff00ff/",
+            &home,
+            &roots,
+        );
+        assert!(got.as_ref().is_err_and(|e| e.contains("git/db")), "{got:?}");
     }
 
     #[test]
