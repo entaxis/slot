@@ -339,7 +339,8 @@ fn forget_path(home: &Path, path: &str, roots: &Roots<'_>) -> Result<PathBuf, St
 }
 
 /// What a queued or running job of the node daemon works in: its id and
-/// its directories (its working directory and its declared trees).
+/// its directories (its working directory and the other roots of its
+/// workspace).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Busy {
     /// Job id on this node.
@@ -349,7 +350,7 @@ pub struct Busy {
 }
 
 /// The queued and running jobs of `/api/state` (`state`), this daemon's
-/// own: their working directories and declared trees.
+/// own: their working directories and the other roots of their workspaces.
 pub fn busy_of(state: &str) -> Result<Vec<Busy>, String> {
     let v: serde_json::Value =
         serde_json::from_str(state).map_err(|e| format!("/api/state: {e}"))?;

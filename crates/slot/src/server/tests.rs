@@ -2033,7 +2033,11 @@ fn a_cargo_build_waits_while_another_job_compiles_in_its_target_directory() {
         (0, "built\n", true)
     );
     assert_eq!(state_of(&f, a), JobState::Running, "the first job runs on");
-    assert_eq!(done_job(&f, b).wait_reason, "");
+    let done = done_job(&f, b);
+    assert_eq!(done.wait_reason, "");
+    let kinds: Vec<&str> = done.waits.iter().map(|w| w.reason.as_str()).collect();
+    assert_eq!(kinds, [crate::waits::TARGET], "{done:?}");
+    assert_eq!(done.waits[0].text, in_use_by(a));
     std::fs::write(f.root.join("go"), "").unwrap();
     assert_eq!(collect(first).code, 0);
 }
@@ -2997,6 +3001,50 @@ fn a_start_is_held_while_the_host_is_busier_than_the_mark_and_let_go_when_it_fal
     assert_eq!((res.code, res.out.as_str()), (0, "second\n"), "{res:?}");
     assert_eq!(f.server.cpu_limit_view().held, 0);
     assert_eq!(census_events(&f, "cpu_hold_bound").len(), 0);
+    end_all(&f, vec![first]);
+}
+
+/// A job held by the CPU limit and then started keeps the hold in its
+/// ended record and in the job log: `host busy`, the time it held and its
+/// last text, while `wait_reason` is empty once it started.
+#[test]
+fn a_job_held_by_the_cpu_mark_keeps_host_busy_and_its_time_in_its_record() {
+    use std::sync::atomic::Ordering::SeqCst;
+    host_busy!(BUSY, busy, 184);
+    let f = start_busy(4, busy, |_| {});
+    set_cpu_limit(&f, Some(17.0), Some(1));
+    let (first, a) = quiet(&f);
+    wait_for_jobs(&f, "the first job to run: it is the floor", || {
+        state_of(&f, a) == JobState::Running
+    });
+    let (second, b) = submit(&f, sh(&f.root, "echo second"));
+    wait_for_jobs(&f, "the second job to be held", || {
+        reason_of(&f, b).starts_with("host busy: ")
+    });
+    let held_ms = 300;
+    std::thread::sleep(Duration::from_millis(held_ms));
+    BUSY.store(100, SeqCst);
+    let res = collect(second);
+    assert_eq!((res.code, res.out.as_str()), (0, "second\n"), "{res:?}");
+    let done = done_job(&f, b);
+    assert_eq!(done.wait_reason, "");
+    let kinds: Vec<&str> = done.waits.iter().map(|w| w.reason.as_str()).collect();
+    assert_eq!(kinds, ["host busy"], "{done:?}");
+    let w = &done.waits[0];
+    let waited = u64::try_from(done.started_ms - done.enqueued_ms).unwrap();
+    assert!(
+        w.ms >= held_ms && w.ms <= waited,
+        "held {} ms of a wait of {waited} ms",
+        w.ms
+    );
+    assert!(w.text.starts_with("host busy: pool 18.4 "), "{w:?}");
+    let log = std::fs::read_to_string(f.root.join("state/jobs.jsonl")).unwrap();
+    let logged = log
+        .lines()
+        .map(|l| serde_json::from_str::<Job>(l).unwrap())
+        .find(|j| j.id == b)
+        .expect("logged");
+    assert_eq!(logged.waits, done.waits);
     end_all(&f, vec![first]);
 }
 

@@ -21,6 +21,7 @@ slot [OPTIONS] <COMMAND>
 - `--priority`: The job's queue level: queued `urgent` jobs get free slots first, then `high`, `normal` and `low` ones; with no slot free, an `urgent` job starts on one the headroom holds back. A rule set with `slot priority set` for the job's repository wins over it. Ignored with `--local` (env `SLOT_PRIORITY`)
 - `--timeout`: How long the job may run, counted from its start, in place of the daemon's run-time limit (`slot run-limit`): seconds, or a number with `s`, `m` or `h`, such as `90s`, `30m` or `1h`. The daemon ends a job that runs longer (SIGTERM, SIGKILL 5 s later) and the job exits 124. It is capped at the most a job may name, 1 h unless `slot run-limit --max` changed it. A `timeout` command in front of the job's command does not extend it. Ignored with `--local` (env `SLOT_TIMEOUT`)
 - `--fetch`: With `SLOT_HOST` set: after the job exits 0, copy PATH back from the build server into the checkout. PATH is relative to the repository root; `target/…` is read from the job's target directory on the server. Repeat for more paths. Without `SLOT_HOST` the output is already here and this does nothing
+- `--root`: A root of the job's workspace beside the repository of the working directory: another checkout the job reads (`--root ../driver`). With a build node every root is synced to its own path there before the job, by the same sync and under the same rules as that repository. A relative path is relative to the working directory; one that does not exist ends the call with exit 2. Repeat for more; `.slot.toml` `roots` names roots every job of a repository has. Without a build node the roots are here already and this only checks them
 
 ### `slot serve`
 
@@ -265,13 +266,18 @@ slot admission [OPTIONS] [shares|slots]
 
 ### `slot cancel`
 
-Cancel a queued or running job you submitted; a running job's processes get SIGTERM, then SIGKILL after 5 s
+Cancel a queued or running job you submitted, here or on a build node, or list the jobs to cancel; a running job's processes get SIGTERM, then SIGKILL after 5 s
 
 ```text
-slot cancel [OPTIONS] <ID>
+slot cancel [OPTIONS] [ID]
 ```
 
-- `<ID>`: Job id, as `slot status` shows it (`#12` or `12`)
+- `<ID>`: Job id, as `slot status` shows it (`#12` or `12`); a node's job with `--node`. Without an id, `--tree` or `--session`: list the queued and running jobs, here and on the nodes, each with the call that cancels it
+- `--node`: The build node that runs the job: the id is the one that node gave it (`slot status` shows `#7089 on <node>`), and the node ends it. With `--tree` or `--session`, or to list: only that node's jobs (`local` for this machine's)
+- `--tree`: Cancel every queued or running job whose directory is this one or lies below it, here and on the nodes
+- `--session`: Cancel every queued or running job of this agent session, here and on the nodes; without a value, the session of this shell (`CLAUDE_CODE_SESSION_ID`)
+- `--http`: The daemon's web address, for the jobs it and its nodes run (env `SLOT_HTTP`, default `127.0.0.1:7411`)
+- `--cluster-file`: The host configuration file, for the ssh line of a node (env `SLOT_CLUSTER_FILE`)
 
 ### `slot warm`
 

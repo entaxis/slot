@@ -10,6 +10,23 @@ export type Checkout = { "kind": "repository" } | { "kind": "worktree",
  */
 name: string, } | { "kind": "directory" };
 
+export type Wait = { 
+/**
+ * The kind of reason, a short key that stays the same while the text
+ * changes: `host busy` (the CPU limit, `slot cpu-limit`), `disk`,
+ * `memory`, `target directory` (another job builds in its target
+ * directory) or `share` (admission by share).
+ */
+reason: string, 
+/**
+ * Milliseconds the reason held, summed over every time it held.
+ */
+ms: number, 
+/**
+ * The reason's last full text, as `wait_reason` showed it.
+ */
+text: string, };
+
 export type Job = { 
 /**
  * Job id, increasing.
@@ -93,6 +110,15 @@ peak_rss: number,
  * its target directory); empty otherwise.
  */
 wait_reason: string, 
+/**
+ * What the job waited for besides slots before it started (or ended
+ * without starting): one entry per kind of reason, in the order each
+ * first held, with the time it held in all. The rest of its queue wait
+ * (`started_ms - enqueued_ms`) was for slots. A queued job's current
+ * reason is added when it stops holding. Absent when nothing else held
+ * the job, and from an older daemon.
+ */
+waits?: Array<Wait>, 
 /**
  * Cargo target directory a local Rust job builds into; empty otherwise.
  */
@@ -217,10 +243,10 @@ sync_ms?: number,
  */
 sync_bytes?: number, 
 /**
- * A remote job: the sibling trees its repository's `.slot.toml`
- * declares (`trees`), each synced to its own path on the node before
- * the job. Absent when there were none, and from an older client or
- * daemon.
+ * A remote job: the roots of its workspace after the first (`--root`,
+ * `.slot.toml` `roots`), each synced to its own path on the node
+ * before the job. Absent when there were none, and from an older
+ * client or daemon.
  */
 extra_trees?: Array<string>, 
 /**
@@ -708,6 +734,13 @@ wait_p50_s: number,
  * Longest queue wait, seconds.
  */
 wait_max_s: number, 
+/**
+ * Queue wait seconds by kind of reason (`crate::waits`): what held
+ * the jobs that started in the window besides slots, and `slots` for
+ * the rest; the values add up to `wait_s`. Absent when no job
+ * waited, and from an older daemon.
+ */
+wait_by_reason_s?: Record<string, number>, 
 /**
  * `slot_s` over the total, 0 to 1.
  */

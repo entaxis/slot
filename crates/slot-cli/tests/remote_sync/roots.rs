@@ -1,6 +1,6 @@
-//! The sibling trees a repository's `.slot.toml` declares (`trees`) reach a
-//! same-path node with the job, each at its own path, under the deny rules
-//! of the job's own tree. The node is [`forced_ssh`] on this machine, so a
+//! The roots of a job's workspace (`--root`, `.slot.toml` `roots` and its
+//! older name `trees`) reach a same-path node with the job, each at its own
+//! path, under the rules of the job's own tree. The node is [`forced_ssh`] on this machine, so a
 //! sync is seen in what ssh was asked to run.
 
 use super::{Daemon, SAME_PATH, forced_ssh_with, git, remote_call_env, repository};
@@ -28,7 +28,7 @@ fn with_sibling(root: &Path) -> (PathBuf, PathBuf) {
         ],
     );
     std::fs::write(specs.join("spec.txt"), "the spec\n").unwrap();
-    std::fs::write(a.join(".slot.toml"), "trees = [\"../specs\"]\n").unwrap();
+    std::fs::write(a.join(".slot.toml"), "roots = [\"../specs\"]\n").unwrap();
     (a, specs)
 }
 
@@ -45,11 +45,12 @@ fn node(root: &Path) -> (Daemon, PathBuf) {
     (d, ssh)
 }
 
-/// The rsync calls of `log` whose destination is `dir` itself.
+/// The uploads of `log` whose destination is `dir` itself (not the listings
+/// of the return sync, which the node sends).
 fn synced_to<'a>(log: &'a str, dir: &Path) -> Vec<&'a str> {
     let end = format!(" {}/", dir.display());
     log.lines()
-        .filter(|l| l.starts_with("rsync ") && l.ends_with(&end))
+        .filter(|l| l.starts_with("rsync ") && !l.contains(" --sender ") && l.ends_with(&end))
         .collect()
 }
 
@@ -126,7 +127,7 @@ fn a_declared_tree_on_the_never_sync_list_keeps_the_job_here() {
             format!("{word}\n"),
             "{err}"
         );
-        let named = format!("declared tree {}", specs.display());
+        let named = format!("(root {})", specs.display());
         assert!(err.contains("never sync: "), "{file}: {err}");
         assert!(err.contains(&named), "{file}: {err}");
         assert!(err.contains("running on this machine"), "{file}: {err}");
@@ -161,7 +162,7 @@ fn a_declared_tree_follows_the_variable_the_job_carries() {
     std::fs::rename(root.join("specs"), &specs).unwrap();
     std::fs::write(
         a.join(".slot.toml"),
-        "trees = [\"${SPECS_DIR:-../nope}\"]\n",
+        "roots = [\"${SPECS_DIR:-../nope}\"]\n",
     )
     .unwrap();
     let (d, ssh) = node(&root);
@@ -188,6 +189,93 @@ fn a_declared_tree_follows_the_variable_the_job_carries() {
         "{err}"
     );
     assert!(err.contains("${SPECS_DIR:-../nope}"), "{err}");
+}
+
+/// A root named with `--root`, relative to the working directory, reaches
+/// the node at its own path with no `.slot.toml`, through the sync of the
+/// job's own tree: it asks the node for sibling mirrors as that sync does
+/// and prints its own `synced to` line. The record names it.
+#[test]
+fn a_root_named_on_the_command_line_is_synced_like_the_jobs_own_tree() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (a, specs) = with_sibling(&root);
+    std::fs::remove_file(a.join(".slot.toml")).unwrap();
+    let (d, ssh) = node(&root);
+    let argv = ["cat", "../specs/spec.txt"];
+    let call = ["--root", "../specs", "cat", "../specs/spec.txt"];
+    let out = remote_call_env(&d, &ssh, &a, &call, SAME_PATH);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "the spec\n", "{err}");
+    let log = ssh_calls(&root);
+    assert_eq!(synced_to(&log, &specs).len(), 1, "root not synced: {log}");
+    let listed = |dir: &Path| {
+        log.lines()
+            .filter(|l| l.contains(" --sender ") && l.ends_with(&format!(" {}/", dir.display())))
+            .count()
+    };
+    assert_eq!(listed(&a), 2, "the job's tree has no return sync: {log}");
+    assert_eq!(
+        listed(&specs),
+        2,
+        "the root's return sync is not the tree's: {log}"
+    );
+    let asked = |dir: &Path| {
+        log.lines()
+            .any(|l| l.contains(" __siblings ") && l.ends_with(&format!(" {}", dir.display())))
+    };
+    assert!(asked(&a), "the job's tree asked for no siblings: {log}");
+    assert!(asked(&specs), "the root's sync is not the tree's: {log}");
+    let synced: Vec<&str> = err
+        .lines()
+        .filter(|l| l.starts_with("slot: synced to node in "))
+        .collect();
+    assert_eq!(synced.len(), 2, "{err}");
+    assert!(
+        synced[1].ends_with(&format!("(root {})", specs.display())),
+        "{err}"
+    );
+    assert!(
+        super::super::wait_for(|| d.logged(&argv) == 1),
+        "no record on the node"
+    );
+    let line = std::fs::read_to_string(d.dir.path().join("state/jobs.jsonl"))
+        .unwrap()
+        .lines()
+        .find(|l| l.contains(&super::super::serde_like(&argv)))
+        .unwrap()
+        .to_string();
+    assert!(
+        line.contains(&format!("\"extra_trees\":[\"{}\"]", specs.display())),
+        "{line}"
+    );
+}
+
+/// A `--root` that does not exist ends the call with exit 2 before
+/// anything is synced or run.
+#[test]
+fn a_named_root_that_does_not_exist_ends_the_call_with_exit_2() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (a, _) = repository(&root);
+    let (d, ssh) = node(&root);
+    let out = remote_call_env(
+        &d,
+        &ssh,
+        &a,
+        &["--root", "../nope", "echo", "ran"],
+        SAME_PATH,
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{err}");
+    assert!(err.contains("--root ../nope"), "{err}");
+    assert!(
+        err.contains(&root.join("nope").display().to_string()),
+        "{err}"
+    );
+    assert_eq!(ssh_calls(&root), "", "ssh ran");
 }
 
 /// A declared tree that does not exist ends the remote job with exit 3 and

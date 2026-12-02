@@ -297,6 +297,7 @@ mod tests {
             compile_server_cpu_s: 1.0,
             peak_rss: 0,
             wait_reason: String::new(),
+            waits: Vec::new(),
             local_reason: String::new(),
             target_dir: String::new(),
             priority: crate::types::Priority::Normal,

@@ -156,14 +156,15 @@ unknown, never 0.
 
 | field | job | value |
 |---|---|---|
-| `sync_ms` | remote | milliseconds the client took to send the tree to the node, git directories, a same-path working directory and the declared sibling trees included |
+| `sync_ms` | remote | milliseconds the client took to send the tree to the node, git directories, a same-path working directory and the other roots of the workspace included |
 | `sync_bytes` | remote | bytes that sync sent, as rsync counted them |
-| `extra_trees` | remote, same-path | the sibling trees the repository's `.slot.toml` declares (`trees`), each synced to its own path on the node before the job ([Sibling trees](../remote-builds.md#sibling-trees)); absent when there were none |
+| `extra_trees` | remote, same-path | the roots of the job's workspace after the first (`--root`, `.slot.toml` `roots`), each synced to its own path on the node before the job ([Workspace roots](../remote-builds.md#workspace-roots)); absent when there were none |
 | `back_ms` | remote | milliseconds the client took to copy the cargo products and the `--fetch` paths back after the job ended; absent when nothing came back |
 | `compile_ms` | cargo `test`, `nextest`, `bench` | milliseconds from the start to the first test binary, as the job's output shows it: cargo's `Running …` or `Doc-tests …` line, nextest's `Starting N tests across …` line or cargo's JSON `build-finished` message; the whole run when no test binary ran |
 | `test_ms` | cargo `test`, `nextest`, `bench` | milliseconds from the first test binary to the end; absent when no test binary ran |
 | `node_target_dir` | remote cargo | the target directory the job built into on the node |
 | `seeded_from` | remote cargo | what that directory held when the job queued: the workspace id of the sibling it was seeded from by a copy (reflink, or a byte copy with `slot serve --seed-copy copy`), `kept` (the build of an earlier job of the same tree) or `empty` |
+| `waits` | queued | what held the job in the queue besides slots, one entry per kind of reason: `reason` (`host busy` for the CPU limit, `disk`, `memory`, `target directory`, `share`), `ms` (the time it held, summed over every time it held) and `text` (its last full text, as `wait_reason` showed it); the rest of `started_ms - enqueued_ms` was the wait for slots; absent when nothing else held it |
 
 A node's record gets `sync_ms`, `sync_bytes` and `extra_trees` with the job's request. `back_ms` is measured
 after the job ended: the client sends it to the node in a second request, and the node appends
