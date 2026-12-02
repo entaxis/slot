@@ -18,6 +18,14 @@
   and then reads nothing. The sync line says `, 3 of 41200 files read (the others unchanged
   since the last sync)`. A server's `slot shell` now admits the dry run's `--log-format=%i`; a
   server that predates it refuses the dry run, and every file goes by content as before.
+- A remote job no longer fails to start when another job of the same tree writes or deletes a
+  file while the sync reads the tree (#175). rsync ended with 24 (`file has vanished`) or 23 (a
+  file changed while it was read), in the listing before the sync or in the sync, and slot took
+  that as a failed sync: the job did not run. Such a run of rsync now runs again, at most twice
+  more within the sync's time limit; a file that still vanishes is taken as gone and the rest is
+  on the node. Any other exit code, a stall and the time limit still fail the sync. A fetch
+  accepts exit 24 as the return sync already did. The node route sends files git ignores on
+  purpose (`SLOT_SYNC_IGNORED=1`), so its syncs read every scratch file other jobs write.
 
 ## 0.47.0 — 2026-12-02
 

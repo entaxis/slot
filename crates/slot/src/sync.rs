@@ -40,6 +40,11 @@
 //! (`SLOT_SYNC_LIMIT`, 5 min, counted from when rsync may start: the wait
 //! for an upload slot is not part of it), it is killed and the caller runs
 //! the job on this machine's daemon.
+//!
+//! Other jobs of the tree write and delete files while it is synced. An
+//! rsync that ends because a file vanished or changed while it was read
+//! runs again, a bounded number of times; a file still vanishing then is
+//! taken as gone ([`run_watched`]). Every other failure fails the sync.
 
 use std::io::Read as _;
 use std::path::Path;
@@ -891,14 +896,87 @@ fn ask_siblings(
         .then(|| ids.into_iter().take(mirror::MAX_SIBLINGS).collect())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's stand-in for the rsync on `PATH`, as a command to which the
+    /// sync's arguments are appended; empty: rsync itself.
+    static RSYNC: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Starts `rsync`, or in a test the stand-in this thread set ([`RSYNC`]).
+fn spawn(rsync: &mut Command) -> std::io::Result<Child> {
+    #[cfg(test)]
+    if let Some((program, pre)) =
+        RSYNC.with_borrow(|v| v.split_first().map(|(p, r)| (p.clone(), r.to_vec())))
+    {
+        let mut c = Command::new(program);
+        c.args(pre).args(rsync.get_args());
+        for (k, v) in rsync.get_envs() {
+            match v {
+                Some(v) => c.env(k, v),
+                None => c.env_remove(k),
+            };
+        }
+        return c.stdin(Stdio::null()).stdout(Stdio::piped()).spawn();
+    }
+    rsync.spawn()
+}
+
+/// rsync's exit status when a source file vanished while it ran: another
+/// job of the tree deleted it. Everything else was sent.
+pub const RSYNC_VANISHED: i32 = 24;
+
+/// rsync's exit status of a partial transfer. One cause is a file that
+/// changed while rsync read it twice (it failed verification, and again
+/// in rsync's own second try); others, such as an unreadable file, stay.
+pub const RSYNC_PARTIAL: i32 = 23;
+
+/// How many times [`run_watched`] runs rsync again after it ended with
+/// [`RSYNC_PARTIAL`] or [`RSYNC_VANISHED`].
+const RERUNS: u32 = 2;
+
 /// Runs `rsync` with its stdout read, killed at a stall or at `deadline`;
 /// its stdout.
+///
+/// Other jobs of the tree write and delete files while it is read. A run
+/// that ends with [`RSYNC_PARTIAL`] (a file changed while it was read) or
+/// [`RSYNC_VANISHED`] runs again, at most [`RERUNS`] times and within
+/// `deadline`: the next run sends the tree as it is then, and deletes on
+/// the server what vanished here. When the last run ends with
+/// [`RSYNC_VANISHED`], the files that vanished are taken as gone and the
+/// sync succeeds; any other exit status fails it.
 fn run_watched(rsync: &mut Command, b: &Bounds, deadline: Instant) -> Result<String> {
     rsync
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped());
-    let mut child = rsync.spawn().map_err(|e| anyhow!("rsync: {e}"))?;
+    let mut reruns = RERUNS;
+    loop {
+        let (st, out) = run_once(rsync, b, deadline)?;
+        if st.success() {
+            return Ok(out);
+        }
+        let code = st.code();
+        let churn = matches!(code, Some(RSYNC_PARTIAL | RSYNC_VANISHED));
+        if churn && reruns > 0 && Instant::now() < deadline {
+            reruns -= 1;
+            eprintln!(
+                "slot: rsync exited with {st}: a file of the tree changed or vanished while it \
+                 was read; syncing again"
+            );
+            continue;
+        }
+        if code == Some(RSYNC_VANISHED) {
+            eprintln!("slot: files that vanished while rsync read the tree are taken as gone");
+            return Ok(out);
+        }
+        bail!("rsync exited with {st}");
+    }
+}
+
+/// One run of `rsync` for [`run_watched`]: how it ended and its stdout.
+fn run_once(rsync: &mut Command, b: &Bounds, deadline: Instant) -> Result<(ExitStatus, String)> {
+    let mut child = spawn(rsync).map_err(|e| anyhow!("rsync: {e}"))?;
     let mut out = child.stdout.take().ok_or_else(|| anyhow!("rsync stdout"))?;
     let reader = std::thread::spawn(move || {
         let mut s = String::new();
@@ -908,10 +986,7 @@ fn run_watched(rsync: &mut Command, b: &Bounds, deadline: Instant) -> Result<Str
     let st = watch(&mut child, Some(b.stall), deadline, b.limit);
     let out = reader.join().unwrap_or_default();
     let st = st.map_err(|stop| anyhow!("sync killed: {stop}"))?;
-    if !st.success() {
-        bail!("rsync exited with {st}");
-    }
-    Ok(out)
+    Ok((st, out))
 }
 
 /// Syncs `e` to its own path on the server, for a same-path job, within
@@ -2149,5 +2224,111 @@ mod tests {
         )
         .unwrap();
         assert_eq!(st.code(), Some(3));
+    }
+
+    /// Syncs `top` to the fake node at `root` with the sh script `script`
+    /// standing in for rsync ([`RSYNC`]); what the sync gave, and the
+    /// mirror's path.
+    fn sync_through(root: &Path, top: &Path, script: &str) -> (Result<Synced>, PathBuf) {
+        let path = root.join("rsync.sh");
+        std::fs::write(&path, script).unwrap();
+        RSYNC.with_borrow_mut(|v| *v = vec!["sh".into(), path.display().to_string()]);
+        let (home, ssh) = fake_node(root);
+        let id = mirror::digest16(&top.to_string_lossy());
+        let r = Remote {
+            host: "node",
+            ssh: &ssh,
+            ws_root: "ws",
+            remote_slot: "false",
+            same_path: false,
+        };
+        let got = sync(top, &id, &["/target"], &r, &test_bounds(), None);
+        RSYNC.with_borrow_mut(Vec::clear);
+        (got, home.join("ws").join(id))
+    }
+
+    /// A stand-in for rsync that counts its real passes (not the listing
+    /// of the preflight) in `count` and ends the first `fails` of them with
+    /// `code` after the real rsync ran.
+    fn failing_rsync(count: &Path, fails: u32, code: i32) -> String {
+        let count = count.display();
+        format!(
+            "case \" $* \" in *\" --list-only \"*) exec rsync \"$@\" ;; esac\n\
+             n=$(cat '{count}' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '{count}'\n\
+             rsync \"$@\" || exit $?\n\
+             [ \"$n\" -gt {fails} ] || exit {code}\n"
+        )
+    }
+
+    fn passes(count: &Path) -> u32 {
+        std::fs::read_to_string(count)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// Another job of the tree deletes its temporary file while the sync
+    /// runs: rsync ends with 24, in the listing and in the sync. The file
+    /// is taken as gone, and everything else reaches the node.
+    #[test]
+    fn a_file_that_vanishes_during_the_sync_is_taken_as_gone() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let top = root.join("tree");
+        write(&top.join("a"), "a\n");
+        write(&top.join("sub/b"), "b\n");
+        let victim = top.join("tmp/scratch");
+        write(&victim, "temporary\n");
+        let v = victim.display();
+        let script = format!(
+            "case \" $* \" in *\" --list-only \"*) ;; *) rm -f '{v}' ;; esac\n\
+             rsync \"$@\" || exit $?\n\
+             echo 'file has vanished: \"{v}\"' >&2\n\
+             exit 24\n"
+        );
+        let (got, m) = sync_through(&root, &top, &script);
+        if let Err(e) = got {
+            panic!("a vanished file failed the sync: {e:#}");
+        }
+        assert_eq!(std::fs::read_to_string(m.join("a")).unwrap(), "a\n");
+        assert_eq!(std::fs::read_to_string(m.join("sub/b")).unwrap(), "b\n");
+        assert!(!m.join("tmp/scratch").exists(), "the vanished file is gone");
+    }
+
+    /// A file changed while rsync read it fails verification and rsync ends
+    /// with 23: the sync runs again and succeeds.
+    #[test]
+    fn a_sync_whose_file_changed_while_rsync_read_it_runs_again() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let top = root.join("tree");
+        write(&top.join("a"), "a\n");
+        let count = root.join("count");
+        let (got, m) = sync_through(&root, &top, &failing_rsync(&count, 1, 23));
+        if let Err(e) = got {
+            panic!("a changed file failed the sync: {e:#}");
+        }
+        assert_eq!(passes(&count), 2);
+        assert!(m.join("a").is_file());
+    }
+
+    /// A partial transfer that does not go away, and any other exit code,
+    /// still fail the sync: 23 after two runs more, another code at once.
+    #[test]
+    fn a_sync_that_keeps_failing_still_fails() {
+        for (code, runs) in [(23, 3), (12, 1)] {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path().canonicalize().unwrap();
+            let top = root.join("tree");
+            write(&top.join("a"), "a\n");
+            let count = root.join("count");
+            let (got, _) = sync_through(&root, &top, &failing_rsync(&count, 99, code));
+            let Err(e) = got else {
+                panic!("exit {code} passed as a sync");
+            };
+            assert!(format!("{e:#}").contains(&code.to_string()), "{e:#}");
+            assert_eq!(passes(&count), runs, "runs of exit {code}");
+        }
     }
 }
