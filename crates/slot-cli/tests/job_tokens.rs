@@ -27,8 +27,13 @@ fn request(args: &[&str], env: &[(&str, &str)]) -> Option<Request> {
                 c.set_nonblocking(false).unwrap();
                 let mut line = String::new();
                 BufReader::new(&c).read_line(&mut line).unwrap();
-                tx.send(serde_json::from_str::<Request>(&line).unwrap())
-                    .unwrap();
+                let req = serde_json::from_str::<Request>(&line).unwrap();
+                // The job's row on this machine while its client syncs: not
+                // the job.
+                if req.track.is_some() {
+                    continue;
+                }
+                tx.send(req).unwrap();
                 (&c).write_all(b"{\"t\":\"exit\",\"code\":0}\n").unwrap();
                 return;
             }
@@ -142,8 +147,13 @@ fn unreachable_host(env: &[(&str, &str)]) -> (i32, String, Option<Request>) {
                 c.set_nonblocking(false).unwrap();
                 let mut line = String::new();
                 BufReader::new(&c).read_line(&mut line).unwrap();
-                tx.send(serde_json::from_str::<Request>(&line).unwrap())
-                    .unwrap();
+                let req = serde_json::from_str::<Request>(&line).unwrap();
+                // The job's row on this machine while its client syncs: not
+                // the job.
+                if req.track.is_some() {
+                    continue;
+                }
+                tx.send(req).unwrap();
                 (&c).write_all(b"{\"t\":\"exit\",\"code\":0}\n").unwrap();
                 return;
             }

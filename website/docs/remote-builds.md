@@ -86,7 +86,16 @@ current directory.
    `SLOT_SYNC_LIMIT` nor `SLOT_SYNC_STALL`, which start with rsync. It is sent compressed at
    most at `SLOT_UPLOAD_BWLIMIT` (2000 KiB/s), so three at once stay under about 50 Mbit/s.
    rsync compares every file by its content (`--checksum`), not by size and modification time, so a file changed at the same size
-   and time is sent too; this reads every file on both sides on each sync. The mirror does not
+   and time is sent too. The first sync of a tree reads every file on both sides. After a sync
+   the client keeps, per mirror and server, each file's size, modification time, inode and change
+   time; the next sync first runs the same rsync as a dry run, which reads no file, and only the
+   files whose stamp changed here, or that the server lacks or holds at another size, go by
+   content; the sync line then says `, 3 of 41200 files read (the others unchanged since the
+   last sync)`. A repeat sync of an unchanged tree reads no file. A file changed at the same size
+   and modification time has another change time, which no program can set back, so it still
+   goes. More than 2,000 changed files, or a dry run that fails (a server whose `slot shell`
+   predates the dry run refuses it), sync every file by content as before. Not seen: a file a job
+   changed on the server at the same size while the return sync is off. The mirror does not
    take the workstation's modification times (`--no-times`): a file whose content changed gets
    the server's time of the sync, and a file whose content did not change keeps the time it has
    on the server. cargo decides by modification time, so a change that was made on the
@@ -355,6 +364,20 @@ ends because a file vanished (exit 24) or changed while it was read (exit 23), `
 again, at most twice more within `SLOT_SYNC_LIMIT`; a file that still vanishes is taken as gone,
 and the rest reaches the server. Any other rsync failure fails the sync as above.
 
+## The job on the workstation
+
+From before it scans the tree to the job's end, the client shows its job on the workstation's
+daemon, in `slot status`, `/api/state` and the live view. The job is queued with the phase
+`syncing` while the client scans and sends the tree, with the bytes it read so far
+(`syncing to buildbox, 812.4 MB read`), then `queued on <host>` until the server starts it; it
+runs, and ends with its exit code. It holds no slot of the workstation: `slot status` counts such
+jobs on a line of their own (`direct: 2 jobs to buildbox`) and the job's `direct` field is set.
+The row ends as cancelled when the client goes away before the job ended. It is not written to
+the workstation's job log: the server logs the job. A job the workstation's daemon handed to a
+node ([Hand queued jobs to a node](#hand-queued-jobs-to-a-node)) shows `syncing` on its own row
+while its client syncs. With no daemon on the workstation, or one that predates the step, the job
+runs as before, without a row.
+
 ## When the server's daemon does not answer
 
 A server can be reached while its daemon takes no job: a daemon that was told to stop removes its
@@ -397,8 +420,8 @@ Four calls are never sent again:
   `SLOT_HOST` so that a failed start never runs on the workstation, waits like any other call:
   up to 0.40.0 its job ended with exit 3 at once while the node's daemon drained.
 
-While a job waits, `slot status` on the workstation does not list it: the waiting call is not a
-job of the workstation's daemon, and the node's daemon does not answer.
+While a job waits, `slot status` on the workstation lists it as `queued on <host>` ([The job on
+the workstation](#the-job-on-the-workstation)).
 
 ## Target directories on the server
 
@@ -1009,8 +1032,9 @@ symbolic link, and `-l`, `-L`, `-k`, `-K`, `-R`, `--copy-unsafe-links`, `--safe-
 `forget` step (`slot forget <path>`: removes one mirror or same-path tree, [Remove a tree from a
 node](#remove-a-tree-from-a-node)). Anything else
 exits 126 with `slot shell: refused: …`. rsync options that name another file or program (`-e`,
-`--rsync-path`, `--log-file`, `--files-from`, `-T`, `--write-batch`) are refused, and
-`--copy-dest` is taken only as `../<id>`, a sibling mirror in the workspace root. Also refused:
+`--rsync-path`, `--log-file`, `--files-from`, `-T`, `--write-batch`) are refused,
+`--log-format` is taken only as `%i` (the dry run of a sync), and `--copy-dest` only as `../<id>`,
+a sibling mirror in the workspace root. Also refused:
 `..` in paths, shell operators and quotes that would expand. `restrict` turns off
 port, agent and X11 forwarding and the terminal. Pass `--ws-root`, `--cache-root` or
 `--state-dir` to `slot shell` when `slot serve` uses other values.

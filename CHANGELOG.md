@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- A remote job is shown from before its client scans the tree. In a tree of 3 GB each client
+  read 3.4 GB and waited 5 to 8.5 minutes before its job was queued anywhere, and neither
+  `slot status`, `/api/state` nor the live view listed it. The client now registers its job on
+  the workstation's daemon first: queued with the phase `syncing` and the bytes read so far,
+  then `queued on <host>`, running, and ended with its exit code (`direct: N jobs to <host>` in
+  `slot status`; not written to the job log). A job the daemon handed to a node shows `syncing`
+  while its client syncs. New fields of a job: `phase`, `read_bytes`, `direct`.
+- A repeat sync of an unchanged tree reads no file. A sync still compares files by content, and
+  rsync read every file of the tree on both sides each time. The client now keeps the size,
+  modification time, inode and change time of every file a sync listed; the next sync of that
+  mirror runs a dry run that reads nothing, and only files changed here (a change at the same
+  size and time has another change time) or missing or of another size on the server go by
+  content. Two jobs of one tree that sync at once read it once: the second waits for the first
+  and then reads nothing. The sync line says `, 3 of 41200 files read (the others unchanged
+  since the last sync)`. A server's `slot shell` now admits the dry run's `--log-format=%i`; a
+  server that predates it refuses the dry run, and every file goes by content as before.
 - A job keeps what held it in the queue (#187). Before, `wait_reason` was cleared when the job
   started, so an ended job's record, the job log and `slot usage` could not say why it had
   waited (such as several seconds under the CPU limit while slots were free). Every job now

@@ -328,6 +328,9 @@ mod tests {
             warm: false,
             cancel_reason: String::new(),
             sync_ignored: None,
+            phase: String::new(),
+            read_bytes: None,
+            direct: false,
         }
     }
 
