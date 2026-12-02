@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A `--fetch` of a large file over a slow link is no longer killed with "no byte moved for 60 s"
+  while the file is still coming. The stall watch read the bytes of the rsync process alone; when
+  rsync receives, its forked receiver and its ssh move the bytes and rsync itself waits. It now
+  counts every process below rsync too, for a sync, a fetch and the return sync alike.
+
 ## 0.46.0 — 2026-12-02
 
 - A build node keeps running when the kernel kills a process of one job for memory: the unit

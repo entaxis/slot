@@ -670,6 +670,41 @@ fn io_bytes(pid: u32) -> Option<u64> {
     Some(field("rchar:")? + field("wchar:")?)
 }
 
+/// The bytes `pid` and every process below it read and wrote: rsync
+/// moves a received file in its forked receiver and its ssh, not in
+/// itself. `None` when `pid` cannot be read; a child that cannot be read
+/// (it just ended) adds nothing.
+fn tree_io_bytes(pid: u32) -> Option<u64> {
+    let mut total = io_bytes(pid)?;
+    let mut todo = children(pid);
+    let mut seen = 0;
+    while let Some(p) = todo.pop() {
+        seen += 1;
+        if seen > 256 {
+            break;
+        }
+        total += io_bytes(p).unwrap_or(0);
+        todo.extend(children(p));
+    }
+    Some(total)
+}
+
+/// The child processes of `pid`, from every one of its threads.
+fn children(pid: u32) -> Vec<u32> {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    tasks
+        .flatten()
+        .filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok())
+        .flat_map(|s| {
+            s.split_whitespace()
+                .filter_map(|k| k.parse().ok())
+                .collect::<Vec<u32>>()
+        })
+        .collect()
+}
+
 /// Kills `child` and the processes it started (rsync's ssh), then reaps it.
 fn kill_tree(child: &mut Child) {
     let pid = child.id();
@@ -689,10 +724,10 @@ fn kill_tree(child: &mut Child) {
 }
 
 /// Waits for `child`. Kills it (and its children) when `stall` is set and
-/// its read and written bytes do not change for that long, or when
-/// `deadline` passes; `limit` is the bound the deadline stands for, for the
-/// message. A process whose counters cannot be read is bounded by the
-/// deadline only.
+/// its read and written bytes, and those of every process below it, do not
+/// change for that long, or when `deadline` passes; `limit` is the bound the
+/// deadline stands for, for the message. A process whose counters cannot be
+/// read is bounded by the deadline only.
 pub fn watch(
     child: &mut Child,
     stall: Option<Duration>,
@@ -700,7 +735,7 @@ pub fn watch(
     limit: Duration,
 ) -> Result<ExitStatus, Stop> {
     let pid = child.id();
-    let mut last = io_bytes(pid);
+    let mut last = tree_io_bytes(pid);
     let mut moved = Instant::now();
     loop {
         match child.try_wait() {
@@ -716,7 +751,7 @@ pub fn watch(
             kill_tree(child);
             return Err(Stop::OverLimit(limit));
         }
-        let io = io_bytes(pid);
+        let io = tree_io_bytes(pid);
         if io.is_none() || io != last {
             last = io;
             moved = now;
@@ -1464,6 +1499,29 @@ mod tests {
         assert_eq!(got, Err(Stop::Stalled(Duration::from_millis(500))));
         assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
         assert!(c.try_wait().unwrap().is_some(), "reaped");
+    }
+
+    /// rsync receiving a file moves no byte of its own: its forked receiver
+    /// and its ssh do. A child that moves bytes while the watched process
+    /// waits is no stall.
+    #[test]
+    fn bytes_a_child_moves_while_its_parent_waits_are_no_stall() {
+        let mut c = Command::new("sh")
+            .args([
+                "-c",
+                "( i=0; while [ $i -lt 20 ]; do echo xxxxxxxxxxxxxxxx; sleep 0.1; i=$((i+1)); done ) & wait",
+            ])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let limit = Duration::from_secs(20);
+        let got = watch(
+            &mut c,
+            Some(Duration::from_millis(700)),
+            Instant::now() + limit,
+            limit,
+        );
+        assert!(got.is_ok_and(|st| st.success()), "{got:?}");
     }
 
     #[test]
