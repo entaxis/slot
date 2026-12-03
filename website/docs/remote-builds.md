@@ -448,11 +448,16 @@ next to a record `<workspace-id>.json` of its repository, last use and size.
   <id> by a copy in 0.4s; 3 source file(s) differ from its sources and build again`, and its
   record names the workspace in `seeded_from`. A client that goes away during the copy ends its
   job at once; the copy finishes on its own.
-- **Eviction.** Before a remote job queues, the daemon deletes target directories and their
-  source copies, least recently used first, while together they take more than `slot serve
-  --cache-budget` GB, or while the disk has less than `--min-free-disk` free. A worktree with a
-  queued or running job is never deleted. The job's stderr and the journal name every deleted
-  workspace. `--cache-budget 0` (the default) leaves only the disk floor.
+- **Eviction.** Before a remote job queues, and once a minute without one, the daemon deletes
+  synced workspaces, source copy and target directory, least recently used first: every one that
+  no job and no sync used for `slot serve --cache-idle` (`24h`), and more while together they
+  take more than `--cache-budget` GB, or while the disk has less than `--min-free-disk` free. A
+  same-path workspace counts and goes with its tree at the client's path. A worktree with a
+  queued or running job, one a process works in, and a target directory another workspace
+  builds into are never deleted. The journal, and the stderr of a job whose start deleted any,
+  name every deleted workspace; `slot status` has a line `workspaces: …` with their number, size
+  and what the last pass deleted. `--cache-budget 0` and `--cache-idle off` (the defaults) leave
+  only the disk floor; the build node's provisioning sets 300 GB and `24h`.
 
 ## Warm the node after a merge
 

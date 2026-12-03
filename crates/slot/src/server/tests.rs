@@ -82,6 +82,8 @@ fn config(root: &Path, tokens: usize) -> Config {
         cpu_bound_gap: Duration::from_millis(cpu_limit::STARTING_MS as u64),
         cpu_pressure: None,
         cache_budget: 0,
+        cache_idle: Duration::ZERO,
+        cache_poll: Duration::from_millis(50),
         seed_copy: cache::SeedCopy::Reflink,
         evict: crate::evict::Settings {
             floor: 0,
@@ -1019,6 +1021,8 @@ fn history_survives_restart() {
         cpu_bound_gap: Duration::from_millis(cpu_limit::STARTING_MS as u64),
         cpu_pressure: None,
         cache_budget: 0,
+        cache_idle: Duration::ZERO,
+        cache_poll: Duration::from_millis(50),
         seed_copy: cache::SeedCopy::Reflink,
         evict: crate::evict::Settings {
             floor: 0,
@@ -4084,6 +4088,111 @@ fn a_target_directory_under_the_cache_root_is_not_known_to_eviction() {
         targets.into_keys().collect::<Vec<PathBuf>>(),
         [tree.join("target")]
     );
+}
+
+/// A same-path job of a node that writes 256 KiB into its target directory.
+const FILL_256K: &str = "t=${CARGO_TARGET_DIR:-target}; mkdir -p \"$t/debug\"; \
+                         head -c 262144 /dev/urandom > \"$t/debug/blob\"";
+
+/// Three same-path workspaces `a1`, `b1` and `c1` on a node whose daemon
+/// `f` serves, each linked from the workspace root as the siblings step of
+/// a sync links it; returns the tree of each id.
+fn node_trees(f: &Fixture) -> impl Fn(&str) -> PathBuf {
+    let home = f.root.join("home");
+    for id in ["a1", "b1", "c1"] {
+        let tree = home.join("trees").join(id);
+        std::fs::create_dir_all(&tree).unwrap();
+        crate::mirror::link(&f.root.join("ws"), id, &tree).unwrap();
+    }
+    move |id: &str| home.join("trees").join(id)
+}
+
+/// A node with a workspace budget and three synced workspaces that take
+/// more than it deletes the least recently used idle workspace, its source
+/// mirror and its target directory, before the next remote job starts; a
+/// workspace with a running job is kept, though it was used least recently.
+#[test]
+fn a_node_over_its_workspace_budget_deletes_the_least_recently_used_idle_workspace() {
+    const KIB: u64 = 1024;
+    let f = start_cfg(2, |c| {
+        c.same_path_roots = vec![c.ws_root.with_file_name("home")];
+        // One workspace of 256 KiB fits, two do not.
+        c.cache_budget = 400 * KIB;
+    });
+    let tree = node_trees(&f);
+    let cache = cache::Cache::new(&f.root.join("cache"), &f.root.join("ws"));
+    // a1 runs a job until the test ends it: used first, but busy.
+    let go = f.root.join("go-a1");
+    let hold = format!(
+        "{FILL_256K}; while [ ! -e {} ]; do sleep 0.02; done",
+        go.display()
+    );
+    let (c, id) = submit(&f, node_build(&f, "a1", &tree("a1"), None, &hold));
+    wait_for_jobs(&f, "a1's job to run", || {
+        state_of(&f, id) == JobState::Running
+    });
+    for ws in ["b1", "c1"] {
+        let r = run(&f, node_build(&f, ws, &tree(ws), None, FILL_256K));
+        assert_eq!(r.code, 0, "{r:?}");
+        wait_for_jobs(&f, "the size of the workspace to be recorded", || {
+            cache.meta(ws).bytes >= 256 * KIB
+        });
+    }
+    // The next remote job finds b1 gone and a1 and c1 kept.
+    let check = format!(
+        "test ! -e {b} && test ! -e {link} && test -e {a} && test -e {c}",
+        b = tree("b1").display(),
+        link = f.root.join("ws/b1").display(),
+        a = tree("a1").join("target/debug/blob").display(),
+        c = tree("c1").join("target/debug/blob").display(),
+    );
+    let r = run(&f, node_build(&f, "c1", &tree("c1"), None, &check));
+    assert_eq!(r.code, 0, "b1 is deleted, a1 and c1 are kept: {r:?}");
+    assert!(
+        !f.root.join("cache/target/b1.json").exists(),
+        "b1's record is gone"
+    );
+    std::fs::write(&go, "").unwrap();
+    assert_eq!(collect(c).code, 0);
+}
+
+/// A workspace no job used for longer than the idle age is deleted, its
+/// source mirror and its target directory, without any job starting; one
+/// used within it is kept.
+#[test]
+fn a_node_deletes_a_workspace_idle_past_the_idle_age_without_a_job() {
+    let f = start_cfg(2, |c| {
+        c.same_path_roots = vec![c.ws_root.with_file_name("home")];
+        c.cache_idle = Duration::from_secs(3600);
+    });
+    let tree = node_trees(&f);
+    let cache = cache::Cache::new(&f.root.join("cache"), &f.root.join("ws"));
+    for ws in ["a1", "b1"] {
+        let r = run(&f, node_build(&f, ws, &tree(ws), None, FILL_256K));
+        assert_eq!(r.code, 0, "{r:?}");
+        wait_for_jobs(&f, "the size of the workspace to be recorded", || {
+            cache.meta(ws).bytes > 0
+        });
+    }
+    // a1's last job started two hours ago.
+    let mut old = cache.meta("a1");
+    old.last_used_ms = now_ms() - 2 * 3600 * 1000;
+    std::fs::write(
+        f.root.join("cache/target/a1.json"),
+        serde_json::to_vec(&old).unwrap(),
+    )
+    .unwrap();
+    let jobs = f.server.state().done.len();
+    wait_for_jobs(&f, "the idle workspace to be deleted", || {
+        !tree("a1").exists()
+    });
+    assert!(!f.root.join("ws/a1").exists(), "its link is gone");
+    assert!(
+        tree("b1").join("target/debug/blob").exists(),
+        "used within the idle age"
+    );
+    assert!(tree("c1").exists(), "synced just now, never built: kept");
+    assert_eq!(f.server.state().done.len(), jobs, "no job started");
 }
 
 /// What a compile cache keys of a job's environment: its `CARGO_*`
