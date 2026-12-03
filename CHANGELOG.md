@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `slot --local <cmd>` runs the command here also while a build node is in the environment
+  (#213). With `SLOT_NODE`, `SLOT_HOST`, `SLOT_SSH` and `SLOT_REMOTE` exported (`eval "$(slot
+  nodes route)"`), `slot --local cargo build --release` queued, ran on the node and fetched the
+  artifact back: the binary ran `cargo` here, but the PATH shim in front of `cargo` and `go`
+  sent it through `slot run` again, to the node, or to this machine's daemon without the node
+  variables. `--local` now starts the command with `SLOT_SHIM_OFF=1`, so the shim runs what it
+  starts directly: no daemon, no sync, no fetch.
+
 ## 0.51.0 — 2026-12-03
 
 - A remote job gets the git state of the caller's tree, the same on every node (#209). A

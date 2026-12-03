@@ -1257,12 +1257,34 @@ pub fn nested() -> bool {
     std::env::var_os(crate::server::JOB_ENV).is_some_and(|v| !v.is_empty())
 }
 
+/// The variable that makes the PATH shim (`contrib/slot-shim`) run `cargo`,
+/// `go` and the rest directly instead of through slot.
+pub const SHIM_OFF_ENV: &str = "SLOT_SHIM_OFF";
+
+/// `slot --local`: runs `argv` here, without the daemon, and the commands
+/// it starts too. With [`SHIM_OFF_ENV`] set the PATH shim in front of
+/// `cargo` and `go` runs them directly; without it, `slot --local cargo
+/// build` ran the shim's `slot run -- cargo build`, which went to the
+/// daemon, or synced to the build node `SLOT_HOST` names and ran there.
+pub fn run_requested_local(argv: &[String]) -> i32 {
+    run_command(
+        Command::new(&argv[0])
+            .args(&argv[1..])
+            .env(SHIM_OFF_ENV, "1"),
+        &argv[0],
+    )
+}
+
 /// Runs `argv` here, without the daemon.
 pub fn run_local(argv: &[String]) -> i32 {
-    match Command::new(&argv[0]).args(&argv[1..]).status() {
+    run_command(Command::new(&argv[0]).args(&argv[1..]), &argv[0])
+}
+
+fn run_command(cmd: &mut Command, program: &str) -> i32 {
+    match cmd.status() {
         Ok(st) => st.code().unwrap_or_else(|| 128 + st.signal().unwrap_or(0)),
         Err(e) => {
-            eprintln!("slot: {}: {e}", argv[0]);
+            eprintln!("slot: {program}: {e}");
             127
         }
     }

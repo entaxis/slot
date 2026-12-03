@@ -151,7 +151,7 @@ fn build(
     needs: &[String],
 ) -> i32 {
     if local {
-        return client::run_local(argv);
+        return client::run_requested_local(argv);
     }
     if slot::runs_here::deletes_output_only(argv) {
         eprintln!(
