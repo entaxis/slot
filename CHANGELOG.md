@@ -19,6 +19,16 @@
   `--cache-budget`) and `WORKSPACE_IDLE` (default `24h`, from `1h`, or `off`, for
   `--cache-idle`); `provision.sh` passes both to `slot serve`, so `check` shows the unit as
   drifted until `apply`.
+
+## 0.49.0 — 2026-12-03
+
+- Jobs that wait for a device get it in the order of the queue (#193). Each waiting job looked
+  at the device on its own, and the first to look after a unit came free took it: with three
+  jobs that need the one GPU, the third could start before the second (a counterexample of the
+  model checker on the device-placement contract). A job now stands in the device's line from
+  its first look until it claims its start, and a free unit goes to the job of the line served
+  first, by level and then age, as slots do; the others wait with `waiting: device gpu: goes
+  to job N first`. A test walks every interleaving of the jobs' looks and claims.
 - The web UI's gate no longer fails a change on a loaded build node (#191). A cancel of the UX
   step could leave its command running: `ui/ux/deadline.ts` took SIGINT, SIGTERM and SIGHUP
   only after it had started the command, so a cancel in that moment ended the step and not what

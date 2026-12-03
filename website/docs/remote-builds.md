@@ -885,10 +885,14 @@ in `/dev/dri` (`renderD*`) when it starts. A node advertises its devices in its 
   that needs the GPU waits, outside the queue for slots, until the first ended; jobs that need
   no device start meanwhile. `gpu=2` lets two share it. The node's daemon does the same for the
   jobs it is handed.
+- Jobs that wait for a device get it in the order of the queue: by level, then the oldest
+  first, as for slots. A unit that comes free goes to the job served first, whichever job
+  looks first.
 - `slot status` prints the reason under the job: `local: needs gpu` when no node that takes
-  jobs advertises the device, and `waiting: device gpu: in use by job 12` while it waits for a
-  unit (`device gpu: not on this host; waiting for a build node with it` while it waits for a
-  node). The job's `waits` counts that time as `device`.
+  jobs advertises the device, `waiting: device gpu: in use by job 12` while it waits for a
+  unit, and `waiting: device gpu: goes to job 13 first` while the free unit goes to a job served
+  before it (`device gpu: not on this host; waiting for a build node with it` while it waits
+  for a node). The job's `waits` counts that time as `device`.
 - A job that needs a device neither this host nor a node has (nor a node that has not answered
   yet) is refused before it queues, with exit 2: `slot: the job needs gpu: this host has no gpu
   (slot serve --devices: none) and no build node that takes jobs has it; not queued`.

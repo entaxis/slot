@@ -360,6 +360,10 @@ struct Live {
     /// It claimed its start: with admission by share it holds no slot, so
     /// `held` does not tell a job that is about to start from a queued one.
     claimed: bool,
+    /// It looked at the devices it needs here ([`Server::device_ready`]):
+    /// until it claims its start it stands in their line, and the jobs
+    /// served after it that need them wait behind it ([`device_verdict`]).
+    device_line: bool,
     /// It may go to a remote node ([`spill`]) and has not been there.
     spillable: bool,
     /// The target directory its environment names (`CARGO_TARGET_DIR`,
@@ -399,31 +403,71 @@ fn build_dir(l: &Live) -> Option<&str> {
         .then_some(l.job.target_dir.as_str())
 }
 
-/// The jobs in `active` that compile into the target directory of job `id`;
-/// `None` when `id` is not a local cargo job that compiles. Of several jobs
-/// of one kind it names the one with the lowest id (`ahead`: the one served
-/// first).
-/// Why job `id`, which needs the devices `needs`, may not start on this host
-/// with the devices `have` ([`crate::devices::wait`]): the units are held by
-/// the jobs of `active` that claimed their start here and need them. A job
-/// handed to a node holds none here.
+/// A job of the table as the devices of this host see it
+/// ([`device_verdict`]).
+#[derive(Debug, Clone, Copy)]
+struct DeviceSeat<'a> {
+    id: i64,
+    priority: Priority,
+    needs: &'a [String],
+    /// It claimed its start here: it holds a unit of each device it needs.
+    holds: bool,
+    /// It stands in the line for its devices here: it looked at them and
+    /// has not claimed its start ([`Live::device_line`]).
+    waits: bool,
+}
+
+/// The jobs of `active` that need a device and are on this host (a job
+/// handed to a node holds none here and waits for none here).
+fn device_seats(active: &BTreeMap<i64, Live>) -> impl Iterator<Item = DeviceSeat<'_>> {
+    active
+        .iter()
+        .filter(|(_, l)| !l.job.needs.is_empty() && matches!(l.job.node.as_str(), "" | LOCAL_NODE))
+        .map(|(o, l)| DeviceSeat {
+            id: *o,
+            priority: l.job.priority,
+            needs: &l.job.needs,
+            holds: l.claimed,
+            waits: l.device_line && !l.claimed,
+        })
+}
+
+/// Why job `me` (its level and id), which needs the devices `needs`, may not
+/// start on this host with the devices `have` ([`crate::devices::wait`]):
+/// the units are held by the seats that claimed their start, or the units
+/// left go to the seats in the line that are served first (higher level,
+/// else older). So the jobs that wait for a device get it in the order of
+/// the queue, whichever of them looks first after a unit came free (#193).
+fn device_verdict<'a>(
+    seats: impl IntoIterator<Item = DeviceSeat<'a>>,
+    have: &crate::devices::Devices,
+    me: (Priority, i64),
+    needs: &[String],
+) -> Option<String> {
+    let mut holders: Vec<(i64, &[String])> = Vec::new();
+    let mut ahead: Vec<(i64, &[String])> = Vec::new();
+    for s in seats {
+        if s.id == me.1 {
+            continue;
+        }
+        if s.holds {
+            holders.push((s.id, s.needs));
+        } else if s.waits && (s.priority, s.id) < me {
+            ahead.push((s.id, s.needs));
+        }
+    }
+    crate::devices::wait(needs, have, &holders, &ahead)
+}
+
+/// [`device_verdict`] of job `id` over the table `active`.
 fn device_wait(
     active: &BTreeMap<i64, Live>,
     have: &crate::devices::Devices,
     id: i64,
     needs: &[String],
 ) -> Option<String> {
-    let holders: Vec<(i64, &[String])> = active
-        .iter()
-        .filter(|(o, l)| {
-            **o != id
-                && l.claimed
-                && !l.job.needs.is_empty()
-                && matches!(l.job.node.as_str(), "" | LOCAL_NODE)
-        })
-        .map(|(o, l)| (*o, l.job.needs.as_slice()))
-        .collect();
-    crate::devices::wait(needs, have, &holders)
+    let priority = active.get(&id).map_or(Priority::Normal, |l| l.job.priority);
+    device_verdict(device_seats(active), have, (priority, id), needs)
 }
 
 /// How the wait of a job for the devices it needs ended
@@ -440,6 +484,10 @@ enum DeviceReady {
     Nowhere(String),
 }
 
+/// The jobs in `active` that compile into the target directory of job `id`;
+/// `None` when `id` is not a local cargo job that compiles. Of several jobs
+/// of one kind it names the one with the lowest id (`ahead`: the one served
+/// first).
 fn target_use(active: &BTreeMap<i64, Live>, id: i64, now: i64, settle: i64) -> Option<TargetUse> {
     let me = active.get(&id)?;
     let dir = build_dir(me)?;
@@ -1557,6 +1605,7 @@ impl Server {
                     share: r.job.share.unwrap_or(f64::from(r.job.tokens.max(1))),
                     claimed: true,
                     spillable: false,
+                    device_line: false,
                     env_target: crate::evict::pid_env_target(r.pid, Path::new(&r.job.cwd)),
                     job: r.job,
                     pid: Some(r.pid),
@@ -2242,6 +2291,7 @@ impl Server {
                     share,
                     claimed: false,
                     spillable: false,
+                    device_line: false,
                     // A job that arrived with a workspace builds where the
                     // daemon says, whatever its client's environment names.
                     env_target: match &req.workspace {
@@ -2502,7 +2552,8 @@ impl Server {
                 let cpu = self.cpu_verdict(&g, cpu_limits, id, now_ms());
                 let cpu_held = matches!(cpu, cpu_limit::Verdict::Held(_));
                 // Of two jobs that need the last unit of a device, the one
-                // that claims first under this lock takes it.
+                // served first takes it: the other sees it in the line, or
+                // holding the unit once it claimed under this lock.
                 let device_held = !req.needs.is_empty()
                     && device_wait(&g.active, &self.cfg.devices, id, &req.needs).is_some();
                 if *self.upgrading.borrow() || g.handing_over || taken || cpu_held || device_held {
@@ -3372,7 +3423,9 @@ impl Server {
 
     /// Waits until job `id`, which needs the devices `needs`, may start here
     /// as far as they go ([`device_wait`]), outside the queue for slots, so
-    /// the jobs behind it start meanwhile. A job that may go to a node
+    /// the jobs behind it start meanwhile. From its first look it stands in
+    /// the line for them ([`Live::device_line`]), so a unit that comes free
+    /// goes to the job served first. A job that may go to a node
     /// (`may_spill`) leaves the wait with a place on one that has the devices
     /// and room.
     /// Tells the client once why it waits (`told`).
@@ -3393,8 +3446,14 @@ impl Server {
             ));
         }
         loop {
+            // It takes its place in the line under the same lock as it
+            // looks, so of two jobs that look the one served after the
+            // other sees it.
             let wait = {
-                let g = self.inner.lock().expect("server lock");
+                let mut g = self.inner.lock().expect("server lock");
+                if let Some(l) = g.active.get_mut(&id) {
+                    l.device_line = true;
+                }
                 device_wait(&g.active, &self.cfg.devices, id, needs)
             };
             let reason = match &wait {
@@ -3405,6 +3464,9 @@ impl Server {
             let changed = {
                 let mut g = self.inner.lock().expect("server lock");
                 g.active.get_mut(&id).is_some_and(|l| {
+                    // It waits outside the queue: the jobs held for the
+                    // host's CPUs behind it do not wait for it.
+                    l.cpu_wait &= wait.is_none();
                     crate::waits::set(
                         &mut l.job,
                         &mut l.holding,
