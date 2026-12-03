@@ -104,25 +104,34 @@ fn local_runs_here_with_a_node_in_the_environment() {
     let here = format!("{} job=none\n", s.tree.display());
     for (node, env) in [
         (true, &[][..]),
+        // Without a node the command went to this machine's daemon, under
+        // its run-time limit: `--timeout` is ignored with `--local`.
         (false, &[][..]),
         // A nested call: the command is a slot job's, so its shim runs it
         // directly whatever the flag.
         (true, &[("SLOT_JOB", "7")][..]),
     ] {
-        for tool in ["cargo", "go"] {
-            let out = s.slot(&d, node, &["--local", tool, "build"], env);
-            let err = String::from_utf8_lossy(&out.stderr);
-            let case = format!("node {node}, {env:?}, slot --local {tool} build");
-            assert!(out.status.success(), "{case}: {}: {err}", out.status);
-            let want = if env.is_empty() {
-                here.clone()
-            } else {
-                format!("{} job=7\n", s.tree.display())
-            };
-            assert_eq!(s.ran(), want, "{case}: did not run here: {err}");
-            assert_eq!(s.node_calls(), "", "{case}: the node got a call: {err}");
-            assert_eq!(jobs(&d), "", "{case}: a daemon ran a job: {err}");
-            assert!(!err.contains("fetched"), "{case}: {err}");
+        for args in [
+            &["--local"][..],
+            &["--timeout", "30m", "--local"][..],
+            &["--local", "--timeout", "30m"][..],
+        ] {
+            for tool in ["cargo", "go"] {
+                let argv = [args, &[tool, "build"]].concat();
+                let out = s.slot(&d, node, &argv, env);
+                let err = String::from_utf8_lossy(&out.stderr);
+                let case = format!("node {node}, {env:?}, slot {}", argv.join(" "));
+                assert!(out.status.success(), "{case}: {}: {err}", out.status);
+                let want = if env.is_empty() {
+                    here.clone()
+                } else {
+                    format!("{} job=7\n", s.tree.display())
+                };
+                assert_eq!(s.ran(), want, "{case}: did not run here: {err}");
+                assert_eq!(s.node_calls(), "", "{case}: the node got a call: {err}");
+                assert_eq!(jobs(&d), "", "{case}: a daemon ran a job: {err}");
+                assert!(!err.contains("fetched"), "{case}: {err}");
+            }
         }
     }
 }
