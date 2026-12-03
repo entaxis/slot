@@ -67,8 +67,9 @@ editors and rust-analyzer (`slot cargo clean` runs here too and cleans this mach
 The job's standard input is empty: an interactive command (a prompt, a REPL) does not work through
 slot. Interrupting `slot` (Ctrl-C, a tool timeout, killing it) cancels the job, kills its process
 group and returns its slots. From another shell, `slot cancel` lists the queued and running jobs,
-here and on build nodes, each with the call that cancels it; `slot cancel --session` cancels
-every job of this session, `slot cancel --tree <dir>` every job of a worktree.
+here and on build nodes, each with the call that cancels it; `slot cancel <id>` takes any id
+`slot status` lists, a build node's job included; `slot cancel --session` cancels every job of
+this session, `slot cancel --tree <dir>` every job of a worktree.
 
 ## Waiting and reading the queue
 

@@ -274,7 +274,7 @@ Cancel a queued or running job you submitted, here or on a build node, or list t
 slot cancel [OPTIONS] [ID]
 ```
 
-- `<ID>`: Job id, as `slot status` shows it (`#12` or `12`); a node's job with `--node`. Without an id, `--tree` or `--session`: list the queued and running jobs, here and on the nodes, each with the call that cancels it
+- `<ID>`: Job id, as `slot status` shows it (`#12` or `12`): a job here, or, when none here has the id, the node's job shown as `#7089 on <node>`; with `--node`, that node's job. Without an id, `--tree` or `--session`: list the queued and running jobs, here and on the nodes, each with the call that cancels it
 - `--node`: The build node that runs the job: the id is the one that node gave it (`slot status` shows `#7089 on <node>`), and the node ends it. With `--tree` or `--session`, or to list: only that node's jobs (`local` for this machine's)
 - `--tree`: Cancel every queued or running job whose directory is this one or lies below it, here and on the nodes
 - `--session`: Cancel every queued or running job of this agent session, here and on the nodes; without a value, the session of this shell (`CLAUDE_CODE_SESSION_ID`)

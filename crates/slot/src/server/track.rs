@@ -7,16 +7,20 @@
 //! `active` from then on, `queued` with the phase `syncing`, then `queued
 //! on <host>`, `running` once the server started it and an ended job of
 //! `done` with its exit code. When the connection closes without an exit,
-//! the row ends as cancelled. A job this daemon handed to a node is a row
-//! already: its client names it ([`Track::job`]) and that row shows the
-//! phase while the client syncs.
+//! the row ends as cancelled; `slot cancel <id>` of the row ends its client
+//! ([`Server::cancel_tracked`]). A job this daemon handed to a node is a
+//! row already: its client names it ([`Track::job`]) and that row shows
+//! the phase while the client syncs.
 //!
 //! The rows are not written to the job log: the server that ran the job
 //! logs it. They are not passed on at a handover: the connection closes,
 //! and the client registers its job again.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt as _, BufReader};
 use tokio::net::unix::OwnedReadHalf;
 
@@ -27,6 +31,19 @@ use crate::waits::Holding;
 
 /// Bytes of a line a tracking client may send.
 const LINE_MAX: u64 = 4096;
+
+/// Why a row of its own ended when `slot cancel` ended its client.
+const CANCELLED: &str = "cancelled by `slot cancel`";
+
+/// The client of a row of its own, from its connection (`SO_PEERCRED`):
+/// what `slot cancel` stops and who may.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Client {
+    /// Its process id; `None` when unknown.
+    pub pid: Option<i32>,
+    /// Its user id; `None` when unknown.
+    pub uid: Option<u32>,
+}
 
 /// The row of a tracked job of `req` with id `id`, queued at `now`.
 fn row(id: i64, req: &Request, t: &Track, now: i64) -> Job {
@@ -136,12 +153,13 @@ fn apply(j: &mut Job, holding: &mut Option<Holding>, u: &TrackUpdate, now: i64) 
 
 impl Server {
     /// Shows the job of the tracking client of `req` until its connection
-    /// `rd` closes; `peer` is the client's process id.
+    /// `rd` closes; `peer` is the client's process id, `uid` its user id.
     pub(super) async fn track(
         self: Arc<Self>,
         req: Request,
         rd: BufReader<OwnedReadHalf>,
         peer: Option<i32>,
+        uid: Option<u32>,
     ) {
         let Some(t) = req.track.clone() else { return };
         // Only the client of a handed job names it: its process is the job's.
@@ -161,6 +179,7 @@ impl Server {
             g.next_id += 1;
             let id = g.next_id;
             g.tracked.insert(id, row(id, &req, &t, now_ms()));
+            g.tracked_clients.insert(id, Client { pid: peer, uid });
             id
         };
         self.publish_tracked(id, t.job.is_some());
@@ -185,6 +204,58 @@ impl Server {
         if !ended {
             self.close_tracked(id, t.job.is_some(), &mut holding);
         }
+        if t.job.is_none() {
+            let mut g = self.inner.lock().expect("server lock");
+            g.tracked_clients.remove(&id);
+        }
+    }
+
+    /// `slot cancel <id>` from a client with user id `uid` of a row of its
+    /// own: the job's process here is its remote-mode client, so the client
+    /// gets SIGTERM, as from its terminal. It closes its connection to the
+    /// node, whose daemon ends the job, and exits; the row ends as
+    /// cancelled. Waits up to 10 s for the row to end.
+    pub(super) async fn cancel_tracked(&self, id: i64, uid: Option<u32>) -> (i32, String) {
+        let pid = {
+            let mut g = self.inner.lock().expect("server lock");
+            // A row that ended is not cancelled: its client only finishes.
+            let Some(c) = g
+                .tracked_clients
+                .get(&id)
+                .copied()
+                .filter(|_| g.tracked.contains_key(&id))
+            else {
+                return (1, format!("slot: job {id} is not queued or running"));
+            };
+            if uid.is_none() || c.uid != uid {
+                return (1, format!("slot: job {id} belongs to another user"));
+            }
+            let Some(pid) = c.pid else {
+                return (
+                    1,
+                    format!("slot: job {id}: the process of its client is not known"),
+                );
+            };
+            if let Some(j) = g.tracked.get_mut(&id) {
+                j.cancel_reason = CANCELLED.into();
+            }
+            pid
+        };
+        let _ = kill(Pid::from_raw(pid), Signal::SIGTERM);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if !self
+                .inner
+                .lock()
+                .expect("server lock")
+                .tracked
+                .contains_key(&id)
+            {
+                return (0, format!("slot: job {id} cancelled"));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        (1, format!("slot: job {id} still stopping after 10s"))
     }
 
     /// Applies `u` to tracked job `id` (`handed`: a row of `active`);
@@ -260,11 +331,14 @@ impl Server {
                 job.state = JobState::Cancelled;
                 job.exit = -1;
                 job.ended_ms = now;
-                job.cancel_reason = if job.phase.is_empty() {
-                    "its client ended".into()
-                } else {
-                    format!("its client ended while {}", job.phase)
-                };
+                // `slot cancel` names itself; else the client went away.
+                if job.cancel_reason.is_empty() {
+                    job.cancel_reason = if job.phase.is_empty() {
+                        "its client ended".into()
+                    } else {
+                        format!("its client ended while {}", job.phase)
+                    };
+                }
                 job.phase.clear();
                 job.read_bytes = None;
                 g.done.push_back(Done {
