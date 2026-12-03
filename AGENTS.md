@@ -219,6 +219,10 @@ operator merges after its own scan of the diff. A change that widens what the no
 
 `main` takes changes only through a pull request whose required checks passed
 (`common / Security and privacy`, `gate`, `Build documentation`); a direct push is refused.
+`common / Security and privacy` comes from `.github/workflows/shared-gates.yml`, which runs on
+`pull_request`, not `pull_request_target`: GitHub blocks `pull_request_target` on public
+repositories without an Actions event policy since 2026-12-02, and such a run ends in
+`startup_failure`. A PR from a fork gets no secrets, so its run fails for want of the gates policy.
 
 1. Push a branch as the bot and open the PR with `b10x-gates gh --repo . --repository
    beyond10x/slot -- pr create --base main --head <branch> --title … --body-file <file>`.
