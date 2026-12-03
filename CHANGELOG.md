@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- A remote job gets the git state of the caller's tree, the same on every node (#209). A
+  build that labels its binary from git (`git rev-parse HEAD`, `git status --porcelain`) got
+  `clean` or `dirty` on one node and no commit on another: what git found there was a side
+  effect of the node's past. A mirror's sync left `.git` out and also kept the mirror's own
+  `.git` from `--delete`, so a `.git` an earlier sync or mechanism left there (or the tree a
+  same-path job left behind the mirror's link) answered with its old commit; a same-path
+  tree's git directory went in a sync whose failure the job ran past, so a node that never
+  got it had none and one that got it earlier kept the old one. Now every remote job, by
+  `SLOT_HOST` and handed to a node alike, gets `SLOT_GIT_HEAD` (the full sha), `SLOT_GIT_DIRTY`
+  (`1` when `git status --porcelain` lists anything, else `0`) and `SLOT_GIT_BRANCH` (not set
+  on a detached head), read on the caller's machine; a value forwarded in `SLOT_ENV` or in the
+  server daemon's environment is replaced. A mirror's sync deletes the `.git` it holds (the
+  rule is the sender's only, `--filter=-s /.git`). The failed git directory sync of a
+  same-path job says that git in the job reads what the node held before.
 - The fetch tests no longer fail a gate now and then (#203). They exec'd a fake `cargo` script
   they had just written, and another test thread's fork could still hold it open for writing,
   so the exec failed with `Text file busy` and the assert printed only the flag. They now run

@@ -165,6 +165,14 @@ impl Default for Bounds {
 pub const SYNC_IGNORED_ENV: &str = "SLOT_SYNC_IGNORED";
 /// The filter that applies every `.gitignore` of a tree.
 pub const GITIGNORE_FILTER: &str = "--filter=:- .gitignore";
+/// The `.git` rule of a sync to a mirror (not same-path): this tree's
+/// `.git` is not sent, and, the rule being the sender's only (`-s`), it
+/// does not keep the server's from `--delete`. A `.git` an earlier sync or
+/// mechanism left in the mirror (or the tree a same-path job left behind
+/// the mirror's link) is deleted: git in a job would read that commit, not
+/// the caller's, and one node would answer otherwise than another. A job
+/// reads the caller's git state from `SLOT_GIT_*` ([`crate::git_state`]).
+pub const MIRROR_GIT_FILTER: &str = "--filter=-s /.git";
 /// Directory under the runtime directory that holds, per mirror, the files
 /// its last sync sent.
 pub const SENT_DIR: &str = "slot-sent";
@@ -1246,11 +1254,12 @@ pub fn sync(
     let t0 = Instant::now();
     let deadline = t0 + b.limit;
     // A same-path mirror keeps a linked worktree's `.git` file; the git
-    // directories follow in syncs of their own (`sync_extra`).
+    // directories follow in syncs of their own (`sync_extra`). A mirror
+    // gets no `.git` and keeps none ([`MIRROR_GIT_FILTER`]).
     let git = if r.same_path {
         "--exclude=/.git/"
     } else {
-        "--exclude=/.git"
+        MIRROR_GIT_FILTER
     };
     let mut filters = Vec::new();
     if !b.send_ignored {
