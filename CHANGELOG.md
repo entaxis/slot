@@ -19,6 +19,13 @@
   cluster page's enter transitions held each test about 1.3 s), the screen-only user waits for
   the answer to its action instead of 0.2 to 0.9 s, axe-core reports only violations, and the
   screenshot of each state is taken only in a round (`UX_ALL=1`), its only reader.
+- Repeated remote `cargo test --no-run` builds leave one copy of each test binary in the local
+  target directory with cargo 1.100 too (#195). cargo 1.100 puts each binary in a build-unit
+  directory of its own (`<profile>/build/<pkg>/<hash>/out/`), and the removal of superseded
+  copies looked only in the directory the new copy went to, so every new hash added one copy.
+  It now looks in the same place of every unit directory of the package, and removes a unit
+  directory it left empty. A file fetched with `--fetch target/…` removes the copies it
+  supersedes the same way, in both layouts, and its line names what it removed.
 - The shared source gates (`common / Security and privacy`) run on `pull_request` instead of
   `pull_request_target`. GitHub has blocked `pull_request_target` on public repositories without
   an Actions event policy since 2026-12-02, so every pull request's run of the required check
