@@ -1,11 +1,12 @@
 //! `slot cancel`: which queued and running jobs a call names, and how each
 //! is stopped.
 //!
-//! A call names one job by its id, a node's job by the id that node gave
-//! it and the node (`--node`), or every job of a tree (`--tree`) or of an
-//! agent session (`--session`). A call that names none lists the jobs, each
-//! with the call that cancels it. The jobs are the rows of the daemon's
-//! `GET /api/state`: its own jobs and the jobs its nodes report.
+//! A call names one job by its id as `slot status` lists it, a node's job
+//! by the id that node gave it and the node (`--node`), or every job of a
+//! tree (`--tree`) or of an agent session (`--session`). A call that names
+//! none lists the jobs, each with the call that cancels it. The jobs are
+//! the rows of the daemon's `GET /api/state`: its own jobs and the jobs its
+//! nodes report.
 //!
 //! A job of this daemon, one it handed to a node included, is cancelled
 //! through the daemon's socket: the daemon ends the job's process group,
@@ -14,7 +15,9 @@
 //! cancelled on the node: `slot cancel <id>` over the node's ssh line from
 //! the host configuration file, the step its `slot shell` already admits;
 //! the node daemon ends the job's process group. A node's row that is the
-//! far end of a job this daemon handed it is left to that job.
+//! far end of a job this daemon handed it is left to that job. The row of
+//! a client here that sent its job to a node itself (`direct`) is this
+//! daemon's: the daemon ends that client, and so the node's job.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -144,6 +147,54 @@ pub fn select(st: &State, sel: &Selector) -> Vec<Target> {
         .collect()
 }
 
+/// The running handed job of this daemon whose far end on its node is `j`:
+/// the same node, directory and command.
+fn handed_for<'a>(st: &'a State, j: &Job) -> Option<&'a Job> {
+    st.active.iter().find(|h| {
+        !h.from_node
+            && h.state == JobState::Running
+            && !on_node(h, LOCAL_NODE)
+            && h.node == j.node
+            && h.cwd == j.cwd
+            && h.argv == j.argv
+    })
+}
+
+/// What `slot cancel <id>` without `--node` takes, as `slot status` lists
+/// the jobs of `st`: this daemon's job of that id (a job a client here
+/// sends to a node directly included); else the node's job that `slot
+/// status` shows as `#<id> on <node>`, through the handed job here when it
+/// is the far end of one. `Err` with the calls when several nodes list
+/// the id. With none, this daemon's id: its answer says so.
+pub fn by_id(st: &State, id: i64) -> Result<Target, Vec<Target>> {
+    let live = |j: &&Job| matches!(j.state, JobState::Queued | JobState::Running);
+    if st
+        .active
+        .iter()
+        .filter(live)
+        .any(|j| !j.from_node && j.id == id)
+    {
+        return Ok(Target::Here(id));
+    }
+    let mut theirs: Vec<Target> = Vec::new();
+    for j in st
+        .active
+        .iter()
+        .filter(live)
+        .filter(|j| j.from_node && j.id == id)
+    {
+        let t = handed_for(st, j).map_or_else(|| Target::of(j), |h| Target::Here(h.id));
+        if !theirs.contains(&t) {
+            theirs.push(t);
+        }
+    }
+    match theirs.len() {
+        0 => Ok(Target::Here(id)),
+        1 => Ok(theirs.remove(0)),
+        _ => Err(theirs),
+    }
+}
+
 /// The list a call that names no job prints: each queued or running job
 /// `sel` takes as `slot status` shows it, and the call that cancels it.
 pub fn render_list(st: &State, sel: &Selector) -> String {
@@ -204,14 +255,40 @@ pub fn one(t: &Target, s: &Settings, cluster_file: &Path) -> i32 {
     }
 }
 
+/// `slot cancel <id>` without `--node`: the job `slot status` lists with
+/// that id ([`by_id`]); the daemon's when its list cannot be read.
+fn one_id(id: i64, http: &str, cluster_file: &Path, s: &Settings) -> i32 {
+    let Ok(st) = crate::status::fetch(http) else {
+        return client::cancel(id, s);
+    };
+    match by_id(&st, id) {
+        Ok(Target::Here(h)) if h == id => client::cancel(id, s),
+        Ok(t) => {
+            eprintln!("slot: job {id}: {}", t.call());
+            one(&t, s, cluster_file)
+        }
+        Err(calls) => {
+            eprintln!("slot: job {id} is listed by more than one node; name it:");
+            for t in calls {
+                eprintln!("    {}", t.call());
+            }
+            2
+        }
+    }
+}
+
 /// `slot cancel`: lists the jobs, or cancels the ones `sel` names. A call
-/// with an id and no node keeps what it did before nodes: with `SLOT_HOST`
-/// set it cancels the job of that id on that host. Returns the exit code:
+/// with an id and no node takes the job `slot status` lists with that id
+/// ([`by_id`]); with `SLOT_HOST` set it cancels the job of that id on that
+/// host, as before nodes. Returns the exit code:
 /// 0 when every job named was cancelled, the code of the last that was
 /// not, 1 when the call named none.
 pub fn run(sel: &Selector, http: &str, cluster_file: &Path, s: &Settings) -> i32 {
     if let (Some(id), None) = (sel.id, &sel.node) {
-        return client::cancel(id, s);
+        if s.host.is_some() {
+            return client::cancel(id, s);
+        }
+        return one_id(id, http, cluster_file, s);
     }
     let st = if sel.id.is_some() {
         State::default()
@@ -339,6 +416,41 @@ mod tests {
         assert_eq!(
             select(&state(), &one(Some("n1"))),
             [Target::Node("n1".into(), 7089)]
+        );
+    }
+
+    /// `slot cancel <id>` takes the job `slot status` lists with that id:
+    /// this daemon's first, then a node's alone, a handed job's far end by
+    /// the handed job; an id two nodes list names neither.
+    #[test]
+    fn an_id_alone_takes_the_job_status_lists_with_it() {
+        let mut st = state();
+        let mut direct = job(40, "n1", false, "/w/c", "s1");
+        direct.state = JobState::Queued;
+        direct.direct = true;
+        st.active.push(direct);
+        st.active.push(job(4, "n2", true, "/w/x", "s1"));
+        st.active.push(job(77, "n1", true, "/w/y", "s1"));
+        st.active.push(job(77, "n2", true, "/w/z", "s1"));
+        assert_eq!(by_id(&st, 4), Ok(Target::Here(4)), "this daemon's first");
+        assert_eq!(by_id(&st, 40), Ok(Target::Here(40)), "a direct job's row");
+        assert_eq!(by_id(&st, 7090), Ok(Target::Node("n1".into(), 7090)));
+        assert_eq!(
+            by_id(&st, 7089),
+            Ok(Target::Here(12)),
+            "a handed job's far end"
+        );
+        assert_eq!(
+            by_id(&st, 6),
+            Ok(Target::Here(6)),
+            "an ended job: the daemon answers"
+        );
+        assert_eq!(
+            by_id(&st, 77),
+            Err(vec![
+                Target::Node("n1".into(), 77),
+                Target::Node("n2".into(), 77)
+            ])
         );
     }
 

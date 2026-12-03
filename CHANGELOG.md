@@ -9,6 +9,18 @@
   It now looks in the same place of every unit directory of the package, and removes a unit
   directory it left empty. A file fetched with `--fetch target/…` removes the copies it
   supersedes the same way, in both layouts, and its line names what it removed.
+- Every id `slot status` lists is one `slot cancel <id>` acts on, and a job whose client ended
+  leaves the lists at once (#192). Before, a remote job's row on the workstation (`direct`, from
+  `SLOT_HOST`) was listed and `slot cancel` even printed `slot cancel <id>` for it, but the
+  daemon looked only at the jobs it runs and answered `job <id> is not queued or running`; the
+  daemon now ends such a job's client with SIGTERM, as from its terminal, which closes its
+  connection to the node, whose daemon ends the job, and the row ends as cancelled by
+  `slot cancel`. `slot cancel <id>` without `--node` of an id that only a node's job has
+  (`#7089 on build-1` in `slot status`) cancels that job on its node, or the handed job here
+  that stands for it; an id that two nodes list is refused with the call for each. And a node
+  that seeds a new workspace's target directory from a sibling's before the job waits for
+  slots, a copy that may take minutes, kept the job listed as queued until the copy was done
+  when its client ended meanwhile; the job now ends at once, and the copy finishes on its own.
 - A priority rule set on an endpoint reaches the jobs queued on its build nodes. A node orders its
   queue by its own rules, so `slot priority set <repo> low` left every job already queued there at
   `normal`. The `state` step now carries a node's rules, and the endpoint sends a rule a node
