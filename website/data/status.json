@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
   "asOf": "2026-12-03",
-  "source": "CHANGELOG.md 0.1.0 to 0.50.0 and docs/design.md sections 10 to 26",
+  "source": "CHANGELOG.md 0.1.0 to 0.51.0 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -387,6 +387,13 @@
       "status": "shipped",
       "detail": "slot --needs gpu (SLOT_NEEDS, or [needs] in .slot.toml) runs a job only where the device is: here when this host has it, else on a build node that advertises it, never on one without it; the job holds one unit of the device while it runs (0.49.0).",
       "href": "/docs/remote-builds#jobs-that-need-a-device"
+    },
+    {
+      "area": "Remote",
+      "label": "Git state of the job",
+      "status": "shipped",
+      "detail": "Every remote job gets SLOT_GIT_HEAD, SLOT_GIT_DIRTY and SLOT_GIT_BRANCH read from the caller's tree, the same on every node, and a mirror's sync deletes the .git it held (0.51.0).",
+      "href": "/docs/remote-builds#git-state-of-the-job"
     },
     {
       "area": "Remote",
