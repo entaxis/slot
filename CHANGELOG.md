@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.52.0 — 2026-12-03
+
 - `slot --local <cmd>` runs the command here also while a build node is in the environment
   (#213). With `SLOT_NODE`, `SLOT_HOST`, `SLOT_SSH` and `SLOT_REMOTE` exported (`eval "$(slot
   nodes route)"`), `slot --local cargo build --release` queued, ran on the node and fetched the
