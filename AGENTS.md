@@ -109,7 +109,7 @@ tests and the tests it is in (the script sets `STEP_DEADLINE_AT`). At 120 s of r
 gets SIGINT, 3 s later everything it started is killed, the web server in its own session
 included; the script exits 124 and the task fails. Pass or fail, the script's last line is the
 time the step took. The commands are not a nested `task`: Task copies the output of what it runs
-and drops what is printed after it left. Two things keep a test short, and a new test keeps both:
+and drops what is printed after it left. Three things keep a test short, and a new test keeps them:
 
 - A scenario step waits for the page, not for a fixed time: `run.step()` moves the page's timers
   1.1 s ahead (`page.clock.fastForward`), then waits until no request of the page is in flight and
@@ -117,6 +117,12 @@ and drops what is printed after it left. Two things keep a test short, and a new
 - axe-core is loaded into a page once and run in it at every state (`axeSerious` in
   `ui/ux/probes.ts` and `website/ux/probes.ts`), not loaded again per state and merged in a
   second page.
+- Nothing waits on the machine's clock for what a test can make happen (#191): before axe-core
+  runs, `axeSerious` in `ui/ux/probes.ts` moves every finite animation to its end; the
+  screen-only user waits for the answer to its action (the output pane, the headroom PUT, the
+  node heading), then `run.settle()`; `ui/ux/deadline.test.ts` drives the step deadline with
+  mocked timers and waits for a process by an event. The UI's layout gate takes a screenshot of
+  each state only in a round (`UX_ALL=1`).
 
 - A change that improves a metric runs `node ux/ratchet.ts --update` and commits the new baseline
   in the same change. A baseline made worse names a decision id in that entry (`decision`).

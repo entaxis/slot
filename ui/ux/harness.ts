@@ -98,6 +98,23 @@ function fakeEventSource(outputs: Outputs): void {
   };
 }
 
+/**
+ * Moves every finite animation of the page to its end at once (a row's fade, a sheet's slide), so
+ * a test reads the state after it without waiting on the machine's clock (#191). Endless
+ * animations (lanes, pulses) run on.
+ */
+export const finishAnimations = (page: Page): Promise<void> =>
+  page.evaluate(() => {
+    for (const a of document.getAnimations()) {
+      if (a.playState !== 'running' || a.effect?.getTiming().iterations === Infinity) continue;
+      try {
+        a.finish();
+      } catch {
+        /* no end to move to */
+      }
+    }
+  });
+
 /** Time of the page's timers that passes in a step: the page's clock timer runs every 1 s. */
 export const STEP_MS = 1100;
 /** The most frames a step waits for a frame that changes nothing: 1 s of frames. */
@@ -114,6 +131,8 @@ export interface Opened {
   index: () => number;
   /** Frames each step waited for the page to settle; `SETTLE_FRAMES` when it did not. */
   settled: number[];
+  /** After an action: every finite animation ends, then no request is in flight and a frame changes nothing. */
+  settle: () => Promise<void>;
 }
 
 /** Opens the built page on `base` with every API answered from `sc`. */
@@ -168,11 +187,20 @@ export async function open(page: Page, base: string, sc: Scenario): Promise<Open
   let i = -1;
   let elapsed = 0;
   const settled: number[] = [];
+  const quiet = (): Promise<number> =>
+    page.evaluate((n) => (window as unknown as { __ux: { settle(n: number): Promise<number> } }).__ux.settle(n), SETTLE_FRAMES);
   return {
     limitPuts,
     elapsed: () => elapsed,
     index: () => i,
     settled,
+    settle: async () => {
+      await finishAnimations(page);
+      await quiet();
+      // A leaving row is removed when its transition ends, one frame after it was finished.
+      await finishAnimations(page);
+      await quiet();
+    },
     step: async () => {
       if (i + 1 >= sc.steps.length) return false;
       i++;
@@ -186,7 +214,7 @@ export async function open(page: Page, base: string, sc: Scenario): Promise<Open
       // once (the store reads the clock in a 1 s timer), then the page's requests end and a frame
       // passes that changes nothing.
       await page.clock.fastForward(STEP_MS);
-      settled.push(await page.evaluate((n) => (window as unknown as { __ux: { settle(n: number): Promise<number> } }).__ux.settle(n), SETTLE_FRAMES));
+      settled.push(await quiet());
       return true;
     },
   };
