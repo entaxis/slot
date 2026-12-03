@@ -5,11 +5,11 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::{SLOT, script};
+use super::{SLOT, repository, script};
 
 /// A daemon with its web view on a free loopback port and the cluster
 /// file `cluster`.
@@ -31,13 +31,26 @@ fn free_port() -> String {
 }
 
 fn serve(dir: &Path, cluster: &str) -> Web {
+    serve_with(dir, cluster, &[], None)
+}
+
+/// [`serve`] with `args` added, and `bin` first on its `PATH`.
+fn serve_with(dir: &Path, cluster: &str, args: &[&str], bin: Option<&Path>) -> Web {
     let http = free_port();
-    let child = Command::new(SLOT)
+    let mut cmd = Command::new(SLOT);
+    if let Some(bin) = bin {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut dirs = vec![bin.to_path_buf()];
+        dirs.extend(std::env::split_paths(&path));
+        cmd.env("PATH", std::env::join_paths(dirs).unwrap());
+    }
+    let child = cmd
         .env("SLOT_CLUSTER_FILE", cluster)
         .args(["serve", "--http", &http, "--tokens", "1"])
         .args(["--cpu-quota", "false", "--call-headroom", "0"])
         .args(["--sccache-watch", "false"])
         .args(["--min-free-disk", "0", "--min-free-memory", "0"])
+        .args(args)
         .arg("--socket")
         .arg(dir.join("sock"))
         .arg("--state-dir")
@@ -256,4 +269,335 @@ fn slot_cancel_lists_and_cancels_a_nodes_jobs() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{err}");
     assert!(exited(&mut second), "the session's job still runs");
+}
+
+/// One poll of the endpoint (`POLL_EVERY`, 5 s) and a margin: a job whose
+/// client ended is gone from every view within it.
+const ROUND: Duration = Duration::from_secs(8);
+
+/// Whether `pred` holds within `d`.
+fn within(d: Duration, pred: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + d;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    pred()
+}
+
+/// A node whose every job waits for disk, reached through a fake ssh, and
+/// an endpoint with that node in its cluster file. Trees below the root
+/// keep their path on the node.
+struct Waiting {
+    hub: Web,
+    node: Web,
+    root: PathBuf,
+    hd: PathBuf,
+    ssh: PathBuf,
+    cluster: PathBuf,
+}
+
+fn waiting_cluster(root: &Path) -> Waiting {
+    let (nd, hd) = (root.join("node"), root.join("hub"));
+    std::fs::create_dir_all(&nd).unwrap();
+    std::fs::create_dir_all(&hd).unwrap();
+    let node = serve_with(
+        &nd,
+        "off",
+        &["--same-path-root", root.to_str().unwrap()],
+        None,
+    );
+    // The node's ids start past the endpoint's, so an id names one job.
+    for _ in 0..3 {
+        let ran = Command::new(SLOT)
+            .arg("true")
+            .env("SLOT_SOCKET", nd.join("sock"))
+            .env_remove("SLOT_JOB")
+            .env_remove("SLOT_HOST")
+            .current_dir(&nd)
+            .output()
+            .unwrap();
+        assert_eq!(ran.status.code(), Some(0));
+    }
+    let floor = Command::new(SLOT)
+        .args(["min-free-disk", "100000", "--http", &node.http])
+        .output()
+        .unwrap();
+    assert!(floor.status.success(), "{floor:?}");
+    let ssh = root.join("ssh");
+    script(
+        &ssh,
+        &format!(
+            "shift\nSSH_ORIGINAL_COMMAND=\"$*\" exec {SLOT} shell --socket {sock} --state-dir {state} --http {http} --same-path-root {root}",
+            sock = nd.join("sock").display(),
+            state = nd.join("state").display(),
+            http = node.http,
+            root = root.display(),
+        ),
+    );
+    let cluster = root.join("cluster.toml");
+    std::fs::write(
+        &cluster,
+        format!(
+            "[remote.node-a]\nssh = \"{} node-a\"\nslot_path = \"{SLOT}\"\ndeadline = \"2030-01-01T00:00:00Z\"\n",
+            ssh.display()
+        ),
+    )
+    .unwrap();
+    let hub = serve(&hd, cluster.to_str().unwrap());
+    let ready = || {
+        get(&hub.http, "/api/nodes").is_some_and(|b| {
+            serde_json::from_str::<Vec<serde_json::Value>>(&b).is_ok_and(|rows| {
+                rows.iter()
+                    .any(|r| r["node_id"] == "node-a" && r["state"] == "Ready")
+            })
+        })
+    };
+    assert!(until(ready), "the node did not answer a poll");
+    Waiting {
+        hub,
+        node,
+        root: root.to_path_buf(),
+        hd,
+        ssh,
+        cluster,
+    }
+}
+
+/// The queued and running jobs of command `argv` in `GET /api/state` of
+/// the daemon at `http`.
+fn rows(http: &str, argv: &[&str]) -> Vec<serde_json::Value> {
+    let Some(body) = get(http, "/api/state") else {
+        return Vec::new();
+    };
+    let st: serde_json::Value = serde_json::from_str(&body).unwrap();
+    st["active"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|j| j["argv"] == serde_json::json!(argv))
+        .collect()
+}
+
+/// `slot ARGV` in `tree`, a client of the endpoint, with `env`.
+fn client(w: &Waiting, tree: &Path, argv: &[&str], env: &[(&str, &str)]) -> Child {
+    std::fs::create_dir_all(tree).unwrap();
+    Command::new(SLOT)
+        .args(argv)
+        .env_remove("SLOT_JOB")
+        .env_remove("SLOT_HOST")
+        .env_remove("SLOT_SPILLED")
+        .env_remove("SLOT_PHASES_FILE")
+        .env_remove("SLOT_NODE_WAIT")
+        .env_remove("SLOT_SHIM_PID")
+        .env_remove("SLOT_RETURN_SYNC")
+        .env_remove("SLOT_REMOTE_SAME_PATH")
+        .env_remove("CARGO_TARGET_DIR")
+        .env("SLOT_SOCKET", w.hd.join("sock"))
+        .env("SLOT_REMOTE_SAME_PATH_ROOT", &w.root)
+        .env("XDG_CONFIG_HOME", w.root.join("config"))
+        .env("SLOT_CLUSTER_FILE", "off")
+        .env("SLOT_UPLOAD_SLOTS", "0")
+        .env("SLOT_UPLOAD_BWLIMIT", "0")
+        .envs(env.iter().copied())
+        .current_dir(tree)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// The environment of a direct remote-mode client of node-a.
+fn direct(w: &Waiting) -> Vec<(&'static str, String)> {
+    vec![
+        ("SLOT_HOST", "node-a".into()),
+        ("SLOT_SSH", w.ssh.to_string_lossy().into_owned()),
+        ("SLOT_REMOTE", SLOT.into()),
+        ("SLOT_REMOTE_SAME_PATH", "1".into()),
+    ]
+}
+
+/// A direct client's job waiting on the node: the endpoint's row of its
+/// client and the node's row, once both are listed.
+fn listed_pair(w: &Waiting, argv: &[&str]) -> (i64, i64) {
+    let pair = || {
+        let r = rows(&w.hub.http, argv);
+        let id = |node: bool| {
+            r.iter()
+                .find(|j| j["from_node"].as_bool().unwrap_or(false) == node)
+                .and_then(|j| j["id"].as_i64())
+        };
+        Some((id(false)?, id(true)?))
+    };
+    assert!(
+        until(|| pair().is_some()),
+        "the job is not listed twice: {:?}",
+        rows(&w.hub.http, argv)
+    );
+    pair().unwrap()
+}
+
+/// Every id `slot status` lists of a direct remote client's job (`SLOT_HOST`)
+/// waiting on a node is one `slot cancel <id>` acts on: the endpoint's row
+/// of the client, and the node's row by the node's id alone. Either call
+/// ends the client and both rows within one poll.
+#[test]
+fn every_listed_id_of_a_direct_remote_job_is_one_cancel_acts_on() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let w = waiting_cluster(&root);
+    let env = direct(&w);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    for (tree, by_node_id) in [("trees/a", false), ("trees/b", true)] {
+        let argv = ["sh", "-c", "exec sleep 30", tree];
+        let mut c = client(&w, &root.join(tree), &argv, &env);
+        let (here, there) = listed_pair(&w, &argv);
+        assert_ne!(here, there, "the ids must name one job each");
+        let id = if by_node_id { there } else { here };
+        let out = cancel(&w.hub, &w.hd, &w.cluster, &[&id.to_string()]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !err.contains("not queued or running"),
+            "listed job {id} ({tree}): {err}"
+        );
+        assert_eq!(out.status.code(), Some(0), "job {id} ({tree}): {err}");
+        assert!(exited(&mut c), "the cancelled job's client still runs");
+        assert!(
+            within(ROUND, || rows(&w.hub.http, &argv).is_empty()
+                && rows(&w.node.http, &argv).is_empty()),
+            "rows left after cancel of {id}: {:?} {:?}",
+            rows(&w.hub.http, &argv),
+            rows(&w.node.http, &argv)
+        );
+    }
+}
+
+/// A job whose client is killed while its job waits on a node, sent there
+/// directly (`SLOT_HOST`) or handed by the endpoint, is gone from the
+/// endpoint's and the node's lists within one poll.
+#[test]
+fn a_job_whose_client_is_killed_is_gone_from_every_list_within_a_poll() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let w = waiting_cluster(&root);
+    let env = direct(&w);
+    let direct: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    for (tree, env) in [("trees/direct", &direct[..]), ("trees/handed", &[][..])] {
+        let argv = ["sh", "-c", "exec sleep 30", tree];
+        let mut c = client(&w, &root.join(tree), &argv, env);
+        let on_node = || {
+            rows(&w.node.http, &argv)
+                .iter()
+                .any(|j| j["state"] == "queued")
+        };
+        assert!(
+            until(on_node),
+            "{tree}: the job does not wait on the node: {:?}",
+            rows(&w.hub.http, &argv)
+        );
+        c.kill().unwrap();
+        c.wait().unwrap();
+        assert!(
+            within(ROUND, || rows(&w.hub.http, &argv).is_empty()
+                && rows(&w.node.http, &argv).is_empty()),
+            "{tree}: listed after its client was killed: {:?} {:?}",
+            rows(&w.hub.http, &argv),
+            rows(&w.node.http, &argv)
+        );
+    }
+}
+
+/// A remote job of tree `cwd` to the node behind `ssh`, whose daemon keeps
+/// its workspaces in `state`; no daemon here.
+fn workspace_client(root: &Path, ssh: &Path, state: &Path, cwd: &Path, argv: &[&str]) -> Command {
+    let mut c = Command::new(SLOT);
+    c.args(argv)
+        .env_remove("SLOT_JOB")
+        .env_remove("SLOT_SPILLED")
+        .env_remove("SLOT_PHASES_FILE")
+        .env_remove("SLOT_NODE_WAIT")
+        .env_remove("SLOT_SHIM_PID")
+        .env_remove("SLOT_RETURN_SYNC")
+        .env_remove("SLOT_REMOTE_SAME_PATH")
+        .env_remove("CARGO_TARGET_DIR")
+        .env("SLOT_HOST", "node")
+        .env("SLOT_SSH", ssh)
+        .env("SLOT_REMOTE", SLOT)
+        .env("SLOT_WSROOT", state.join("ws"))
+        .env("SLOT_SOCKET", root.join("no-daemon-here"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("SLOT_CLUSTER_FILE", "off")
+        .env("SLOT_UPLOAD_SLOTS", "0")
+        .env("SLOT_UPLOAD_BWLIMIT", "0")
+        .current_dir(cwd)
+        .stdin(Stdio::null());
+    c
+}
+
+/// A node seeds a new workspace's target directory from a sibling's before
+/// the job waits for slots; the copy may take minutes. A client that ends
+/// meanwhile takes its job off the node's list at once, not when the copy
+/// is done. The node's `cp` here never ends.
+#[test]
+fn a_job_whose_client_ends_while_its_target_is_seeded_is_gone_at_once() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    script(&bin.join("cp"), "exec sleep 20");
+    let nd = root.join("node");
+    std::fs::create_dir_all(&nd).unwrap();
+    let node = serve_with(&nd, "off", &[], Some(&bin));
+    let state = nd.join("state");
+    let ssh = root.join("ssh");
+    script(
+        &ssh,
+        &format!(
+            "shift\nSSH_ORIGINAL_COMMAND=\"$*\" exec {SLOT} shell --socket {sock} --state-dir {state}",
+            sock = nd.join("sock").display(),
+            state = state.display(),
+        ),
+    );
+    let (a, b) = repository(&root);
+    let first = workspace_client(&root, &ssh, &state, &a, &["true"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    // The sibling's target directory, as a build there leaves it.
+    let ws: Vec<_> = std::fs::read_dir(state.join("ws"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    assert_eq!(ws.len(), 1, "{ws:?}");
+    std::fs::create_dir_all(state.join("cache/target").join(&ws[0]).join("debug")).unwrap();
+
+    let argv = ["sh", "-c", "exec sleep 30", "seeded"];
+    let mut c = workspace_client(&root, &ssh, &state, &b, &argv)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(
+        until(|| !rows(&node.http, &argv).is_empty()),
+        "the job is not listed on the node"
+    );
+    c.kill().unwrap();
+    c.wait().unwrap();
+    assert!(
+        within(Duration::from_secs(3), || rows(&node.http, &argv)
+            .is_empty()),
+        "listed after its client was killed: {:?}",
+        rows(&node.http, &argv)
+    );
 }

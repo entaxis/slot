@@ -537,6 +537,8 @@ struct Inner {
     /// Remote jobs whose clients show them here and that it does not run
     /// ([`track`]), by id.
     tracked: BTreeMap<i64, Job>,
+    /// The client of each row of `tracked`, for `slot cancel`.
+    tracked_clients: BTreeMap<i64, track::Client>,
     /// Local target directories jobs built into: repository and last build,
     /// Unix milliseconds. Eviction only ever deletes one of these.
     targets: HashMap<PathBuf, (String, i64)>,
@@ -856,6 +858,7 @@ impl Server {
                 handing_over: false,
                 resuming: BTreeMap::new(),
                 tracked: BTreeMap::new(),
+                tracked_clients: BTreeMap::new(),
                 targets,
                 ran_in,
                 built,
@@ -1725,7 +1728,7 @@ impl Server {
         };
         if req.track.is_some() {
             drop(wr);
-            return self.track(req, rd, cred.and_then(|c| c.pid())).await;
+            return self.track(req, rd, cred.and_then(|c| c.pid()), uid).await;
         }
         let short = match (req.cancel, req.amend) {
             (Some(id), _) => Some(self.cancel(id, uid).await),
@@ -1879,17 +1882,19 @@ impl Server {
     /// `slot cancel <id>` from a client with user id `uid`: stops a queued
     /// or running job the same way as its client going away (a running job's
     /// process group gets SIGTERM, then SIGKILL after 5 s). Waits up to 10 s
-    /// for the job to end.
+    /// for the job to end. A remote job a client here shows and this daemon
+    /// does not run is stopped by ending that client ([`Self::cancel_tracked`]).
     async fn cancel(&self, id: i64, uid: Option<u32>) -> (i32, String) {
         let stop = {
             let g = self.inner.lock().expect("server lock");
-            let Some(l) = g.active.get(&id) else {
-                return (1, format!("slot: job {id} is not queued or running"));
-            };
-            match &l.stop {
-                Some(s) if uid.is_some() && s.uid == uid => s.clone(),
-                _ => return (1, format!("slot: job {id} belongs to another user")),
+            match g.active.get(&id).map(|l| &l.stop) {
+                None => None,
+                Some(Some(s)) if uid.is_some() && s.uid == uid => Some(s.clone()),
+                Some(_) => return (1, format!("slot: job {id} belongs to another user")),
             }
+        };
+        let Some(stop) = stop else {
+            return self.cancel_tracked(id, uid).await;
         };
         let _ = stop.frames.send(Frame::Info {
             msg: format!("slot: job {id} cancelled by `slot cancel`"),
@@ -2246,11 +2251,25 @@ impl Server {
             });
         }
         self.publish(id);
+        let cancelled = End {
+            state: JobState::Cancelled,
+            code: -1,
+            cpu: None,
+            client_code: 130,
+            msg: None,
+            note_wait: false,
+        };
         if let Some(ws) = &req.workspace {
             // What the job's target directory holds before it is seeded.
             let target = self.job_target(ws);
             let held = crate::phases::has_entries(&target);
-            let seeded = self.prepare_cache(&ws.id, &req.repo, &tx).await;
+            // A seed copy may take minutes: a client that goes away
+            // meanwhile ends its job at once, and the copy, into a
+            // directory of its own that it renames when done, runs on.
+            let seeded = tokio::select! {
+                s = self.prepare_cache(&ws.id, &req.repo, &tx) => s,
+                () = client_gone(gone.clone()) => return self.finish(id, &tx, cancelled).ok(),
+            };
             if tc.name() == "rust"
                 && let Some(l) = self.inner.lock().expect("server lock").active.get_mut(&id)
             {
@@ -2284,14 +2303,6 @@ impl Server {
         if let Some(t) = toolchain::get(&req.env, "CARGO_TARGET_DIR").filter(|t| !t.is_empty()) {
             disks.push(cwd.join(t));
         }
-        let cancelled = End {
-            state: JobState::Cancelled,
-            code: -1,
-            cpu: None,
-            client_code: 130,
-            msg: None,
-            note_wait: false,
-        };
         if let Some(t) = &target_dir
             && !self.target_free(t, &tx, gone.clone()).await
         {
