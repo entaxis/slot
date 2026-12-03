@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.49.0 — 2026-12-03
+
 - Jobs that wait for a device get it in the order of the queue (#193). Each waiting job looked
   at the device on its own, and the first to look after a unit came free took it: with three
   jobs that need the one GPU, the third could start before the second (a counterexample of the
