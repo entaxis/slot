@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The fetch tests no longer fail a gate now and then (#203). They exec'd a fake `cargo` script
+  they had just written, and another test thread's fork could still hold it open for writing,
+  so the exec failed with `Text file busy` and the assert printed only the flag. They now run
+  the script through `/bin/sh`, and print what the fetch returned when it did not fetch.
 - Jobs that wait for a device get it in the order of the queue (#193). Each waiting job looked
   at the device on its own, and the first to look after a unit came free took it: with three
   jobs that need the one GPU, the third could start before the second (a counterexample of the

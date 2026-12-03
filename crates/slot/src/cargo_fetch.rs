@@ -305,6 +305,9 @@ mod tests {
         assert_eq!(label(true), "cargo fetch --locked");
     }
 
+    /// A check that runs the fake cargo `cargo` through `/bin/sh`: the
+    /// script is read, never exec'd, so a descriptor another test's fork
+    /// still holds on it cannot fail the spawn with ETXTBSY.
     fn check<'a>(ws: &'a Path, cwd: &'a Path, cargo: &Path, env: &'a [String]) -> Check<'a> {
         let root = cwd
             .ancestors()
@@ -315,11 +318,17 @@ mod tests {
             id: "00aa",
             root,
             cwd,
-            cargo: vec![cargo.to_string_lossy().into_owned()],
+            cargo: vec!["/bin/sh".into(), cargo.to_string_lossy().into_owned()],
             env,
             locked: false,
             limit: Duration::from_secs(10),
         }
+    }
+
+    /// Asserts that `c` fetched, naming what `ensure` answered when not.
+    fn fetched(c: &Check<'_>) {
+        let r = ensure(c);
+        assert!(matches!(r, Ok(Outcome::Fetched(_))), "{r:?}");
     }
 
     #[test]
@@ -329,14 +338,14 @@ mod tests {
         let env = v(&["PATH=/usr/bin:/bin", "CARGO_NET_OFFLINE=true"]);
         let cargo = d.path().join("cargo");
         let c = check(&ws, &cwd, &cargo, &env);
-        assert!(matches!(ensure(&c), Ok(Outcome::Fetched(_))));
+        fetched(&c);
         assert_eq!(ensure(&c), Ok(Outcome::Current));
         std::fs::write(ws.join("00aa/Cargo.lock"), "version = 4\n").unwrap();
-        assert!(matches!(ensure(&c), Ok(Outcome::Fetched(_))));
+        fetched(&c);
         let log = std::fs::read_to_string(d.path().join("log")).unwrap();
         assert_eq!(log, "|fetch\n|fetch\n", "online, twice");
         forget(&ws, "00aa");
-        assert!(matches!(ensure(&c), Ok(Outcome::Fetched(_))));
+        fetched(&c);
     }
 
     #[test]
@@ -347,7 +356,7 @@ mod tests {
         let argv = v(&["cargo", "build", "--", "--locked"]);
         let mut c = check(&ws, &cwd, &cargo, &[]);
         c.locked = locked(&argv);
-        assert!(matches!(ensure(&c), Ok(Outcome::Fetched(_))));
+        fetched(&c);
         let log = std::fs::read_to_string(d.path().join("log")).unwrap();
         assert_eq!(
             log, "|fetch\n",
@@ -363,7 +372,8 @@ mod tests {
             let cargo = d.path().join("cargo");
             let mut c = check(&ws, &cwd, &cargo, &[]);
             c.locked = locked(&v(&["cargo", flag, "test"]));
-            assert!(matches!(ensure(&c), Ok(Outcome::Fetched(_))), "{flag}");
+            let r = ensure(&c);
+            assert!(matches!(r, Ok(Outcome::Fetched(_))), "{flag}: {r:?}");
             let log = std::fs::read_to_string(d.path().join("log")).unwrap();
             assert_eq!(log, "|fetch --locked\n", "{flag}");
         }
@@ -383,6 +393,23 @@ mod tests {
         let e = ensure(&c).unwrap_err();
         assert!(e.starts_with("cargo fetch --locked failed ("), "{e}");
         assert!(!ws.join(DIR).join("00aa").exists());
+    }
+
+    /// Another test of this process may fork while `setup` has the fake
+    /// cargo open for writing; the child holds that descriptor until its own
+    /// exec, and an exec of the fake meanwhile fails with ETXTBSY (#203).
+    /// Here a handle held open stands for that child: the fake still runs.
+    #[test]
+    fn the_fake_cargo_runs_while_its_file_is_open_for_writing() {
+        let (d, ws) = setup(0);
+        let cwd = ws.join("00aa");
+        let cargo = d.path().join("cargo");
+        let _writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&cargo)
+            .unwrap();
+        let r = ensure(&check(&ws, &cwd, &cargo, &[]));
+        assert!(matches!(r, Ok(Outcome::Fetched(_))), "{r:?}");
     }
 
     #[test]
