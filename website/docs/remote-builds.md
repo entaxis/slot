@@ -70,7 +70,8 @@ current directory.
    16-character id. Each worktree has its own root and therefore its own id, so parallel worktrees
    never share a mirror on the server.
 2. **Sync.** rsync copies the repository to `<host>:<SLOT_WSROOT>/<id>/` with `--delete` and
-   excludes for `.git`, the toolchain's output directories (`/target`) and cargo's build
+   excludes for `.git` (a `.git` the mirror holds is deleted; the job gets the
+   [git state](#git-state-of-the-job) in variables), the toolchain's output directories (`/target`) and cargo's build
    directories: `<dir>/target` beside every `Cargo.toml`, and any directory named `target` that
    holds `CACHEDIR.TAG` or `.rustc_info.json`. By default every `.gitignore` applies too, so an
    ignored file (`.env`, a local settings file, a nested checkout) stays on the workstation. With
@@ -166,6 +167,37 @@ slot: not sent to buildbox, the names look like a credential: DB_PASS, NPM_PAT
 
 slot 0.6.0 and older sent such names through a toolchain's prefix; releases before this one sent
 any name `SLOT_ENV` listed.
+
+## Git state of the job
+
+Every remote job, on every node and by every route (`SLOT_HOST`, or a job the daemon
+[hands to a node](#hand-queued-jobs-to-a-node)), gets the git state of the tree it was synced
+from, read on the workstation before the job:
+
+| variable | value |
+|---|---|
+| `SLOT_GIT_HEAD` | the full sha of `HEAD` |
+| `SLOT_GIT_DIRTY` | `1` when `git status --porcelain` lists anything (a change not committed, an untracked file git does not ignore), else `0` |
+| `SLOT_GIT_BRANCH` | the branch `HEAD` is on; not set on a detached head |
+
+None is set for a tree that is no git checkout or has no commit. A value the caller forwards in
+`SLOT_ENV`, or one in the server daemon's environment, is replaced. A build script that labels
+its binary with the commit reads these first and git only when they are not set:
+
+```sh
+head=${SLOT_GIT_HEAD:-$(git rev-parse HEAD)}
+dirty=${SLOT_GIT_DIRTY:-$(test -z "$(git status --porcelain)" && echo 0 || echo 1)}
+```
+
+Read git in the job itself only for what these do not carry. A mirror below the workspace root
+has no `.git`: the sync sends none, and deletes one the mirror holds from an earlier sync or
+mechanism, so git there finds no repository on any node. A tree
+[mirrored at the same path](#mirror-at-the-same-path) has its git directory, as of the last sync
+of that directory that ended well: when that sync fails the job still runs, and the client
+prints `slot: git directory … not synced: …; git in the job reads what <host> held before, if
+anything`. A node that synced the directory before then answers with that older commit, and a
+node that never did with none. Before this release a mirror kept a `.git` that an earlier sync
+had left, so git there answered with an old commit on one node and with none on another.
 
 ## Trees that never leave this machine
 
@@ -736,7 +768,10 @@ The job then runs as on a CI runner, with everything at the workstation's paths:
 - The tree, with uncommitted and untracked files that git does not ignore.
 - The git directory, synced at its own path, so `git` works in the job. For a linked worktree
   that is the repository's common git directory, which holds the worktree's own; it is shared by
-  every worktree, so after the first sync only changes move. `*.lock` files stay behind.
+  every worktree, so after the first sync only changes move. `*.lock` files stay behind. A
+  failed sync of it does not stop the job, which then reads the git directory the server held
+  before, if any; `SLOT_GIT_*` carry this tree's state either way
+  ([Git state of the job](#git-state-of-the-job)).
 - The target directory: `CARGO_TARGET_DIR` when it is set here, else the one `cargo metadata`
   names for the command's manifest (`--manifest-path driver/Cargo.toml` builds into
   `driver/target`). The paths cargo prints, and `CARGO_BIN_EXE_*` in tests, are valid on both

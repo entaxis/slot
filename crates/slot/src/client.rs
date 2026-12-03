@@ -1430,8 +1430,12 @@ fn same_path_extras(
         };
         if let Err(err) = sync::sync_extra(&e, r, &s.sync, sync::Delete::All) {
             eprintln!(
-                "slot: git directory {} not synced: {err:#}",
-                e.path.display()
+                "slot: git directory {} not synced: {err:#}; git in the job reads what {} held \
+                 before, if anything ({} and {} are this tree's)",
+                e.path.display(),
+                r.host,
+                crate::git_state::HEAD_ENV,
+                crate::git_state::DIRTY_ENV,
             );
         }
     }
@@ -1561,6 +1565,10 @@ fn remote(
         |k| s.extra_env.contains(k),
     );
     req.env.extend(vars);
+    // The tree's git state as it is here: no node's copy holds one a job
+    // can trust (a mirror has no `.git`; a same-path tree has the git
+    // directory of its last sync that ended well).
+    crate::git_state::set(&mut req.env, top);
     if !held.is_empty() {
         eprintln!(
             "slot: not sent to {host}, the names look like a credential: {}",
