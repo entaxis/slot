@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
   "asOf": "2026-12-03",
-  "source": "CHANGELOG.md 0.1.0 to 0.49.0 and docs/design.md sections 10 to 26",
+  "source": "CHANGELOG.md 0.1.0 to 0.50.0 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -343,7 +343,7 @@
       "area": "Remote",
       "label": "A build server frees its own disk",
       "status": "shipped",
-      "detail": "A daemon that runs remote jobs evicts their target directories under the rules of a local one, and slot status names free space only when a look measured it (0.39.1).",
+      "detail": "A daemon that runs remote jobs evicts their target directories under the rules of a local one, and slot status names free space only when a look measured it (0.39.1). slot serve --cache-idle deletes every synced workspace, source mirror and target directory, that nothing used for that long, once a minute without a job, and a workspace counts its source mirror against --cache-budget (0.50.0).",
       "href": "/docs/how-it-works#freeing-disk-space"
     },
     {
