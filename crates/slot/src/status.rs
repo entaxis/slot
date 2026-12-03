@@ -773,6 +773,63 @@ fn evict_line(r: &crate::evict::Report) -> Option<String> {
     ))
 }
 
+/// `workspaces: 12 synced, 180.0 GB of a budget of 300.0 GB, deleted when
+/// idle for 24h; last pass deleted 2, 31.0 GB; 40.0 GB deleted since start`:
+/// the synced workspaces of remote clients on a node, and what the last pass
+/// that deleted any deleted. Nothing on a daemon that has none and deleted
+/// none.
+fn workspace_line(r: &crate::evict::Report) -> Option<String> {
+    use std::fmt::Write as _;
+    if r.workspaces == 0 && r.workspace_deleted_bytes == 0 && r.workspace_last.is_empty() {
+        return None;
+    }
+    let mut out = format!(
+        "workspaces: {} synced, {}",
+        r.workspaces,
+        crate::admission::gb(r.workspace_bytes)
+    );
+    if r.workspace_budget > 0 {
+        let _ = write!(
+            out,
+            " of a budget of {}",
+            crate::admission::gb(r.workspace_budget)
+        );
+    }
+    if r.workspace_idle_s > 0 {
+        let _ = write!(
+            out,
+            ", deleted when idle for {}",
+            crate::run_limit::text(r.workspace_idle_s)
+        );
+    }
+    if !r.workspace_last.is_empty() {
+        let done: Vec<&crate::evict::Eviction> = r
+            .workspace_last
+            .iter()
+            .filter(|e| e.action.starts_with("deleted"))
+            .collect();
+        let failed = r.workspace_last.len() - done.len();
+        let _ = write!(
+            out,
+            "; last pass deleted {}, {}",
+            done.len(),
+            crate::admission::gb(done.iter().map(|e| e.bytes).sum())
+        );
+        if failed > 0 {
+            let _ = write!(out, ", {failed} failed");
+        }
+    }
+    if r.workspace_deleted_bytes > 0 {
+        let _ = write!(
+            out,
+            "; {} deleted since start",
+            crate::admission::gb(r.workspace_deleted_bytes)
+        );
+    }
+    out.push('\n');
+    Some(out)
+}
+
 /// Where a queued job stands inside its level: the pool's `queue_class`;
 /// from a daemon that does not send it, 1 for a job moved ahead and 2 for
 /// any other, which keeps the order of level, then arrival.
@@ -867,6 +924,9 @@ pub fn render(s: &State) -> String {
         out.push_str(&sccache_line(w, s.now_ms));
     }
     if let Some(l) = evict_line(&s.evict) {
+        out.push_str(&l);
+    }
+    if let Some(l) = workspace_line(&s.evict) {
         out.push_str(&l);
     }
     for j in queued.iter().chain(running.iter()) {
@@ -979,6 +1039,42 @@ mod tests {
     }
 
     #[test]
+    fn the_workspace_line_shows_the_nodes_workspaces_and_what_went() {
+        let gb = crate::admission::GB;
+        assert_eq!(workspace_line(&crate::evict::Report::default()), None);
+        let mut r = crate::evict::Report {
+            workspaces: 12,
+            workspace_bytes: 180 * gb,
+            workspace_budget: 300 * gb,
+            workspace_idle_s: 24 * 3600,
+            ..crate::evict::Report::default()
+        };
+        assert_eq!(
+            workspace_line(&r).unwrap(),
+            "workspaces: 12 synced, 180.0 GB of a budget of 300.0 GB, deleted when idle for 24h\n"
+        );
+        let e = |bytes, action: &str| crate::evict::Eviction {
+            path: "/w/r".into(),
+            bytes,
+            last_ms: 0,
+            action: action.into(),
+        };
+        r.workspace_last = vec![
+            e(20 * gb, "deleted: idle"),
+            e(11 * gb, "deleted: idle"),
+            e(gb, "failed: permission denied"),
+        ];
+        r.workspace_deleted_bytes = 40 * gb;
+        r.workspace_budget = 0;
+        r.workspace_idle_s = 0;
+        assert_eq!(
+            workspace_line(&r).unwrap(),
+            "workspaces: 12 synced, 180.0 GB; last pass deleted 2, 31.0 GB, 1 failed; \
+             40.0 GB deleted since start\n"
+        );
+    }
+
+    #[test]
     fn a_dry_run_under_the_floor_says_eviction_is_off() {
         let gb = crate::admission::GB;
         let e = |bytes| crate::evict::Eviction {
@@ -997,6 +1093,7 @@ mod tests {
             deleted_bytes: 0,
             raised_from: 0,
             unmeasured: false,
+            ..crate::evict::Report::default()
         };
         assert_eq!(
             evict_line(&r).unwrap(),

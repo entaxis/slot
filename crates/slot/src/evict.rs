@@ -523,6 +523,31 @@ pub struct Report {
     #[ts(type = "number")]
     #[serde(default)]
     pub deleted_bytes: u64,
+    /// Synced workspaces of remote clients at the last pass over them
+    /// (`server/cache.rs`); 0 on a daemon that serves none.
+    #[serde(default)]
+    pub workspaces: u32,
+    /// Their recorded bytes together, source mirrors and target
+    /// directories.
+    #[ts(type = "number")]
+    #[serde(default)]
+    pub workspace_bytes: u64,
+    /// `--cache-budget`, bytes; 0: none.
+    #[ts(type = "number")]
+    #[serde(default)]
+    pub workspace_budget: u64,
+    /// `--cache-idle`, seconds; 0: none.
+    #[ts(type = "number")]
+    #[serde(default)]
+    pub workspace_idle_s: u64,
+    /// Workspaces the last pass that deleted any deleted, or failed to; the
+    /// path is the source mirror's.
+    #[serde(default)]
+    pub workspace_last: Vec<Eviction>,
+    /// Bytes of workspaces deleted since the daemon started.
+    #[ts(type = "number")]
+    #[serde(default)]
+    pub workspace_deleted_bytes: u64,
 }
 
 /// One target directory deleted, or that would be in a dry run.

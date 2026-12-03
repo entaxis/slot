@@ -147,6 +147,30 @@ conf
 printf 'RUN_LIMIT=off\nRUN_LIMIT_MAX=5m\n' >>"$W/node.conf"
 dread
 [ $? -eq 0 ] && ok "RUN_LIMIT=off is accepted under any RUN_LIMIT_MAX" || bad "RUN_LIMIT=off: $(cat "$W/err")"
+# WORKSPACE_BUDGET_GB (GB the synced workspaces may take, 0 for none) and WORKSPACE_IDLE (how long
+# an unused one stays, from 1h, or off): wread prints both values.
+wread() { sh -c '. "$1/conf.sh"; conf_read "$2" BUILD_USER && echo "$WORKSPACE_BUDGET_GB|$WORKSPACE_IDLE"' sh "$here" "$W/node.conf" >"$W/out" 2>"$W/err"; }
+conf
+wread
+[ $? -eq 0 ] && [ "$(cat "$W/out")" = '300|24h' ] && ok "WORKSPACE_BUDGET_GB and WORKSPACE_IDLE are config keys with the defaults 300 and 24h" || bad "workspace keys: $(cat "$W/out" "$W/err")"
+for good_w in 'WORKSPACE_BUDGET_GB=0' 'WORKSPACE_BUDGET_GB=800' 'WORKSPACE_IDLE=1h' 'WORKSPACE_IDLE=3600' 'WORKSPACE_IDLE=90m' 'WORKSPACE_IDLE=168h' 'WORKSPACE_IDLE=off'; do
+  conf
+  echo "$good_w" >>"$W/node.conf"
+  wread
+  [ $? -eq 0 ] && grep -q "${good_w#*=}" "$W/out" && ok "$good_w is accepted" || bad "$good_w is refused ($(cat "$W/out" "$W/err"))"
+done
+for bad_w in 'WORKSPACE_IDLE=59m' 'WORKSPACE_IDLE=3599' 'WORKSPACE_IDLE=0' 'WORKSPACE_IDLE=1d' 'WORKSPACE_IDLE=Off' 'WORKSPACE_IDLE=24h --x' 'WORKSPACE_IDLE=$(id)'; do
+  conf
+  echo "$bad_w" >>"$W/node.conf"
+  wread
+  [ $? -eq 2 ] && grep -q "WORKSPACE_IDLE must be a duration of at least 1h .*, not '" "$W/err" && ok "$bad_w is refused" || bad "$bad_w is accepted ($(cat "$W/out" "$W/err"))"
+done
+for bad_w in 'WORKSPACE_BUDGET_GB=1.5' 'WORKSPACE_BUDGET_GB=x' 'WORKSPACE_BUDGET_GB=-1'; do
+  conf
+  echo "$bad_w" >>"$W/node.conf"
+  wread
+  [ $? -eq 2 ] && grep -q "WORKSPACE_BUDGET_GB must be a whole number" "$W/err" && ok "$bad_w is refused" || bad "$bad_w is accepted ($(cat "$W/out" "$W/err"))"
+done
 secs=$(sh -c '. "$1/conf.sh"; for d in 600 600s 10m 1h 90 24h 1s; do conf_seconds "$d"; done' sh "$here" | tr '\n' ' ')
 [ "$secs" = '600 600 600 3600 90 86400 1 ' ] && ok "conf_seconds: 600, 600s and 10m are 600 s, 1h is 3600 s" || bad "conf_seconds: $secs"
 nots=$(sh -c '. "$1/conf.sh"; for d in "" 0 0m x m 10x 1.5m -5 10M " 10m" 1h30m 1d 1234567890; do conf_seconds "$d" && echo "<- $d"; done' sh "$here" | tr '\n' ' ')
@@ -229,6 +253,7 @@ grep -q '^changed: ' "$W/out" && bad "a second apply changed: $(grep '^changed: 
 
 # 3. Slot count follows the CPUs found.
 grep -q -- '--tokens 64 ' "$R/etc/systemd/system/slot-node.service" && ok "64 CPUs: --tokens 64" || bad "64 CPUs: $(grep ExecStart "$R/etc/systemd/system/slot-node.service")"
+grep -q -- ' --cache-budget 300 --cache-idle 24h ' "$R/etc/systemd/system/slot-node.service" && ok "the node deletes synced workspaces over 300 GB or idle for 24h" || bad "workspace budget and idle age: $(grep ExecStart "$R/etc/systemd/system/slot-node.service")"
 echo 32 >"$R/.state-nproc"
 run "$R" check
 grep -q '^drift: unit:slot-node.service' "$W/out" && ok "32 CPUs: slot-node.service drifts" || bad "32 CPUs: $(cat "$W/out")"

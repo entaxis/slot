@@ -304,14 +304,22 @@ pub struct ServeArgs {
     /// served by level, then arrival.
     #[arg(long, default_value_t = 300, value_name = "SECONDS")]
     pub pass_for: u64,
-    /// For remote clients: GB the target directories of synced workspaces
-    /// may take together. Before a remote job starts, the least recently
-    /// used target directories and their source copies are deleted while
-    /// the total is over this, or while the disk has less than
-    /// `--min-free-disk` free; a workspace with a queued or running job is
-    /// kept. 0: no budget, only the disk floor evicts.
+    /// For remote clients: GB the synced workspaces (source copy and target
+    /// directory) may take together. Before a remote job starts, and once a
+    /// minute without one, the least recently used workspaces are deleted
+    /// while the total is over this, or while the disk has less than
+    /// `--min-free-disk` free; a workspace with a queued or running job, or
+    /// one a process uses, is kept. 0: no budget, only the disk floor
+    /// evicts.
     #[arg(long, default_value_t = 0.0, value_name = "GB")]
     pub cache_budget: f64,
+    /// For remote clients: a synced workspace that no job and no sync used
+    /// for this long is deleted, source copy and target directory, once a
+    /// minute whether or not a job starts; the same workspaces as for
+    /// `--cache-budget` are kept. Seconds, or a number with s, m or h
+    /// (`24h`); `off` or 0 keeps idle workspaces.
+    #[arg(long, default_value = "off", value_name = "DURATION", value_parser = crate::server::cache::parse_idle)]
+    pub cache_idle: u64,
     /// For remote clients: how the first job of a new worktree copies the
     /// target directory of another worktree of the same repository.
     /// `reflink`: only a reflink copy, none where the filesystem has no
@@ -1138,6 +1146,8 @@ impl ServeArgs {
             cpu_bound_gap: std::time::Duration::from_millis(crate::cpu_limit::STARTING_MS as u64),
             cpu_pressure: None,
             cache_budget: gb_bytes(self.cache_budget),
+            cache_idle: std::time::Duration::from_secs(self.cache_idle),
+            cache_poll: crate::server::CACHE_POLL,
             seed_copy: self.seed_copy,
             evict: crate::evict::Settings {
                 floor: gb_bytes(self.evict_below),
