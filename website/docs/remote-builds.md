@@ -372,7 +372,8 @@ daemon, in `slot status`, `/api/state` and the live view. The job is queued with
 (`syncing to buildbox, 812.4 MB read`), then `queued on <host>` until the server starts it; it
 runs, and ends with its exit code. It holds no slot of the workstation: `slot status` counts such
 jobs on a line of their own (`direct: 2 jobs to buildbox`) and the job's `direct` field is set.
-The row ends as cancelled when the client goes away before the job ended. It is not written to
+The row ends as cancelled when the client goes away before the job ended; `slot cancel <id>` of
+the row ends the client. It is not written to
 the workstation's job log: the server logs the job. A job the workstation's daemon handed to a
 node ([Hand queued jobs to a node](#hand-queued-jobs-to-a-node)) shows `syncing` on its own row
 while its client syncs. With no daemon on the workstation, or one that predates the step, the job
@@ -445,7 +446,8 @@ next to a record `<workspace-id>.json` of its repository, last use and size.
   file of the copy, so cargo builds each crate whose sources differ from the other worktree's
   and takes the rest as built. The job's stderr says `target directory seeded from workspace
   <id> by a copy in 0.4s; 3 source file(s) differ from its sources and build again`, and its
-  record names the workspace in `seeded_from`.
+  record names the workspace in `seeded_from`. A client that goes away during the copy ends its
+  job at once; the copy finishes on its own.
 - **Eviction.** Before a remote job queues, the daemon deletes target directories and their
   source copies, least recently used first, while together they take more than `slot serve
   --cache-budget` GB, or while the disk has less than `--min-free-disk` free. A worktree with a
@@ -1012,6 +1014,12 @@ node's `slot shell` admits); the node's daemon ends the job's process group. `sl
 <dir>` and `slot cancel --session [<id>]` cancel every job of a directory (and below it) or of an
 agent session, here and on the nodes; `--node <name>` keeps them to one node. A node's row of a
 handed job is cancelled through the handed job.
+
+Every id `slot status` lists is one `slot cancel <id>` acts on. A job of this machine's daemon goes
+first, the row of a client that sent its job to a node itself (`SLOT_HOST`) included: the daemon
+ends that client with SIGTERM, as from its terminal, the connection to the node closes and the
+node ends the job. An id only a node's job has (`#7089 on build-1`) is cancelled on that node
+without `--node`; an id two nodes list is refused, exit 2, with the call for each.
 
 ```toml
 spill_after_s = 0
