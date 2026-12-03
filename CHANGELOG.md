@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.51.0 — 2026-12-03
+
 - A remote job gets the git state of the caller's tree, the same on every node (#209). A
   build that labels its binary from git (`git rev-parse HEAD`, `git status --porcelain`) got
   `clean` or `dirty` on one node and no commit on another: what git found there was a side
