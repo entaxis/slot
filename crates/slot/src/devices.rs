@@ -131,28 +131,45 @@ pub fn render(have: &Devices) -> String {
 }
 
 /// Why a job that needs `needs` may not start on a host with `have` while
-/// the jobs `holders` (id and needs) hold units there: `device gpu: not on
-/// this host`, or `device gpu: in use by job 12` for the first device whose
-/// units are all held. `None` when every device it needs has a unit free.
-pub fn wait(needs: &[String], have: &Devices, holders: &[(i64, &[String])]) -> Option<String> {
+/// the jobs `holders` (id and needs) hold units there and the jobs `ahead`,
+/// served before it, wait for them: `device gpu: not on this host`,
+/// `device gpu: in use by job 12` for the first device whose units are all
+/// held, or `device gpu: goes to job 13 first` when the units left go to
+/// the jobs ahead. `None` when a unit of every device it needs is free and
+/// no job ahead takes it.
+pub fn wait(
+    needs: &[String],
+    have: &Devices,
+    holders: &[(i64, &[String])],
+    ahead: &[(i64, &[String])],
+) -> Option<String> {
+    let of = |jobs: &[(i64, &[String])], d: &String| -> Vec<i64> {
+        jobs.iter()
+            .filter(|(_, n)| n.contains(d))
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    let named = |ids: &[i64]| {
+        let list = ids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let jobs = if ids.len() == 1 { "job" } else { "jobs" };
+        format!("{jobs} {list}")
+    };
     for d in needs {
-        let units = have.get(d).copied().unwrap_or(0);
+        let units = have.get(d).copied().unwrap_or(0) as usize;
         if units == 0 {
             return Some(format!("device {d}: not on this host"));
         }
-        let by: Vec<i64> = holders
-            .iter()
-            .filter(|(_, n)| n.iter().any(|x| x == d))
-            .map(|(id, _)| *id)
-            .collect();
-        if by.len() >= units as usize {
-            let ids = by
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let jobs = if by.len() == 1 { "job" } else { "jobs" };
-            return Some(format!("device {d}: in use by {jobs} {ids}"));
+        let by = of(holders, d);
+        if by.len() >= units {
+            return Some(format!("device {d}: in use by {}", named(&by)));
+        }
+        let first = of(ahead, d);
+        if by.len() + first.len() >= units {
+            return Some(format!("device {d}: goes to {} first", named(&first)));
         }
     }
     None
@@ -200,24 +217,50 @@ mod tests {
     fn a_job_waits_while_every_unit_it_needs_is_held() {
         let gpu = names(&["gpu"]);
         let one = parse("gpu").unwrap();
-        assert_eq!(wait(&gpu, &one, &[]), None);
+        assert_eq!(wait(&gpu, &one, &[], &[]), None);
         assert_eq!(
-            wait(&gpu, &one, &[(12, &gpu)]),
+            wait(&gpu, &one, &[(12, &gpu)], &[]),
             Some("device gpu: in use by job 12".into())
         );
         let two = parse("gpu=2").unwrap();
-        assert_eq!(wait(&gpu, &two, &[(12, &gpu)]), None);
+        assert_eq!(wait(&gpu, &two, &[(12, &gpu)], &[]), None);
         assert_eq!(
-            wait(&gpu, &two, &[(12, &gpu), (13, &gpu)]),
+            wait(&gpu, &two, &[(12, &gpu), (13, &gpu)], &[]),
             Some("device gpu: in use by jobs 12, 13".into())
         );
         assert_eq!(
-            wait(&gpu, &Devices::new(), &[]),
+            wait(&gpu, &Devices::new(), &[], &[]),
             Some("device gpu: not on this host".into())
         );
-        assert_eq!(wait(&[], &Devices::new(), &[]), None);
+        assert_eq!(wait(&[], &Devices::new(), &[], &[]), None);
         assert_eq!(missing(&gpu, &two), Vec::<&str>::new());
         assert!(!covers(&Devices::new(), &gpu));
         assert_eq!(reason(&gpu), "needs gpu");
+    }
+
+    #[test]
+    fn a_free_unit_goes_to_the_jobs_ahead_first() {
+        let (gpu, fpga) = (names(&["gpu"]), names(&["fpga"]));
+        let one = parse("gpu").unwrap();
+        assert_eq!(
+            wait(&gpu, &one, &[], &[(13, &gpu)]),
+            Some("device gpu: goes to job 13 first".into())
+        );
+        assert_eq!(
+            wait(&gpu, &one, &[(12, &gpu)], &[(13, &gpu)]),
+            Some("device gpu: in use by job 12".into()),
+            "a unit in use is named before the line"
+        );
+        assert_eq!(wait(&gpu, &one, &[], &[(13, &fpga)]), None);
+        let two = parse("gpu=2").unwrap();
+        assert_eq!(wait(&gpu, &two, &[], &[(13, &gpu)]), None);
+        assert_eq!(
+            wait(&gpu, &two, &[(12, &gpu)], &[(13, &gpu)]),
+            Some("device gpu: goes to job 13 first".into())
+        );
+        assert_eq!(
+            wait(&gpu, &two, &[], &[(13, &gpu), (14, &gpu)]),
+            Some("device gpu: goes to jobs 13, 14 first".into())
+        );
     }
 }
