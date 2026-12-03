@@ -790,8 +790,9 @@ fn mirror_path(top: &Path, req: &Request, s: &Settings) -> String {
 /// `mirror`, into the repository at `top`. An entry that is there already
 /// takes the node's content and type: `--force` lets rsync remove a local
 /// directory that is not empty where the node has a file or a link. Local
-/// entries the node lacks stay. Returns 0, or 1 after printing which path
-/// failed.
+/// entries the node lacks stay. A file fetched under `target/` removes the
+/// local copies it supersedes ([`artifacts::prune_fetched`]). Returns 0, or
+/// 1 after printing which path failed.
 fn fetch(host: &str, top: &Path, mirror: &str, s: &Settings) -> i32 {
     let target_dir = JOB_TARGET.lock().map(|t| t.clone()).unwrap_or_default();
     let mut code = 0;
@@ -813,7 +814,10 @@ fn fetch(host: &str, top: &Path, mirror: &str, s: &Settings) -> i32 {
             .arg(format!("{}/", parent.display()))
             .status();
         match st {
-            Ok(st) if st.success() => eprintln!("slot: fetched {path}"),
+            Ok(st) if st.success() => {
+                let pruned = artifacts::prune_fetched(top, path);
+                eprintln!("slot: fetched {path}{}", pruned.suffix());
+            }
             Ok(st) => {
                 eprintln!("slot: fetch `{path}`: rsync exited with {st}");
                 code = 1;

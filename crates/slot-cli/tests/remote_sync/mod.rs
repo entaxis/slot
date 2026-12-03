@@ -820,6 +820,71 @@ fn two_remote_test_builds_of_a_rebuilt_target_leave_one_test_binary_here() {
     eprintln!("took {:?}", t0.elapsed());
 }
 
+/// A `cargo` in `dir` that builds as cargo 1.100 lays out a test target:
+/// `test --no-run` writes the binary `it-<hash>` into the unit's own
+/// directory, `debug/build/tiny/<hash>/out/`, with `<hash>` read from
+/// `unit-hash` in the tree, and prints its `compiler-artifact` line.
+fn unit_layout_cargo(dir: &Path) -> PathBuf {
+    let bin = dir.join("unit-layout");
+    std::fs::create_dir_all(&bin).unwrap();
+    let path = bin.join("cargo");
+    script(
+        &path,
+        r#"h=$(cat unit-hash)
+u="$CARGO_TARGET_DIR/debug/build/tiny/$h/out"
+mkdir -p "$u"
+head -c 1000 /dev/zero > "$u/it-$h"
+chmod +x "$u/it-$h"
+printf '{"reason":"compiler-artifact","package_id":"path+file:///tiny#0.1.0","target":{"kind":["test"],"crate_types":["bin"],"name":"it"},"filenames":["%s"],"executable":"%s","fresh":false}\n' "$u/it-$h" "$u/it-$h"
+printf '{"reason":"build-finished","success":true}\n'"#,
+    );
+    path
+}
+
+/// #195: with cargo 1.100's build-unit directories, two remote
+/// `cargo test --no-run` runs whose test binary hash changed leave one copy
+/// of it here.
+#[test]
+fn two_remote_test_builds_in_cargo_build_unit_directories_leave_one_test_binary_here() {
+    let t0 = Instant::now();
+    let d = Daemon::start();
+    let t = tempfile::tempdir().unwrap();
+    let repo = tiny_crate(t.path(), "");
+    std::fs::write(repo.join("unit-hash"), "0123456789abcdef").unwrap();
+    git(&repo, &["add", "unit-hash"]);
+    git(&repo, &["commit", "-qm", "hash"]);
+    let ssh = forced_ssh(t.path(), &d, "");
+    let cargo = unit_layout_cargo(t.path());
+    let cargo = cargo.to_str().unwrap();
+    let units = repo.join("target/debug/build/tiny");
+    let out = remote_cargo(&d, &ssh, &repo, &[cargo, "test", "--no-run"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let first: Vec<String> = files_with_sizes(&units).into_iter().map(|f| f.0).collect();
+    assert_eq!(first, ["0123456789abcdef/out/it-0123456789abcdef"], "{err}");
+    std::fs::write(repo.join("unit-hash"), "fedcba9876543210").unwrap();
+    let out = remote_cargo(&d, &ssh, &repo, &[cargo, "test", "--no-run"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let on_node = files_with_sizes(&node_target(&d).join("debug/build/tiny")).len();
+    assert_eq!(on_node, 2, "the hash changed on the node");
+    let here: Vec<String> = files_with_sizes(&units).into_iter().map(|f| f.0).collect();
+    assert_eq!(here, ["fedcba9876543210/out/it-fedcba9876543210"], "{err}");
+    assert!(
+        !units.join("0123456789abcdef").exists(),
+        "the emptied unit directory goes: {err}"
+    );
+    let line = err
+        .lines()
+        .find(|l| l.starts_with("slot: fetched 1 artifact, "))
+        .unwrap_or_else(|| panic!("{err}"));
+    assert!(
+        line.contains("; removed 1 superseded file, "),
+        "the binary of the first hash: {line}"
+    );
+    eprintln!("took {:?}", t0.elapsed());
+}
+
 #[test]
 fn slot_no_products_copies_nothing_back() {
     let t0 = Instant::now();
