@@ -1,6 +1,7 @@
 // Measurements taken in the page at one state: layout contract, always-visible elements, reading load.
 import axe from 'axe-core';
 import type { Page } from '@playwright/test';
+import { finishAnimations } from './harness.ts';
 
 /** Elements that must be fully in the viewport and not covered at every state. */
 export const ALWAYS_VISIBLE: Array<[string, string]> = [
@@ -50,21 +51,17 @@ const AXE_TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
  */
 export async function axeSerious(page: Page): Promise<string[]> {
   // A row that fades in is checked once it is in: axe measured its colour mid-transition and saw
-  // too little contrast in the 0.31.0 release gate. Endless animations (lanes, pulses) are not
-  // waited for.
-  await page.waitForFunction(
-    () =>
-      document
-        .getAnimations()
-        .every((a) => a.playState !== 'running' || a.effect?.getTiming().iterations === Infinity),
-    null,
-    { timeout: 5000 },
-  );
+  // too little contrast in the 0.31.0 release gate. A finite animation is moved to its end at once,
+  // not waited for on the machine's clock (#191: the cluster page's enter transitions held each
+  // test about 1.3 s). Endless animations (lanes, pulses) run on.
+  await finishAnimations(page);
   const run = (): Promise<string[] | null> =>
     page.evaluate(async (tags) => {
       const inPage = (window as unknown as { axe?: typeof axe }).axe;
       if (!inPage) return null;
-      const result = await inPage.run(document, { runOnly: { type: 'tag', values: tags } });
+      // Only the violations are read: axe-core then builds no selector and no node list for the
+      // rules that pass, 12 to 16 % of its time at a state (#191). The violations are the same.
+      const result = await inPage.run(document, { runOnly: { type: 'tag', values: tags }, resultTypes: ['violations'] });
       return result.violations
         .filter((v) => v.impact === 'serious' || v.impact === 'critical')
         .map((v) => `${v.id} (${v.nodes.length}): ${v.nodes.slice(0, 2).map((n) => n.target.join(' ')).join(', ')}`);

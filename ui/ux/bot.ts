@@ -18,6 +18,14 @@ export interface BotResult {
 }
 
 const MAX_TABS = 400;
+/** The longest the bot waits for the answer to an action; it reads the page then, done or not. */
+const ANSWER_MS = 10_000;
+
+/** Waits until `cond` holds or `ANSWER_MS` passed: the bot judges the page afterwards, so a miss is not an error here. */
+const until = (cond: Promise<unknown>): Promise<void> => cond.then(
+  () => undefined,
+  () => undefined,
+);
 
 /** 1: in the header, which never scrolls away; 2: elsewhere in view; 3: not in view. */
 async function glance(loc: Locator): Promise<1 | 2 | 3> {
@@ -89,8 +97,10 @@ export async function play(page: Page, run: Opened, task: Task, mode: Mode): Pro
     if (mode === 'keyboard') await page.keyboard.press('Enter');
     else await target.click();
     r.actions++;
-    await page.waitForTimeout(400);
+    // The answer is the pane with the job's output in it; then the page is at rest.
     const pane = page.locator('aside');
+    await until(pane.filter({ hasText: task.expect[0] ?? '' }).first().waitFor({ timeout: ANSWER_MS }));
+    await run.settle();
     const text = (await pane.count()) ? await pane.innerText() : '';
     const shown = task.expect.every((e) => text.includes(e));
     r.done = shown;
@@ -109,6 +119,11 @@ export async function play(page: Page, run: Opened, task: Task, mode: Mode): Pro
   }
 
   if (task.kind === 'set-headroom') {
+    // The page sends the headroom 300 ms after the last change: the answer is the PUT of this one.
+    const put = until(page.waitForRequest(
+      (q) => q.method() === 'PUT' && q.url().endsWith('api/limits') && q.postData() === JSON.stringify({ headroom_percent: task.percent }),
+      { timeout: ANSWER_MS },
+    ));
     const preset = page.getByRole('button', { name: new RegExp(`^\\s*${task.percent}\\s*%`) });
     const slider = page.getByRole('slider', { name: /headroom/i });
     if ((await preset.count()) > 0) {
@@ -132,7 +147,8 @@ export async function play(page: Page, run: Opened, task: Task, mode: Mode): Pro
       r.notes.push('no headroom control');
       return r;
     }
-    await page.waitForTimeout(900);
+    await put;
+    await run.settle();
     const header = await page.locator('header').innerText();
     const sent = run.limitPuts.some((b) => (b as { headroom_percent: number }).headroom_percent === task.percent);
     const claims = header.includes(`builds may use ${Math.round((20 * (100 - task.percent)) / 100)} of 20 cores`);
@@ -158,8 +174,9 @@ export async function play(page: Page, run: Opened, task: Task, mode: Mode): Pro
     if (mode === 'keyboard') await page.keyboard.press('Enter');
     else await card.click();
     r.actions++;
-    await page.waitForTimeout(300);
     const heading = page.getByRole('heading', { name: new RegExp(`^Jobs on ${task.name}\\b`) });
+    await until(heading.first().waitFor({ timeout: ANSWER_MS }));
+    await run.settle();
     const rows = page.getByRole('table', { name: 'Jobs, newest first' }).getByRole('row');
     const texts = (await rows.allInnerTexts()).slice(1);
     const others = texts.filter((t) => !t.includes(task.name));
@@ -167,7 +184,8 @@ export async function play(page: Page, run: Opened, task: Task, mode: Mode): Pro
     if (!r.done) r.notes.push(`heading ${await heading.count()}, rows ${texts.length}, of other nodes ${others.length}`);
     // Esc clears the filter again.
     await page.keyboard.press('Escape');
-    await page.waitForTimeout(200);
+    await until(heading.first().waitFor({ state: 'detached', timeout: ANSWER_MS }));
+    await run.settle();
     if ((await heading.count()) > 0) {
       r.done = false;
       r.notes.push('Esc did not clear the node filter');

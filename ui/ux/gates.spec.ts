@@ -11,6 +11,8 @@ import { OPEN_PANE, SCENARIOS } from './scenarios.ts';
 import { CLUSTER_GATING, VIEWPORTS, vpName } from './viewports.ts';
 
 const OUT = join(dirname(fileURLToPath(import.meta.url)), 'out', 'gates');
+/** A round's contact sheet reads the screenshot of every state; the gate of a merge reads none, so it takes none. */
+const SHOTS = !!process.env.UX_ALL;
 
 const problems = (p: Probe): string[] => [
   ...(p.doc_hscroll > 0 ? [`page scrolls sideways by ${p.doc_hscroll}px (${p.past_viewport.join('; ')})`] : []),
@@ -31,16 +33,21 @@ for (const sc of SCENARIOS) {
       const pane = OPEN_PANE[sc.name];
       if (pane !== undefined) {
         await page.getByRole('button', { name: `output of job ${pane}`, exact: true }).first().click();
-        await page.waitForTimeout(300);
+        await page.locator('aside').waitFor();
+        await run.settle();
       }
       const states: Array<{ moment: string; probe: Probe }> = [];
       states.push({ moment: 'opened', probe: await probe(page) });
-      mkdirSync(join(OUT, 'shots'), { recursive: true });
-      await page.screenshot({ path: join(OUT, 'shots', `${sc.name}@${vpName(vp)}-opened.png`) });
+      const shot = async (moment: string): Promise<void> => {
+        if (!SHOTS) return;
+        mkdirSync(join(OUT, 'shots'), { recursive: true });
+        await page.screenshot({ path: join(OUT, 'shots', `${sc.name}@${vpName(vp)}-${moment.replace(/\W+/g, '-')}.png`) });
+      };
+      await shot('opened');
       while (await run.step()) {
         const moment = sc.steps[run.index()].moment;
         states.push({ moment, probe: await probe(page) });
-        await page.screenshot({ path: join(OUT, 'shots', `${sc.name}@${vpName(vp)}-${moment.replace(/\W+/g, '-')}.png`) });
+        await shot(moment);
       }
       const cls = await layoutShift(page);
       const minutes = Math.max(run.elapsed(), 1) / 60;
