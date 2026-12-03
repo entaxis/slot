@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The shared source gates (`common / Security and privacy`) run on `pull_request` instead of
+  `pull_request_target`. GitHub has blocked `pull_request_target` on public repositories without
+  an Actions event policy since 2026-12-02, so every pull request's run of the required check
+  ended in `startup_failure` and no pull request could merge. Push runs on `main` and tags are
+  unchanged.
 - Every id `slot status` lists is one `slot cancel <id>` acts on, and a job whose client ended
   leaves the lists at once (#192). Before, a remote job's row on the workstation (`direct`, from
   `SLOT_HOST`) was listed and `slot cancel` even printed `slot cancel <id>` for it, but the
