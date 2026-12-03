@@ -1021,7 +1021,7 @@ tokens() {
   if [ -n "$TOKENS" ]; then echo "$TOKENS"; else q_nproc; fi
 }
 serve_args() {
-  echo "$STORE/bin/slot serve --tokens $(tokens) --min-free-disk $MIN_FREE_DISK --same-path-root $H"
+  echo "$STORE/bin/slot serve --tokens $(tokens) --min-free-disk $MIN_FREE_DISK --cache-budget $WORKSPACE_BUDGET_GB --cache-idle $WORKSPACE_IDLE --same-path-root $H"
 }
 go_env() {
   [ -n "$GO_PRIVATE" ] && printf ' GOPRIVATE=%s GONOSUMDB=%s' "$GO_PRIVATE" "$GO_PRIVATE"

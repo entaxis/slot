@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- A build node clears its synced workspaces on its own (#200). A node took 248 GB of 344 GB
+  used for source mirrors of client worktrees, many of trees the client had deleted: nothing
+  deleted a mirror, eviction only started at the disk floor, and a same-path workspace counted 0
+  bytes against `--cache-budget`, which the node did not set. Now `slot serve --cache-idle
+  <duration>` deletes every workspace, source mirror and target directory, that no job and no
+  sync used for that long, and the pass over the workspaces runs once a minute as well as before
+  each remote job, so a node clears without a job starting. A workspace's size counts its source
+  mirror as well as its target directory, and a same-path workspace's tree and target directory
+  count and go with it. Kept: a workspace with a queued or running job, one a process works in,
+  one whose tree holds or lies in such a workspace's, a target directory another workspace
+  builds into, and every path outside the `--same-path-root` directories. A workspace whose
+  removal fails keeps its record and is tried again after the idle age. `slot status` has a line
+  `workspaces: …` with the number and size of the synced workspaces, the budget, the idle age
+  and what the last pass deleted. The node config gets `WORKSPACE_BUDGET_GB` (default 300, for
+  `--cache-budget`) and `WORKSPACE_IDLE` (default `24h`, from `1h`, or `off`, for
+  `--cache-idle`); `provision.sh` passes both to `slot serve`, so `check` shows the unit as
+  drifted until `apply`.
+
 ## 0.49.0 — 2026-12-03
 
 - Jobs that wait for a device get it in the order of the queue (#193). Each waiting job looked

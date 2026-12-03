@@ -7,7 +7,7 @@
 #   empty, and a value of the wrong form.
 
 conf_keys='STORE BUILD_USER BUILD_UID BUILD_HOME BUILD_KEY SETUP_KEY SLOT_VERSION MIRROR_DIRS
-GO_PRIVATE TOKENS MIN_FREE_DISK SCCACHE_GB TMP_GB DOCKER_GB DOCKER_CONTAINERD_STORE EXTRA_PACKAGES DISK_MODEL NODE_NAME
+GO_PRIVATE TOKENS MIN_FREE_DISK WORKSPACE_BUDGET_GB WORKSPACE_IDLE SCCACHE_GB TMP_GB DOCKER_GB DOCKER_CONTAINERD_STORE EXTRA_PACKAGES DISK_MODEL NODE_NAME
 NODE_SSH PUSH_HOST NODE_HOST NODE_RUN_DIR RUST_TOOLCHAINS RUST_COMPONENTS RUST_TARGETS
 EXTRA_TOOLS
 INSTANCE_PROFILE CPU_LIMIT CPU_PRESSURE DRAIN_MAX RUN_LIMIT RUN_LIMIT_MAX GO_ROOT
@@ -90,6 +90,8 @@ conf_read() {
   GO_PRIVATE=${CONF_GO_PRIVATE:-}
   TOKENS=${CONF_TOKENS:-}
   MIN_FREE_DISK=${CONF_MIN_FREE_DISK:-50}
+  WORKSPACE_BUDGET_GB=${CONF_WORKSPACE_BUDGET_GB:-300}
+  WORKSPACE_IDLE=${CONF_WORKSPACE_IDLE:-24h}
   SCCACHE_GB=${CONF_SCCACHE_GB:-200}
   TMP_GB=${CONF_TMP_GB:-400}
   DOCKER_GB=${CONF_DOCKER_GB:-10}
@@ -118,7 +120,7 @@ conf_read() {
 }
 
 conf_check_forms() {
-  for k in BUILD_UID TOKENS MIN_FREE_DISK SCCACHE_GB TMP_GB DOCKER_GB; do
+  for k in BUILD_UID TOKENS MIN_FREE_DISK WORKSPACE_BUDGET_GB SCCACHE_GB TMP_GB DOCKER_GB; do
     eval "v=\${$k}"
     case $v in
       '') ;;
@@ -184,6 +186,14 @@ conf_check_forms() {
     conf_fail "$1: DRAIN_MAX must be a duration from 1m to 24h (seconds, or a number with s, m or h), not '$DRAIN_MAX'"
     return 2
   }
+  # WORKSPACE_IDLE, how long a synced workspace stays on the node unused (`slot serve
+  # --cache-idle`): from 1h, since a shorter one deletes the trees of a working day's pauses, or off.
+  if [ "$WORKSPACE_IDLE" != off ]; then
+    cc_s=$(conf_seconds "$WORKSPACE_IDLE") && [ "$cc_s" -ge 3600 ] || {
+      conf_fail "$1: WORKSPACE_IDLE must be a duration of at least 1h (seconds, or a number with s, m or h), or off, not '$WORKSPACE_IDLE'"
+      return 2
+    }
+  fi
   # The run-time limit of the pool as `slot run-limit` takes it: a duration or off, and the most
   # a job names, which the limit may not exceed (the daemon refuses that).
   cc_m=$(conf_seconds "$RUN_LIMIT_MAX") || {

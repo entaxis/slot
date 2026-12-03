@@ -34,6 +34,7 @@ missing required key, an unknown key or a malformed value stops both scripts wit
 | `GO_PRIVATE` | provision | `GOPRIVATE` and `GONOSUMDB` of jobs |
 | `TOKENS` | provision | slots of the node's pool; default: the CPUs found |
 | `MIN_FREE_DISK`, `SCCACHE_GB`, `TMP_GB` | provision | disk floor, compile cache size, job tmp size (GB) |
+| `WORKSPACE_BUDGET_GB`, `WORKSPACE_IDLE` | provision | how the node clears the workspaces clients synced to it (§ Synced workspaces): the GB they may take together, source mirrors and target directories (`slot serve --cache-budget`; whole number, default 300, 0 for no budget), and how long one that no job and no sync used stays (`--cache-idle`; a duration from `1h`, default `24h`, `off` to keep them) |
 | `DOCKER_GB` | provision | what docker may store on the root disk before the prune timer removes what no job uses (GB, default 10, at least 1) |
 | `DOCKER_CONTAINERD_STORE` | provision | `on`: dockerd keeps its images in containerd's image store, so that `docker buildx build --output type=docker,dest=<file>` writes a tar with the default builder (`node.conf.example` has `on`); `off` or absent: `/etc/docker/daemon.json` and the store are left as they are. Images of the old store are not visible after the switch (What check compares, below) |
 | `CPU_LIMIT`, `CPU_PRESSURE` | provision | the CPU limit of the node's pool: the busy CPUs from which a queued job is held (from 1, one decimal; default 80 % of the CPUs found; `off` for no limit) and the percent of CPU pressure from which it is held as well (over 0, at most 100; default 20; `off`) |
@@ -181,6 +182,27 @@ a role that reads parameters under one path only, or reads another service, pass
 `--canary` also times an aborted process, reads the load average, compiles one C file with
 `musl-gcc -static` and, with `firefox` in `EXTRA_TOOLS`, starts Firefox headless (What check
 compares, below).
+
+## Synced workspaces
+
+Each worktree a client builds on the node leaves a workspace there: its source mirror (for a
+same-path client, its tree at the client's own path under `BUILD_HOME`) and its target directory.
+The node's daemon deletes them on its own, least recently used first, each time a remote job
+starts and once a minute without one:
+
+- every workspace that no job and no sync used for `WORKSPACE_IDLE` (default `24h`). A worktree
+  the client deleted is never used again and goes after that time;
+- more while the workspaces take more than `WORKSPACE_BUDGET_GB` together (default 300 GB), or
+  while the disk has less than `MIN_FREE_DISK` free.
+
+A workspace with a queued or running job, one a process works in or has a file of open, and a
+target directory another workspace builds into are never deleted. The next job of a deleted
+workspace syncs it again and builds its target directory again. The journal, and the stderr of
+the job that started the pass, name each one (`slot: deleted workspace …: idle for more than
+24h`), and `slot status` on the node has a line
+`workspaces: 12 synced, 180.0 GB of a budget of 300.0 GB, deleted when idle for 24h` with what
+the last pass deleted. The unit passes both keys to `slot serve`, so `SLOT_VERSION` must name a
+release that has `--cache-idle`: an older `slot` refuses the option and the unit does not start.
 
 ## What check compares
 

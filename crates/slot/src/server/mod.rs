@@ -163,10 +163,17 @@ pub struct Config {
     /// admission by share. `None` reads the census sampler's, as everywhere
     /// outside tests.
     pub cpu_pressure: Option<fn() -> f64>,
-    /// Bytes the target directories of synced workspaces may take together
-    /// before the least recently used are deleted; 0 = no budget (the disk
-    /// floor still evicts).
+    /// Bytes the synced workspaces (source mirror and target directory)
+    /// may take together before the least recently used idle ones are
+    /// deleted; 0 = no budget (the disk floor still evicts).
     pub cache_budget: u64,
+    /// A synced workspace no job and no sync used for this long is deleted
+    /// (`--cache-idle`); zero keeps every workspace until the budget or the
+    /// disk floor needs its space.
+    pub cache_idle: Duration,
+    /// How often the daemon looks at the synced workspaces without a job
+    /// starting: [`CACHE_POLL`] outside tests.
+    pub cache_poll: Duration,
     /// How a new workspace's target directory is copied from its sibling
     /// (`--seed-copy`).
     pub seed_copy: cache::SeedCopy,
@@ -205,6 +212,11 @@ pub const JOB_SLICE: &str = "slot.slice";
 
 /// How often a job that waits for disk or memory looks again.
 pub const RESOURCE_POLL: Duration = Duration::from_secs(2);
+
+/// How often the daemon looks at the synced workspaces of remote clients
+/// for one idle past `--cache-idle` or over `--cache-budget`, without a job
+/// starting.
+pub const CACHE_POLL: Duration = Duration::from_secs(60);
 
 /// How often a job that waits for its cargo target directory looks at the
 /// directory's lock again, at the gate and in the queue for slots.
@@ -1115,6 +1127,7 @@ impl Server {
         tokio::spawn(Arc::clone(&self).node_poll());
         // Always: `slot evict-below` may turn eviction on at run time.
         tokio::spawn(Arc::clone(&self).evict_watch());
+        tokio::spawn(Arc::clone(&self).cache_watch());
         if self.cfg.sccache_watch {
             tokio::spawn(Arc::clone(&self).sccache_watch());
             tokio::spawn(Arc::clone(&self).cache_stats_watch());
@@ -2317,7 +2330,7 @@ impl Server {
             // meanwhile ends its job at once, and the copy, into a
             // directory of its own that it renames when done, runs on.
             let seeded = tokio::select! {
-                s = self.prepare_cache(&ws.id, &req.repo, &tx) => s,
+                s = self.prepare_cache(&ws.id, &req.repo, &target, &tx) => s,
                 () = client_gone(gone.clone()) => return self.finish(id, &tx, cancelled).ok(),
             };
             if tc.name() == "rust"
@@ -2796,7 +2809,7 @@ impl Server {
         if done.is_some()
             && let Some(ws) = &req.workspace
         {
-            let cache = cache::Cache::new(&self.cfg.cache_root, &self.cfg.ws_root);
+            let cache = self.cache();
             let ws = ws.id.clone();
             // A warm-up that built leaves its target directory the most
             // recently used of the repository: the one a new workspace is
@@ -2806,7 +2819,7 @@ impl Server {
             tokio::task::spawn_blocking(move || {
                 cache.record_size(&ws);
                 if warmed {
-                    cache.touch(&ws, &repo, now_ms());
+                    cache.touch(&ws, &repo, None, now_ms());
                 }
             });
         }
@@ -2976,48 +2989,150 @@ impl Server {
             .collect()
     }
 
-    /// Before a remote job of workspace `ws` (repository `repo`) queues:
-    /// records the use, evicts least recently used target directories over
-    /// the budget or the disk floor, and seeds a new workspace's target
-    /// directory by a copy (`--seed-copy`). Says what it did on the job's
-    /// stderr and in the journal. Returns the workspace it seeded from, if
-    /// it did.
+    /// The target directories and source mirrors of synced workspaces.
+    fn cache(&self) -> cache::Cache {
+        cache::Cache::new(&self.cfg.cache_root, &self.cfg.ws_root)
+            .with_roots(&self.cfg.same_path_roots)
+    }
+
+    /// What a pass over the synced workspaces deletes for now: the budget,
+    /// the disk floor in force and the idle age.
+    fn cache_limits(&self) -> cache::Limits {
+        let idle = i64::try_from(self.cfg.cache_idle.as_millis()).unwrap_or(i64::MAX);
+        cache::Limits {
+            budget: self.cfg.cache_budget,
+            min_free: self.admission_limits().min_free_disk,
+            idle_before_ms: if idle == 0 {
+                0
+            } else {
+                now_ms().saturating_sub(idle)
+            },
+        }
+    }
+
+    /// One pass over the synced workspaces ([`cache::Cache::evict`]),
+    /// keeping those with a queued or running job and those a process
+    /// uses; `before` runs first in the same blocking task. Records what it
+    /// deleted for `slot status` and returns its lines, which the journal
+    /// gets.
+    async fn evict_workspaces<T: Send + 'static>(
+        &self,
+        before: impl FnOnce(&cache::Cache) -> T + Send + 'static,
+    ) -> Option<(Vec<String>, T)> {
+        let cache = self.cache();
+        let busy = self.busy_workspaces();
+        let limits = self.cache_limits();
+        let disk_free = self.cfg.disk_free.unwrap_or(admission::disk_free);
+        let (gone, (count, bytes), t) = tokio::task::spawn_blocking(move || {
+            let t = before(&cache);
+            // `/proc` is read once, and only when a workspace is a candidate.
+            let mut scanned: Option<crate::evict::InUse> = None;
+            let gone = cache.evict(
+                limits,
+                &busy,
+                |p| {
+                    scanned
+                        .get_or_insert_with(crate::evict::InUse::scan)
+                        .why(p)
+                        .is_some()
+                },
+                disk_free,
+            );
+            (gone, cache.total(), t)
+        })
+        .await
+        .ok()?;
+        let now = now_ms();
+        let lines: Vec<String> = gone
+            .iter()
+            .map(|e| workspace_line(e, limits, self.cfg.cache_idle, now))
+            .collect();
+        for l in &lines {
+            eprintln!("{l}");
+        }
+        let mut r = self.evict.lock().expect("evict lock");
+        r.workspaces = u32::try_from(count).unwrap_or(u32::MAX);
+        r.workspace_bytes = bytes;
+        r.workspace_budget = limits.budget;
+        r.workspace_idle_s = self.cfg.cache_idle.as_secs();
+        let deleted: Vec<crate::evict::Eviction> = gone
+            .iter()
+            .map(|e| crate::evict::Eviction {
+                path: e
+                    .tree
+                    .as_ref()
+                    .map_or_else(|| e.id.clone(), |t| t.to_string_lossy().into_owned()),
+                bytes: e.bytes,
+                last_ms: e.last_used_ms,
+                action: e.failed.as_ref().map_or_else(
+                    || format!("deleted: {}", why_text(e.why)),
+                    |f| format!("failed: {f}"),
+                ),
+            })
+            .collect();
+        r.workspace_deleted_bytes += gone
+            .iter()
+            .filter(|e| e.failed.is_none())
+            .map(|e| e.bytes)
+            .sum::<u64>();
+        if !deleted.is_empty() {
+            r.workspace_last = deleted;
+        }
+        Some((lines, t))
+    }
+
+    /// Every [`Config::cache_poll`], a pass over the synced workspaces of
+    /// remote clients without a job starting: one idle past `--cache-idle`
+    /// goes, and more while they take more than `--cache-budget` or the
+    /// disk is under its floor.
+    async fn cache_watch(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(self.cfg.cache_poll);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let _ = self.evict_workspaces(|_| ()).await;
+        }
+    }
+
+    /// Before a remote job of workspace `ws` (repository `repo`, building
+    /// into `target`) queues: records the use, deletes least recently used
+    /// workspaces that are idle, over the budget or under the disk floor,
+    /// and seeds a new workspace's target directory by a copy
+    /// (`--seed-copy`). Says what it did on the job's stderr and in the
+    /// journal. Returns the workspace it seeded from, if it did.
     async fn prepare_cache(
         &self,
         ws: &str,
         repo: &str,
+        target: &Path,
         tx: &mpsc::UnboundedSender<Frame>,
     ) -> Option<String> {
-        let cache = cache::Cache::new(&self.cfg.cache_root, &self.cfg.ws_root);
         let busy = self.busy_workspaces();
-        let budget = self.cfg.cache_budget;
-        let floor = self.admission_limits().min_free_disk;
         let (ws, repo) = (ws.to_string(), repo.to_string());
+        let target = target.to_path_buf();
         // A same-path job builds at its tree's own path; another tree's target
         // carries freshness records and build-script output made for that
         // tree, which cargo may take as fresh here. Such a job is not seeded.
         let same_path = !self.cfg.same_path_roots.is_empty();
         let how = self.cfg.seed_copy;
-        let Ok((gone, seeded)) = tokio::task::spawn_blocking(move || {
-            cache.touch(&ws, &repo, now_ms());
-            let gone = cache.evict(budget, floor, &busy);
-            let seeded = if same_path {
+        let (gone, (ws, repo, cache)) = self
+            .evict_workspaces(move |cache| {
+                cache.touch(&ws, &repo, Some(&target), now_ms());
+                (ws, repo, cache.clone())
+            })
+            .await?;
+        let Ok(seeded) = tokio::task::spawn_blocking(move || {
+            if same_path {
                 Err("same-path workspace".to_string())
             } else {
                 cache.seed(&ws, &repo, &busy, how)
-            };
-            (gone, seeded)
+            }
         })
         .await
         else {
             return None;
         };
-        for (id, bytes) in gone {
-            let msg = format!(
-                "slot: deleted the target directory of workspace {id} ({}), least recently used",
-                admission::gb(bytes)
-            );
-            eprintln!("{msg}");
+        for msg in gone {
             let _ = tx.send(Frame::Info { msg });
         }
         match seeded {
@@ -5964,6 +6079,48 @@ fn job_file_limit(
         });
     }
     (job != own).then_some(job)
+}
+
+/// Why a synced workspace was deleted, in words.
+fn why_text(why: cache::Why) -> &'static str {
+    match why {
+        cache::Why::Idle => "idle",
+        cache::Why::Budget => "over the workspace budget",
+        cache::Why::Disk => "under the disk floor",
+    }
+}
+
+/// The journal line of one workspace a pass deleted or failed to:
+/// `slot: deleted workspace 0a1b… (/w/repo, 3.2 GB, last used 1d2h
+/// ago): idle for more than 24h`.
+fn workspace_line(e: &cache::Evicted, limits: cache::Limits, idle: Duration, now: i64) -> String {
+    let what = format!(
+        "workspace {} ({}{}, last used {} ago)",
+        e.id,
+        e.tree
+            .as_ref()
+            .map_or_else(String::new, |t| format!("{}, ", t.display())),
+        admission::gb(e.bytes),
+        crate::status::secs(now - e.last_used_ms)
+    );
+    let why = match e.why {
+        cache::Why::Idle => format!(
+            "idle for more than {}",
+            crate::run_limit::text(idle.as_secs())
+        ),
+        cache::Why::Budget => format!(
+            "the synced workspaces take more than the budget of {}",
+            admission::gb(limits.budget)
+        ),
+        cache::Why::Disk => format!(
+            "the disk has less than {} free",
+            admission::gb(limits.min_free)
+        ),
+    };
+    match &e.failed {
+        None => format!("slot: deleted {what}: {why}"),
+        Some(f) => format!("slot: could not delete {what}: {f}; tried because {why}"),
+    }
 }
 
 /// Notes that `job` built into its target directory: a local Rust job's

@@ -487,7 +487,34 @@ last: Array<Eviction>,
 /**
  * Bytes deleted since the daemon started.
  */
-deleted_bytes: number, };
+deleted_bytes: number, 
+/**
+ * Synced workspaces of remote clients at the last pass over them
+ * (`server/cache.rs`); 0 on a daemon that serves none.
+ */
+workspaces: number, 
+/**
+ * Their recorded bytes together, source mirrors and target
+ * directories.
+ */
+workspace_bytes: number, 
+/**
+ * `--cache-budget`, bytes; 0: none.
+ */
+workspace_budget: number, 
+/**
+ * `--cache-idle`, seconds; 0: none.
+ */
+workspace_idle_s: number, 
+/**
+ * Workspaces the last pass that deleted any deleted, or failed to; the
+ * path is the source mirror's.
+ */
+workspace_last: Array<Eviction>, 
+/**
+ * Bytes of workspaces deleted since the daemon started.
+ */
+workspace_deleted_bytes: number, };
 
 export type Admission = "slots" | "shares";
 
