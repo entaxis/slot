@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.50.0 — 2026-12-03
+
 - The fetch tests no longer fail a gate now and then (#203). They exec'd a fake `cargo` script
   they had just written, and another test thread's fork could still hold it open for writing,
   so the exec failed with `Text file busy` and the assert printed only the flag. They now run
