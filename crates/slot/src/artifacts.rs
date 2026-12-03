@@ -19,7 +19,8 @@
 //! same relative paths under the local one, with modes and mtimes. Artifacts
 //! of dependencies, `deps/*.rlib` and the rest of the target directory stay
 //! on the node. Then [`prune`] removes the local files the copied ones
-//! supersede (the same target under an older hash), so the local target
+//! supersede (the same target under an older hash, beside it or, in cargo
+//! 1.100's layout, in another unit directory of its package), so the local target
 //! directory does not grow with every rebuild. `SLOT_NO_PRODUCTS=1` turns
 //! all of it off for a job ([`NO_PRODUCTS_ENV`]).
 //!
@@ -317,23 +318,85 @@ fn hashed(name: &str) -> Option<(&str, &str)> {
     name.match_indices('-').find_map(|(i, _)| {
         let h = b.get(i + 1..i + 1 + HASH_LEN)?;
         let rest = &b[i + 1 + HASH_LEN..];
-        (i > 0
-            && h.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-            && (rest.is_empty() || rest[0] == b'.'))
+        (i > 0 && is_hash(h) && (rest.is_empty() || rest[0] == b'.'))
             .then(|| (&name[..i], &name[i + 1..i + 1 + HASH_LEN]))
     })
+}
+
+/// `b` is a hash as cargo writes it: 16 lowercase hex digits.
+fn is_hash(b: &[u8]) -> bool {
+    b.len() == HASH_LEN && b.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Where the older copies of a product lie, from the directory (relative
+/// to the target directory) it was copied to.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Scope {
+    /// That directory (`<profile>/deps/`, the profile directory).
+    Dir(PathBuf),
+    /// cargo 1.100's build units, `<…>/build/<pkg>/<hash>/<rest>`: `rest`
+    /// in every unit directory of the package (`<…>/build/<pkg>`).
+    Units { pkg: PathBuf, rest: PathBuf },
+}
+
+impl Scope {
+    fn of(dir: &Path) -> Self {
+        let c: Vec<&std::ffi::OsStr> = dir.iter().collect();
+        (2..c.len())
+            .rev()
+            .find(|&k| c[k - 2] == "build" && is_hash(c[k].as_encoded_bytes()))
+            .map_or_else(
+                || Self::Dir(dir.to_path_buf()),
+                |k| Self::Units {
+                    pkg: c[..k].iter().collect(),
+                    rest: c[k + 1..].iter().collect(),
+                },
+            )
+    }
+
+    /// The directories under `local` to look in, each with the unit
+    /// directory it lies in (none for [`Scope::Dir`]). A unit directory
+    /// that is a symlink is not followed.
+    fn dirs(&self, local: &Path) -> Vec<(PathBuf, Option<PathBuf>)> {
+        match self {
+            Self::Dir(d) => vec![(local.join(d), None)],
+            Self::Units { pkg, rest } => std::fs::read_dir(local.join(pkg))
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    is_hash(e.file_name().as_encoded_bytes())
+                        && e.file_type().is_ok_and(|t| t.is_dir())
+                })
+                .map(|e| {
+                    let unit = e.path();
+                    let dir = if rest.as_os_str().is_empty() {
+                        unit.clone()
+                    } else {
+                        unit.join(rest)
+                    };
+                    (dir, Some(unit))
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Removes, beside the products just copied to `local` (`rels`, relative
 /// to it), the files they supersede: in each directory a product was copied
 /// to, every file named `<stem>-<16 lowercase hex>[.<ext>]` for a stem
 /// copied there whose hash is none of the hashes copied there with that
-/// stem. A product that is not in `local` removes nothing; a directory is
-/// never removed. Each rebuild of a test target writes it under a new hash,
-/// so without this the old copies pile up. Errors leave the file in place.
+/// stem. With cargo 1.100's layout a product lies in a unit directory of
+/// its own, `<profile>/build/<pkg>/<hash>/out/`, and its older copies in
+/// the other unit directories of the package: there the same place of every
+/// unit directory counts as the directory, and a unit directory this left
+/// empty is removed. A product that is not in `local` removes nothing; no
+/// other directory is removed. Each rebuild of a test target writes it
+/// under a new hash, so without this the old copies pile up. Errors leave
+/// the file in place.
 pub fn prune(local: &Path, rels: &[String]) -> Pruned {
     use std::collections::{BTreeMap, BTreeSet};
-    let mut kept: BTreeMap<(PathBuf, String), BTreeSet<String>> = BTreeMap::new();
+    let mut kept: BTreeMap<(Scope, String), BTreeSet<String>> = BTreeMap::new();
     for r in rels {
         let p = Path::new(r);
         let (Some(dir), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) else {
@@ -345,37 +408,72 @@ pub fn prune(local: &Path, rels: &[String]) -> Pruned {
         if !std::fs::symlink_metadata(local.join(p)).is_ok_and(|m| m.is_file()) {
             continue;
         }
-        kept.entry((local.join(dir), stem.to_string()))
+        kept.entry((Scope::of(dir), stem.to_string()))
             .or_default()
             .insert(hash.to_string());
     }
     let mut out = Pruned::default();
-    for ((dir, stem), hashes) in &kept {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for e in entries.filter_map(Result::ok) {
-            let name = e.file_name();
-            let Some((s, h)) = name.to_str().and_then(hashed) else {
-                continue;
-            };
-            if s != stem || hashes.contains(h) {
-                continue;
-            }
-            let path = e.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.is_dir() {
-                continue;
-            }
-            if std::fs::remove_file(&path).is_ok() {
-                out.files += 1;
-                out.bytes += meta.len();
+    for ((scope, stem), hashes) in &kept {
+        for (dir, unit) in scope.dirs(local) {
+            let removed = remove_older(&dir, stem, hashes, &mut out);
+            if let Some(unit) = unit.filter(|_| removed) {
+                // Up from the emptied directory to the unit directory; the
+                // first that is not empty ends it.
+                for d in dir.ancestors().take_while(|d| d.starts_with(&unit)) {
+                    if std::fs::remove_dir(d).is_err() {
+                        break;
+                    }
+                }
             }
         }
     }
     out
+}
+
+/// Removes from `dir` every file `<stem>-<hash>[.<ext>]` whose hash is not
+/// in `hashes`, counting it in `out`; whether one was removed.
+fn remove_older(
+    dir: &Path,
+    stem: &str,
+    hashes: &std::collections::BTreeSet<String>,
+    out: &mut Pruned,
+) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut removed = false;
+    for e in entries.filter_map(Result::ok) {
+        let name = e.file_name();
+        let Some((s, h)) = name.to_str().and_then(hashed) else {
+            continue;
+        };
+        if s != stem || hashes.contains(h) {
+            continue;
+        }
+        let path = e.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            out.files += 1;
+            out.bytes += meta.len();
+            removed = true;
+        }
+    }
+    removed
+}
+
+/// After `--fetch <path>` (relative to the repository root `top`) copied a
+/// file under `target/`, removes the local files it supersedes there
+/// ([`prune`]). Any other path removes nothing.
+pub fn prune_fetched(top: &Path, path: &str) -> Pruned {
+    match path.strip_prefix("target/") {
+        Some(rel) if !rel.is_empty() => prune(&top.join("target"), &[rel.to_string()]),
+        _ => Pruned::default(),
+    }
 }
 
 /// What one fetch of products did.
@@ -401,17 +499,25 @@ impl Fetched {
             self.bytes as f64 / 1e6,
             self.elapsed.as_secs_f64()
         );
-        let p = self.pruned;
-        if p.files > 0 {
+        line.push_str(&self.pruned.suffix());
+        line
+    }
+}
+
+impl Pruned {
+    /// What a fetch line adds for the files removed: nothing when none was.
+    pub fn suffix(&self) -> String {
+        let mut s = String::new();
+        if self.files > 0 {
             let _ = write!(
-                line,
+                s,
                 "; removed {} superseded file{}, {:.1} MB",
-                p.files,
-                if p.files == 1 { "" } else { "s" },
-                p.bytes as f64 / 1e6
+                self.files,
+                if self.files == 1 { "" } else { "s" },
+                self.bytes as f64 / 1e6
             );
         }
-        line
+        s
     }
 }
 
@@ -1261,6 +1367,96 @@ lrwxrwxrwx              4 2026/11/26 13:20:00 link -> tool
         for g in &gone {
             assert!(!t.join(g).exists(), "{g} removed");
         }
+    }
+
+    /// cargo 1.100 builds each unit in a directory of its own,
+    /// `<profile>/build/<pkg>/<hash>/out/` (#195): the older copy of a
+    /// rebuilt test target lies in another directory than the new one.
+    #[test]
+    fn a_rebuilt_test_target_in_cargo_build_unit_directories_leaves_one_binary() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path();
+        let unit = |h: &str| format!("debug/build/tiny/{h}/out");
+        let first = vec![format!("{}/it-{H1}", unit(H1))];
+        put(t, &first[0], 100);
+        assert_eq!(prune(t, &first), Pruned::default(), "nothing older yet");
+        put(t, &format!("{}/it-{H1}.d", unit(H1)), 10);
+        // An older copy whose unit directory holds more than its `out/`.
+        put(t, &format!("{}/it-{H3}", unit(H3)), 7);
+        put(t, &format!("debug/build/tiny/{H3}/invoked.timestamp"), 1);
+        let left = [
+            // Another unit of the package, another package, another
+            // profile, a build script's directory of the old layout, a
+            // directory that is no unit's, and the old layout's `deps/`.
+            format!("{}/libtiny-{H3}.rlib", unit("aaaaaaaaaaaaaaaa")),
+            format!("debug/build/other/{H1}/out/it-{H1}"),
+            format!("release/build/tiny/{H1}/out/it-{H1}"),
+            format!("debug/build/tiny-{H1}/out/it-{H1}"),
+            format!("debug/build/tiny/{}/out/it-{H1}", H1.to_uppercase()),
+            format!("debug/deps/it-{H1}"),
+        ];
+        for l in &left {
+            put(t, l, 1);
+        }
+        let second = vec![format!("{}/it-{H2}", unit(H2))];
+        put(t, &second[0], 200);
+        assert_eq!(
+            prune(t, &second),
+            Pruned {
+                files: 3,
+                bytes: 117
+            }
+        );
+        let copies: Vec<String> = files(&t.join("debug/build/tiny"))
+            .into_iter()
+            .filter(|f| f.contains("/it-") && !f.ends_with('/'))
+            .collect();
+        assert_eq!(
+            copies,
+            [
+                format!("{}/out/it-{H1}", H1.to_uppercase()),
+                format!("{H2}/out/it-{H2}")
+            ]
+        );
+        for l in left.iter().chain(&second) {
+            assert!(t.join(l).is_file(), "{l} kept");
+        }
+        assert!(
+            !t.join(format!("debug/build/tiny/{H1}")).exists(),
+            "an emptied unit directory goes"
+        );
+        assert!(!t.join(unit(H3)).exists());
+        assert!(
+            t.join(format!("debug/build/tiny/{H3}/invoked.timestamp"))
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn a_fetched_file_under_target_removes_the_copies_it_supersedes() {
+        let d = tempfile::tempdir().unwrap();
+        let top = d.path();
+        for h in [H1, H2] {
+            put(top, &format!("target/debug/build/tiny/{h}/out/it-{h}"), 5);
+            put(top, &format!("target/debug/deps/it-{h}"), 3);
+            put(top, &format!("src/it-{h}"), 1);
+        }
+        let fetched = |p: &str| prune_fetched(top, p);
+        assert_eq!(
+            fetched(&format!("target/debug/build/tiny/{H2}/out/it-{H2}")),
+            Pruned { files: 1, bytes: 5 }
+        );
+        assert!(!top.join(format!("target/debug/build/tiny/{H1}")).exists());
+        assert_eq!(
+            fetched(&format!("target/debug/deps/it-{H2}")),
+            Pruned { files: 1, bytes: 3 }
+        );
+        assert!(!top.join(format!("target/debug/deps/it-{H1}")).exists());
+        // Outside `target/`, and `target` itself, remove nothing.
+        assert_eq!(fetched(&format!("src/it-{H2}")), Pruned::default());
+        assert!(top.join(format!("src/it-{H1}")).is_file());
+        assert_eq!(fetched("target"), Pruned::default());
+        assert_eq!(fetched("target/"), Pruned::default());
     }
 
     #[test]
