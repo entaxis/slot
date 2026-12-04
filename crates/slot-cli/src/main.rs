@@ -458,12 +458,8 @@ fn nodes(cmd: &slot::cli::NodesCmd) -> Result<i32> {
                 var(hostconfig::PLACED_ENV).as_deref(),
             );
             let routed = read(&path).map_err(|e| format!("{e:#}")).and_then(|text| {
-                hostconfig::route_with(&text, &dir, pin.as_deref(), |repo| {
-                    let ask = slot::proto::PlaceAsk {
-                        repo: repo.map(str::to_string),
-                        ..Default::default()
-                    };
-                    slot::client::ask_place(&a.socket, ask).map(|p| p.node)
+                hostconfig::route_with(&text, &dir, pin.as_deref(), |ask| {
+                    slot::client::ask_place(&a.socket, ask)
                 })
             });
             match routed {

@@ -562,7 +562,7 @@ fn submit_inner(dir: &Path, req: &Request) -> std::result::Result<i32, Fallback>
             Ok(Event::Frame(Frame::Fallback { msg } | Frame::Withdrawn { msg })) => {
                 return Err(Fallback(msg));
             }
-            Ok(Event::Frame(Frame::Placed(_))) => {}
+            Ok(Event::Frame(Frame::Placed(_) | Frame::Used { .. })) => {}
             Ok(Event::Closed) => {
                 return Err(Fallback(format!(
                     "gate {} closed before the job started",

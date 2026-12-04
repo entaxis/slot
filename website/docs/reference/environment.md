@@ -13,6 +13,7 @@ description: Variables slot reads, variables it sets in a job, and variables it 
 | `SLOT_SSH` | `ssh -o ControlMaster=auto -o ControlPersist=10m -o ControlPath=$XDG_RUNTIME_DIR/slot-ssh-%C -o ConnectTimeout=3` | ssh command for rsync and the run, split on whitespace |
 | `SLOT_NODE` | unset | the build node `slot nodes route` names (`eval "$(slot nodes route)"`). Set by the caller and not equal to `SLOT_PLACED`, it pins the job: `slot nodes route` prints that node as it is and the job never moves. See [Placement over several nodes](../remote-builds.md#placement-over-several-nodes). |
 | `SLOT_PLACED` | unset | set by `slot nodes route` to the node it placed the job on; while it equals `SLOT_NODE`, a job that waits on that node without room moves to another node with room before it starts. Empty for a pinned node. |
+| `SLOT_PLACED_WHY` | unset | set by `slot nodes route` beside `SLOT_PLACED`: why the daemon placed the job on that node, such as `holds the newest build of its tree`. The job's row shows it (`placed on <node>: …` in `slot status`). Empty when the file's route or the caller chose the node. |
 | `SLOT_WSROOT` | `.local/state/slot/ws` | workspace root on the remote host, relative to its home directory; must match the server's `--ws-root` |
 | `SLOT_REMOTE` | `slot` | the slot executable on the remote host |
 | `SLOT_ENV` | unset | extra variable names forwarded to a remote host, comma-separated |

@@ -1008,17 +1008,30 @@ slots by its last answer and no queue: a node held at its CPU mark or for disk q
 so it has none. A node with a hold file beside the cluster file (`node-hold`, or
 `node-hold.<name>`) takes no job.
 
-- A new job goes to the routed node with room that has the most free share (free slots over
-  slots); with none, to the overflow node with room that has the most. With no room anywhere
-  it waits on the routed node with the shortest queue for its size. The daemon counts each job
-  it places against that node's room until the node's answer shows it, so a burst of jobs is
-  spread rather than sent to one node.
+- A job's *tree* (its repository and working tree) builds into a target directory of its own
+  on each node, so the node that ran the tree's newest job holds its warm build: a library
+  that builds in under a second there takes minutes on a node whose target is stale or empty.
+  The daemon reads that node from the nodes' job records, and a new job goes there while it
+  has room. When it has none, the job still waits there unless its expected wait there is
+  longer than what a cold build costs over a warm one. The expected wait is the jobs queued
+  ahead of it, and the job itself, each a median run of that node spread over its slots; a
+  job that already waited counts as waiting at least that long again. The cost of a cold build
+  is the median run of the tree's cold jobs less the median of its warm ones (a job is cold
+  when its node said its target directory held no build, or when the tree's job before it ran
+  on another node), the repository's when the tree has no cold job, and 300 s without any.
+- Else a new job goes to the routed node with room that has the most free share (free slots
+  over slots); with none, to the overflow node with room that has the most. With no room
+  anywhere it waits on the routed node with the shortest queue for its size, or on its tree's
+  node. The daemon counts each job it places against that node's room until the node's answer
+  shows it, so a burst of jobs is spread rather than sent to one node.
 - A job queued on a node without room moves to a node with room, before it starts: its client
   asks the daemon every second, and on an answer takes the job back from its node, syncs the
   tree to the other node and queues it there. The node gives the job back only while it waits;
   once it claimed its start, the job runs where it is. A job never moves back to a node it
   waited on, so two nodes do not hand it back and forth. The move happens within one poll of
-  the nodes (5 s) of the other node's room showing.
+  the nodes (5 s) of the other node's room showing. A job that waits on its tree's node moves
+  only past the threshold above; one that waits elsewhere goes to its tree's node first when
+  that one has room.
 - A job pinned to a node stays there. A caller pins a node with `SLOT_HOST` (no route at all)
   or with a `SLOT_NODE` of its own: `slot nodes route` then prints that node without the
   placement mark. A pinned job does not spill, even when its node is full and its repository
@@ -1026,8 +1039,12 @@ so it has none. A node with a hold file beside the cluster file (`node-hold`, or
   a file only that node has, a test of the node itself). `slot status` says so on the job:
   `waiting: pinned to build-2 while build-1 has room: its caller named the node (SLOT_HOST or
   SLOT_NODE), or its client predates moving`. A job that waits on a node while another has
-  room says why in the same place: its client moves it at its next look, or no client on this
-  host moves it (a nested job runs where its parent runs).
+  room says why in the same place: its client moves it at its next look, it stays where its
+  tree's newest build is (`waiting: stays on build-1: holds the newest build of its tree:
+  expected wait 40 s here, not more than the 210 s a cold build on build-2 costs over a warm
+  one`), or no client on this host moves it (a nested job runs where its parent runs). A job
+  the route placed says why it went to its node on a line of its own (`placed on build-2:
+  …`), and after a move why it left its tree's node.
 
 `slot nodes` reads and writes the file (`--cluster-file`, else `SLOT_CLUSTER_FILE`, else
 `$XDG_CONFIG_HOME/slot/cluster.toml`, the file the daemon reads):
@@ -1046,14 +1063,17 @@ so it has none. A node with a hold file beside the cluster file (`node-hold`, or
   SLOT_REMOTE=slot
   SLOT_NODE_END=
   SLOT_PLACED=build-2
-  export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_NODE_END SLOT_PLACED
+  SLOT_PLACED_WHY='holds the newest build of its tree'
+  export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_NODE_END SLOT_PLACED SLOT_PLACED_WHY
   ```
 
   `SLOT_NODE` is the entry's name, `SLOT_HOST` the last word of its `ssh` line, `SLOT_SSH` the
   words before it, `SLOT_REMOTE` its `slot_path` (`slot` when absent) and `SLOT_NODE_END` its
   `deadline` in Unix seconds, empty without a deadline, so a value from an earlier `eval` does
   not stay set. `SLOT_PLACED` is the node's name when the route placed the job, so its client
-  may move it; it is empty when the caller's own `SLOT_NODE` pinned the node. With no entry
+  may move it; it is empty when the caller's own `SLOT_NODE` pinned the node. `SLOT_PLACED_WHY`
+  is the daemon's reason for the node, shown on the job's row; empty when the file's route or
+  the caller chose it. With no entry
   for the repository and no `default_node`, or a `default_node` without an entry, it prints
   one line naming the file and exits 3. A wrapper in front of `slot` sources it and names no
   node of its own: `eval "$(slot nodes route)" && exec slot "$@"`.

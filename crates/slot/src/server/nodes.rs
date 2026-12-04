@@ -107,8 +107,8 @@ pub(super) struct Entry {
     pub(super) conf: RemoteNode,
     pub(super) row: Node,
     misses: u32,
-    active: Vec<Job>,
-    done: Vec<Job>,
+    pub(super) active: Vec<Job>,
+    pub(super) done: Vec<Job>,
     /// Whether an answer came since the start.
     seen: bool,
     /// How long the poll of the last answer took.
@@ -589,6 +589,15 @@ fn modified(path: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+/// Adds `why` to the `wait_reason` of `j`.
+fn note(j: &mut Job, why: &str) {
+    if j.wait_reason.is_empty() {
+        j.wait_reason = why.to_string();
+    } else {
+        j.wait_reason = format!("{}; {why}", j.wait_reason);
+    }
+}
+
 /// A job of node `name` as the endpoint shows it: the id that node gave it,
 /// the node named, and marked as a node's row, so `node` and `id` together
 /// name it.
@@ -798,8 +807,20 @@ impl Server {
                 continue;
             };
             let repo = (!j.repo.is_empty()).then_some(j.repo.as_str());
-            let Some(other) = self.remotes.room_elsewhere(repo, &on, now) else {
-                continue;
+            let other = if client == Some(true) {
+                match self.remotes.moves_or_stays(j, &on, now) {
+                    Some(super::spill::Elsewhere::Moves(other)) => other,
+                    Some(super::spill::Elsewhere::Stays(why)) => {
+                        note(j, &format!("stays on {on}: {why}"));
+                        continue;
+                    }
+                    None => continue,
+                }
+            } else {
+                let Some(other) = self.remotes.room_elsewhere(repo, &on, now) else {
+                    continue;
+                };
+                other
             };
             let why = match client {
                 Some(true) => {
@@ -814,11 +835,7 @@ impl Server {
                      (a nested job runs where its parent runs)"
                 ),
             };
-            if j.wait_reason.is_empty() {
-                j.wait_reason = why;
-            } else {
-                j.wait_reason = format!("{}; {why}", j.wait_reason);
-            }
+            note(j, &why);
         }
     }
 

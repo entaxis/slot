@@ -316,3 +316,133 @@ fn a_job_queued_on_a_node_without_room_moves_to_one_with_room_within_a_round() {
         "the job is still listed on node-a"
     );
 }
+
+/// The ended jobs of command `argv` in `GET /api/state` of the daemon at
+/// `http`.
+fn done(http: &str, argv: &[&str]) -> Vec<serde_json::Value> {
+    let Some(body) = get(http, "/api/state") else {
+        return Vec::new();
+    };
+    let st: serde_json::Value = serde_json::from_str(&body).unwrap();
+    st["done"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|j| j["argv"] == serde_json::json!(argv))
+        .collect()
+}
+
+/// A job the route placed on a node uses CPU there: this machine's record
+/// of it (not the node's row the endpoint shows beside it) has the CPU
+/// seconds the node measured, not 0.
+#[test]
+fn a_node_jobs_record_here_has_the_cpu_seconds_it_used_there() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (_, wt) = trees(&root);
+    let p = pair(&root);
+    let argv = [
+        "sh",
+        "-c",
+        "i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done",
+        "burn",
+    ];
+    let env = route(&p, &wt);
+    let node = if value(&env, "SLOT_NODE") == "node-a" {
+        &p.a
+    } else {
+        &p.b
+    };
+    let mut c = client(&p, &wt, &argv, &env);
+    assert_eq!(ended_within(&mut c, Duration::from_secs(40)), Some(0));
+    let cpu = |j: &serde_json::Value| j["cpu_s"].as_f64().unwrap_or(0.0);
+    let there = done(&node.http, &argv);
+    assert!(
+        there.iter().any(|j| cpu(j) > 0.0),
+        "the node measured no CPU: {there:?}"
+    );
+    let here: Vec<_> = done(&p.hub.http, &argv)
+        .into_iter()
+        .filter(|j| !j["from_node"].as_bool().unwrap_or(false))
+        .collect();
+    assert_eq!(here.len(), 1, "{here:?}");
+    assert!(cpu(&here[0]) > 0.0, "this machine's record: {:?}", here[0]);
+}
+
+/// The newest build of a tree is on node B. A new job of that tree goes to
+/// B while both nodes have the same room (by free share alone, A, first by
+/// name), and while B's one slot is taken and its wait is short it still
+/// waits on B, does not move to A, and the endpoint's row says why.
+#[test]
+fn a_job_stays_on_the_node_that_holds_its_trees_newest_build() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (r, wt) = trees(&root);
+    let p = pair(&root);
+    let first = ["sh", "-c", "true", "first"];
+    let mut c = client(&p, &wt, &first, &pinned(&p, "node-b"));
+    assert_eq!(ended_within(&mut c, Duration::from_secs(20)), Some(0));
+    assert!(
+        until(|| done(&p.hub.http, &first)
+            .iter()
+            .any(|j| j["from_node"] == true && j["node"] == "node-b")),
+        "the endpoint does not show node-b's record of the first job"
+    );
+
+    let env = route(&p, &wt);
+    assert_eq!(value(&env, "SLOT_NODE"), "node-b", "{env:?}");
+    assert!(
+        value(&env, "SLOT_PLACED_WHY").contains("newest build"),
+        "{env:?}"
+    );
+
+    // Node B's one slot is taken until the file `stop` exists.
+    let stop = root.join("stop");
+    let busy = [
+        "sh",
+        "-c",
+        &format!("while [ ! -e {} ]; do sleep 0.1; done", stop.display()),
+    ]
+    .map(str::to_string);
+    let busy: Vec<&str> = busy.iter().map(String::as_str).collect();
+    let mut blocker = client(&p, &r, &busy, &pinned(&p, "node-b"));
+    assert!(
+        until(|| node_row(&p, "node-b").is_some_and(|r| r["slots_in_use"] == 1)),
+        "node-b is not busy: {:?}",
+        node_row(&p, "node-b")
+    );
+    let env = route(&p, &wt);
+    assert_eq!(value(&env, "SLOT_NODE"), "node-b", "{env:?}");
+    assert!(value(&env, "SLOT_PLACED_WHY").contains("node-a"), "{env:?}");
+    let argv = ["sh", "-c", "true", "stays"];
+    let mut c = client(&p, &wt, &argv, &env);
+    assert!(
+        until(|| rows(&p.b.http, &argv)
+            .iter()
+            .any(|j| j["state"] == "queued")),
+        "the job does not wait on node-b"
+    );
+    let why = || {
+        rows(&p.hub.http, &argv)
+            .iter()
+            .find(|j| !j["from_node"].as_bool().unwrap_or(false))
+            .and_then(|j| j["wait_reason"].as_str().map(str::to_string))
+            .unwrap_or_default()
+    };
+    assert!(
+        within(ROUND, || why().contains("newest build")),
+        "the job's row: {:?}",
+        rows(&p.hub.http, &argv)
+    );
+    assert_eq!(
+        ended_within(&mut c, Duration::from_secs(2)),
+        None,
+        "the job left node-b's queue"
+    );
+    std::fs::write(&stop, "").unwrap();
+    assert_eq!(ended_within(&mut blocker, Duration::from_secs(20)), Some(0));
+    assert_eq!(ended_within(&mut c, Duration::from_secs(20)), Some(0));
+    assert!(ran(&p.b.http, &argv), "the job did not run on node-b");
+    assert!(!ran(&p.a.http, &argv), "the job ran on node-a");
+}

@@ -674,6 +674,12 @@ pub(crate) fn line(j: &Job, now: i64) -> String {
         s.push_str("\n  local: ");
         s.push_str(&j.local_reason);
     }
+    if !j.placement.is_empty() {
+        s.push_str("\n       placed on ");
+        s.push_str(&j.node);
+        s.push_str(": ");
+        s.push_str(&j.placement);
+    }
     if !j.extra_trees.is_empty() {
         s.push_str("\n       roots: ");
         s.push_str(&j.extra_trees.join(", "));
@@ -964,6 +970,7 @@ mod tests {
             wait_reason: String::new(),
             waits: Vec::new(),
             local_reason: String::new(),
+            placement: String::new(),
             target_dir: String::new(),
             priority: crate::types::Priority::Normal,
             promoted: false,
@@ -1666,6 +1673,23 @@ mod tests {
         );
         assert!(out.contains("direct: 1 jobs to build-1\n"), "{out}");
         assert!(!out.contains("spill:"), "{out}");
+    }
+
+    /// A job the route placed says why it went to its node; one that
+    /// moved, why it left its tree's node.
+    #[test]
+    fn a_placed_job_names_why_it_went_to_its_node() {
+        let mut j = job(8, JobState::Running, 1);
+        j.node = "node-2".into();
+        j.placement = "node-1 holds the newest build of its tree, but its expected wait \
+                       there, 400 s, is more than the 300 s a cold build here costs over a warm one"
+            .into();
+        let out = line(&j, 151_000);
+        assert!(
+            out.contains("\n       placed on node-2: node-1 holds the newest build of its tree"),
+            "{out}"
+        );
+        assert!(!line(&job(9, JobState::Running, 1), 151_000).contains("placed on"));
     }
 
     #[test]

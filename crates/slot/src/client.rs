@@ -474,16 +474,17 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
         };
         // A job the route placed moves to another node with room while it
         // waits on one without; a node its caller pinned keeps it.
-        let mut mover = Mover::of(s, &req);
+        let mut mover = Mover::of(s, &req, &cwd);
         // Shown on this machine's daemon from before the scan of the tree to
         // the job's end (`track`).
+        let placed_why = std::env::var(crate::hostconfig::PLACED_WHY_ENV).unwrap_or_default();
         let track = crate::track::Tracker::start_movable(
             &s.socket,
             &req,
             &cwd,
             host,
             crate::track::handed_job(),
-            mover.is_some(),
+            mover.as_ref().map(|_| placed_why.as_str()),
         );
         // What a move starts again from: the request before its first sync,
         // and the settings of the node it goes to.
@@ -558,7 +559,7 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
                     "slot: job moves from {host} to node {}: {}",
                     next.node, next.why
                 );
-                track.moved(&next.host);
+                track.moved(&next.host, &next.why);
                 cur = cur.moved_to(&next);
                 req = base.clone();
                 go_before = None;
@@ -632,7 +633,7 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
                 };
                 let back_ms = came_back.then(|| millis(back.elapsed()));
                 record_phases(host, s, &req, argv, back_ms);
-                track.ended(code);
+                track.ended_with(code, job_used());
                 return code;
             }
             Err(e) => format!("{e:#}"),
@@ -767,6 +768,15 @@ static JOB_ID: AtomicI64 = AtomicI64::new(0);
 /// What the job's target directory on the server held when it queued, from
 /// its `start` frame.
 static JOB_SEED: Mutex<Option<String>> = Mutex::new(None);
+
+/// What the job used on the server, CPU ms and peak resident bytes, from
+/// its `used` frame.
+static JOB_USED: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+/// What the job used on the server, from its `used` frame.
+fn job_used() -> Option<(u64, u64)> {
+    JOB_USED.lock().ok().and_then(|u| *u)
+}
 
 /// Where `slot --fetch <path>` reads `path` on the server: under the job's
 /// target directory for `target` and `target/…`, under the workspace mirror
@@ -1046,6 +1056,8 @@ fn record_phases(host: &str, s: &Settings, req: &Request, argv: &[String], back_
         } else {
             None
         },
+        cpu_ms: job_used().map(|u| u.0),
+        peak_rss: job_used().map(|u| u.1),
     };
     if let Err(e) = report.write(Path::new(&path)) {
         eprintln!("slot: job phases not written: {e}");
@@ -1371,6 +1383,13 @@ pub fn git_info(cwd: &Path) -> (Option<PathBuf>, Option<String>) {
     (info.top, info.repo)
 }
 
+/// The repository name and checkout of the git checkout containing `cwd`,
+/// as a job there names them.
+pub fn git_tree(cwd: &Path) -> (Option<String>, Option<Checkout>) {
+    let info = checkout_info(cwd);
+    (info.repo, info.checkout)
+}
+
 #[derive(Default)]
 struct CheckoutInfo {
     top: Option<PathBuf>,
@@ -1525,6 +1544,11 @@ fn placed_node() -> Option<String> {
 pub struct Mover {
     socket: PathBuf,
     repo: Option<String>,
+    /// The job's checkout and directory: its tree.
+    checkout: Option<Checkout>,
+    cwd: String,
+    /// When the client started: the job has waited since.
+    since: Instant,
     /// The node the job waits on now.
     from: String,
     /// The nodes it waited on, this one counted.
@@ -1534,10 +1558,10 @@ pub struct Mover {
 }
 
 impl Mover {
-    /// The mover of a job of `req` the route placed on its node, sent to
-    /// it by `s`; `None` for a job its caller pinned, one this machine's
-    /// daemon handed to a node, and a warm-up.
-    fn of(s: &Settings, req: &Request) -> Option<Self> {
+    /// The mover of a job of `req` in `cwd` the route placed on its node,
+    /// sent to it by `s`; `None` for a job its caller pinned, one this
+    /// machine's daemon handed to a node, and a warm-up.
+    fn of(s: &Settings, req: &Request, cwd: &Path) -> Option<Self> {
         if s.handed || s.warm {
             return None;
         }
@@ -1545,13 +1569,17 @@ impl Mover {
         Some(Self {
             socket: s.socket.clone(),
             repo: (!req.repo.is_empty()).then(|| req.repo.clone()),
+            checkout: req.checkout.clone(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            since: Instant::now(),
             tried: vec![from.clone()],
             from,
             next: Arc::new(Mutex::new(None)),
         })
     }
 
-    /// Where the job goes now, when another node has room.
+    /// Where the job goes now, when another node has room and the job's
+    /// tree does not keep it where it waits.
     fn look(&self) -> Option<crate::proto::Placed> {
         ask_place(
             &self.socket,
@@ -1559,6 +1587,9 @@ impl Mover {
                 repo: self.repo.clone(),
                 from: Some(self.from.clone()),
                 tried: self.tried.clone(),
+                checkout: self.checkout.clone(),
+                cwd: self.cwd.clone(),
+                waited_ms: Some(millis(self.since.elapsed())),
             },
         )
     }
@@ -2106,6 +2137,11 @@ fn talk_with(
                 }
             }
             Ok(Frame::Info { msg }) => eprintln!("{msg}"),
+            Ok(Frame::Used { cpu_ms, peak_rss }) => {
+                if let Ok(mut u) = JOB_USED.lock() {
+                    *u = Some((cpu_ms, peak_rss));
+                }
+            }
             Ok(Frame::Exit { code }) => {
                 close_writer();
                 if let Some(c) = collector.as_deref_mut() {
