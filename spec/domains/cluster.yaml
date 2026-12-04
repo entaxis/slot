@@ -420,6 +420,9 @@ errors:
   - name: slot.cluster.NotTheLocalNode
     summary: A job falls back only to the local node.
     fields: []
+  - name: slot.cluster.GitDirectoryNotSynced
+    summary: A git directory of the job's workspace did not reach the node for this start, so git in the job would read the node's older copy; the job does not start there (#226).
+    fields: []
 
 commands:
   - name: slot.cluster.OpenCluster
@@ -950,7 +953,16 @@ commands:
     input:
       - name: job_id
         type: slot.cluster.JobId
+      - name: git_synced
+        type: Boolean
+        summary: "Whether every git directory of the job's workspace reached the node by a sync for this start that ended well. False when that sync failed, including when its wait for another sync of the same directory ran past the sync limit. True on the local node and for a mirror, which has no git directory (#226)."
     outcomes:
+      # #226, § 3.5: a node job never runs on the node's older copy of its git directory. It does
+      # not start there: the client exits 3 with the reason, and a job the endpoint handed to the
+      # node falls back to the local node (FallBackJob).
+      - name: git-not-synced
+        when: git_synced == false
+        error: slot.cluster.GitDirectoryNotSynced
       - name: unknown
         unknown_instance: true
         error: slot.cluster.JobNotFound
