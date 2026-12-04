@@ -217,6 +217,7 @@ pub fn daemon_request(dir: &Path, id: &str, client: Request, exe: &Path) -> Requ
         // The sandboxed command holds the devices it needs on this host.
         needs: client.needs,
         track: None,
+        place: None,
     }
 }
 
@@ -558,7 +559,10 @@ fn submit_inner(dir: &Path, req: &Request) -> std::result::Result<i32, Fallback>
             Ok(Event::Frame(Frame::Exit { code })) => return Ok(code),
             Ok(Event::Frame(Frame::Out { b })) => print!("{b}"),
             Ok(Event::Frame(Frame::Err { b })) => eprint!("{b}"),
-            Ok(Event::Frame(Frame::Fallback { msg })) => return Err(Fallback(msg)),
+            Ok(Event::Frame(Frame::Fallback { msg } | Frame::Withdrawn { msg })) => {
+                return Err(Fallback(msg));
+            }
+            Ok(Event::Frame(Frame::Placed(_))) => {}
             Ok(Event::Closed) => {
                 return Err(Fallback(format!(
                     "gate {} closed before the job started",

@@ -72,7 +72,8 @@ pub struct RemoteNodeTable {
     #[serde(default)]
     pub spill: Option<bool>,
     /// Repositories whose jobs go to the node (`slot nodes route`), by the
-    /// name `slot status` shows.
+    /// name `slot status` shows. A repository listed under several nodes
+    /// goes to the one of them with the most free share ([`candidates`]).
     #[serde(default)]
     pub repositories: Vec<String>,
 }
@@ -254,8 +255,9 @@ pub struct Registry {
     pub default_node: Option<String>,
 }
 
-/// Parses the file's text into its registry. A repository listed under two
-/// nodes is refused: a job has one node.
+/// Parses the file's text into its registry. A repository may be listed
+/// under several nodes: its jobs go to the one of them with room
+/// ([`candidates`]).
 pub fn parse_registry(text: &str) -> Result<Registry, String> {
     let file: ClusterFile = toml::from_str(text).map_err(|e| e.to_string())?;
     let spill = SpillConf {
@@ -263,7 +265,6 @@ pub fn parse_registry(text: &str) -> Result<Registry, String> {
         sync_ignored: file.spill_sync_ignored.unwrap_or(true),
     };
     let mut out = Vec::new();
-    let mut routed: BTreeMap<&str, &str> = BTreeMap::new();
     for (name, table) in &file.remote {
         if name.is_empty() || name == crate::types::LOCAL_NODE {
             return Err(format!("[remote.{name}]: the name `{name}` is taken"));
@@ -279,17 +280,8 @@ pub fn parse_registry(text: &str) -> Result<Registry, String> {
         {
             return Err(format!("[remote.{name}] deadline: `{d}` is not RFC 3339"));
         }
-        for repo in &table.repositories {
-            if repo.is_empty() {
-                return Err(format!("[remote.{name}] repositories: an empty name"));
-            }
-            if let Some(other) = routed.insert(repo, name)
-                && other != name
-            {
-                return Err(format!(
-                    "repository `{repo}` is listed under [remote.{other}] and [remote.{name}]"
-                ));
-            }
+        if table.repositories.iter().any(String::is_empty) {
+            return Err(format!("[remote.{name}] repositories: an empty name"));
         }
         out.push(RemoteNode {
             name: name.clone(),
@@ -304,9 +296,11 @@ pub fn parse_registry(text: &str) -> Result<Registry, String> {
     })
 }
 
-/// The node a job of repository `repo` goes to: the entry whose
-/// `repositories` lists it, else `default_node`. `None` is a directory
-/// outside a git checkout: it goes to `default_node`.
+/// The node a job of repository `repo` goes to by the file alone: the
+/// first entry whose `repositories` lists it, else `default_node`. `None`
+/// is a directory outside a git checkout: it goes to `default_node`. The
+/// daemon places a job on the node with the most free share of
+/// [`candidates`]; this is the answer when no daemon answers.
 pub fn route<'a>(reg: &'a Registry, repo: Option<&str>) -> Result<&'a RemoteNode, String> {
     let listed = repo.and_then(|r| {
         reg.nodes
@@ -330,6 +324,45 @@ pub fn route<'a>(reg: &'a Registry, repo: Option<&str>) -> Result<&'a RemoteNode
         .ok_or_else(|| format!("default_node `{name}` has no [remote.{name}] entry"))
 }
 
+/// The nodes a job of repository `repo` may go to, by the file: first the
+/// routed ones, every entry whose `repositories` lists it (else the
+/// `default_node`); then the ones that take other repositories' jobs when
+/// those have no room, the `default_node` and every node without `spill =
+/// false`. Each node once, in the file's name order within each group.
+pub fn candidates<'a>(reg: &'a Registry, repo: Option<&str>) -> Candidates<'a> {
+    let mut routed: Vec<&RemoteNode> = repo
+        .map(|r| {
+            reg.nodes
+                .iter()
+                .filter(|n| n.table.repositories.iter().any(|x| x == r))
+                .collect()
+        })
+        .unwrap_or_default();
+    let default = reg
+        .default_node
+        .as_deref()
+        .and_then(|d| reg.nodes.iter().find(|n| n.name == d));
+    if routed.is_empty() {
+        routed.extend(default);
+    }
+    let overflow = reg
+        .nodes
+        .iter()
+        .filter(|n| default.is_some_and(|d| d.name == n.name) || n.table.spill != Some(false))
+        .filter(|n| !routed.iter().any(|r| r.name == n.name))
+        .collect();
+    Candidates { routed, overflow }
+}
+
+/// The nodes of [`candidates`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidates<'a> {
+    /// The nodes the repository is routed to.
+    pub routed: Vec<&'a RemoteNode>,
+    /// The nodes that take its jobs when no routed node has room.
+    pub overflow: Vec<&'a RemoteNode>,
+}
+
 /// `word` as one shell word: as it is when it needs no quotes, else in
 /// single quotes.
 fn sh_quote(word: &str) -> String {
@@ -344,14 +377,20 @@ fn sh_quote(word: &str) -> String {
     }
 }
 
+/// Set by `slot nodes route` to the node it placed the job on: a client
+/// whose `SLOT_NODE` is that node may move its queued job to another node
+/// with room. Empty for a node the caller pinned (its own `SLOT_NODE`).
+pub const PLACED_ENV: &str = "SLOT_PLACED";
+
 /// What a client needs to send a job to `node`, as shell assignments for
 /// `eval`: `SLOT_NODE` (the entry's name), `SLOT_HOST` (the last word of
 /// its ssh line), `SLOT_SSH` (the words before it), `SLOT_REMOTE` (`slot`
 /// on the node), `SLOT_NODE_END` (its deadline, Unix seconds; empty without
-/// one, so a value of an earlier `eval` is cleared), then an `export` line
-/// of all five. Refused for an ssh line without a word before the host, or
-/// with a word a client could not split again.
-pub fn assignments(node: &RemoteNode) -> Result<String, String> {
+/// one, so a value of an earlier `eval` is cleared), `SLOT_PLACED` (the
+/// node's name when the route placed the job, empty when the caller pinned
+/// it), then an `export` line of all six. Refused for an ssh line without a
+/// word before the host, or with a word a client could not split again.
+pub fn assignments(node: &RemoteNode, placed: bool) -> Result<String, String> {
     use std::fmt::Write as _;
     let name = &node.name;
     let (host, ssh) = node
@@ -376,17 +415,56 @@ pub fn assignments(node: &RemoteNode) -> Result<String, String> {
     let _ = writeln!(out, "SLOT_SSH={}", sh_quote(&ssh.join(" ")));
     let _ = writeln!(out, "SLOT_REMOTE={}", sh_quote(remote));
     let _ = writeln!(out, "SLOT_NODE_END={end}");
-    out += "export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_NODE_END\n";
+    let placed = if placed {
+        sh_quote(name)
+    } else {
+        String::new()
+    };
+    let _ = writeln!(out, "{PLACED_ENV}={placed}");
+    out += "export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_NODE_END SLOT_PLACED\n";
     Ok(out)
 }
 
-/// `slot nodes route`: the assignments of the node a job in `dir` goes to,
-/// by the file's text. The repository is the one `slot status` names: the
-/// directory of the checkout's common git directory.
+/// `slot nodes route` by the file's text alone: the assignments of the node
+/// a job in `dir` goes to. The repository is the one `slot status` names:
+/// the directory of the checkout's common git directory.
 pub fn route_in(text: &str, dir: &Path) -> Result<String, String> {
+    route_with(text, dir, None, |_| None)
+}
+
+/// `slot nodes route`: the assignments of the node a job in `dir` goes to.
+/// A node the caller pinned (`pin`, its own `SLOT_NODE`) is the answer as
+/// it is, and the job is not marked placed: it never moves. Else the node
+/// `place` names for the repository (the daemon's placement, by the nodes'
+/// last answers), when the file has it; else the file's route.
+pub fn route_with(
+    text: &str,
+    dir: &Path,
+    pin: Option<&str>,
+    place: impl FnOnce(Option<&str>) -> Option<String>,
+) -> Result<String, String> {
     let reg = parse_registry(text)?;
+    if let Some(name) = pin {
+        let node = reg
+            .nodes
+            .iter()
+            .find(|n| n.name == name)
+            .ok_or_else(|| format!("SLOT_NODE `{name}` has no [remote.{name}] entry"))?;
+        return assignments(node, false);
+    }
     let (_, repo) = crate::client::git_info(dir);
-    route(&reg, repo.as_deref()).and_then(assignments)
+    let placed = place(repo.as_deref()).and_then(|p| reg.nodes.iter().find(|n| n.name == p));
+    match placed {
+        Some(node) => assignments(node, true),
+        None => route(&reg, repo.as_deref()).and_then(|n| assignments(n, true)),
+    }
+}
+
+/// The node a caller pinned: its `SLOT_NODE` when that is not the node an
+/// earlier route placed the job on (`SLOT_PLACED`).
+pub fn pinned_node(node: Option<&str>, placed: Option<&str>) -> Option<String> {
+    let node = node.filter(|n| !n.is_empty())?;
+    (placed != Some(node)).then(|| node.to_string())
 }
 
 /// `slot nodes list`: one line per registered node with its state in the
@@ -586,11 +664,24 @@ pub fn load(path: &Path) -> Result<Vec<RemoteNode>, String> {
 /// Reads the file at `path` with its spill settings: no file is no
 /// remote node.
 pub fn load_all(path: &Path) -> Result<(Vec<RemoteNode>, SpillConf), String> {
+    load_registry(path).map(|r| (r.nodes, r.spill))
+}
+
+/// Reads the file at `path` into its registry: no file is no remote node.
+pub fn load_registry(path: &Path) -> Result<Registry, String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => parse_all(&text).map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Ok(text) => parse_registry(&text).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Registry::default()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
+}
+
+/// Whether node `name` is held by a hold file beside the cluster file in
+/// `dir`: `node-hold` holds every node, `node-hold.<name>` the one. The
+/// host's wrapper keeps the jobs of a held node waiting; placement sends
+/// no job to it.
+pub fn held(dir: &Path, name: &str) -> bool {
+    dir.join("node-hold").exists() || dir.join(format!("node-hold.{name}")).exists()
 }
 
 #[cfg(test)]
@@ -709,14 +800,17 @@ repositories = ["repo-b", "repo-c"]
         assert_eq!(route(&reg, Some("other")).unwrap().name, "build-1");
         assert_eq!(route(&reg, None).unwrap().name, "build-1");
         assert_eq!(
-            assignments(route(&reg, Some("repo-b")).unwrap()).unwrap(),
+            assignments(route(&reg, Some("repo-b")).unwrap(), true).unwrap(),
             "SLOT_NODE=build-2\nSLOT_HOST=build-2.example\nSLOT_SSH=ssh\nSLOT_REMOTE=/opt/slot/bin/slot\n\
-             SLOT_NODE_END=1893499200\nexport SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_NODE_END\n"
+             SLOT_NODE_END=1893499200\nSLOT_PLACED=build-2\n\
+             export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_NODE_END SLOT_PLACED\n"
         );
         assert_eq!(
-            assignments(route(&reg, Some("repo-a")).unwrap()).unwrap(),
+            assignments(route(&reg, Some("repo-a")).unwrap(), false).unwrap(),
             "SLOT_NODE=build-1\nSLOT_HOST=build-1.example\nSLOT_SSH='ssh -o BatchMode=yes'\nSLOT_REMOTE=slot\n\
-             SLOT_NODE_END=\nexport SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_NODE_END\n"
+             SLOT_NODE_END=\nSLOT_PLACED=\n\
+             export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_NODE_END SLOT_PLACED\n",
+            "a pinned node is not marked placed, and an earlier mark is cleared"
         );
 
         let no_default =
@@ -725,9 +819,83 @@ repositories = ["repo-b", "repo-c"]
         let missing = parse_registry(&ROUTED.replace("\"build-1\"", "\"build-9\"")).unwrap();
         let e = route(&missing, Some("other")).unwrap_err();
         assert!(e.contains("build-9"), "{e}");
-        let twice = ROUTED.replace("[\"repo-b\", ", "[\"repo-a\", ");
-        let e = parse_registry(&twice).unwrap_err();
-        assert!(e.contains("repo-a"), "{e}");
+    }
+
+    /// A repository listed under two entries is routed to both; the file
+    /// alone sends it to the first, the daemon to the one with room.
+    #[test]
+    fn a_repository_may_be_routed_to_several_nodes() {
+        let twice = ROUTED.replace("[\"repo-b\", ", "[\"repo-a\", \"repo-b\", ");
+        let reg = parse_registry(&twice).unwrap();
+        assert_eq!(route(&reg, Some("repo-a")).unwrap().name, "build-1");
+        let names = |v: &[&RemoteNode]| v.iter().map(|n| n.name.clone()).collect::<Vec<_>>();
+        let c = candidates(&reg, Some("repo-a"));
+        assert_eq!(names(&c.routed), ["build-1", "build-2"]);
+        assert_eq!(c.overflow.len(), 0, "{:?}", names(&c.overflow));
+    }
+
+    /// The nodes that take a repository's jobs when its own have no room:
+    /// the default node and every node without `spill = false`, never one
+    /// it is routed to.
+    #[test]
+    fn the_default_node_and_the_nodes_that_spill_take_the_overflow() {
+        let file = "default_node = \"build-1\"\n\
+            [remote.build-1]\nssh = \"ssh build-1\"\nspill = false\n\
+            [remote.build-2]\nssh = \"ssh build-2\"\nrepositories = [\"dev\"]\n\
+            [remote.build-3]\nssh = \"ssh build-3\"\nspill = false\n";
+        let reg = parse_registry(file).unwrap();
+        let names = |v: &[&RemoteNode]| v.iter().map(|n| n.name.clone()).collect::<Vec<_>>();
+        let dev = candidates(&reg, Some("dev"));
+        assert_eq!(names(&dev.routed), ["build-2"]);
+        assert_eq!(names(&dev.overflow), ["build-1"], "the default node");
+        let other = candidates(&reg, Some("other"));
+        assert_eq!(names(&other.routed), ["build-1"]);
+        assert_eq!(names(&other.overflow), ["build-2"], "it spills");
+        let none = candidates(&reg, None);
+        assert_eq!(names(&none.routed), ["build-1"]);
+        let bare = parse_registry(&file.replace("default_node = \"build-1\"\n", "")).unwrap();
+        let c = candidates(&bare, Some("other"));
+        assert_eq!(c.routed.len(), 0, "{:?}", names(&c.routed));
+        assert_eq!(names(&c.overflow), ["build-2"]);
+    }
+
+    /// `slot nodes route` takes the daemon's placement when the file has
+    /// that node, the file's route when the daemon names none, and a node
+    /// the caller pinned as it is, not marked placed.
+    #[test]
+    fn route_takes_the_daemons_placement_and_keeps_a_pin() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path();
+        let placed = route_with(ROUTED, dir, None, |repo| {
+            assert_eq!(repo, None, "not a checkout");
+            Some("build-2".into())
+        })
+        .unwrap();
+        assert!(placed.starts_with("SLOT_NODE=build-2\n"), "{placed}");
+        assert!(placed.contains("\nSLOT_PLACED=build-2\n"), "{placed}");
+        let unknown = route_with(ROUTED, dir, None, |_| Some("build-9".into())).unwrap();
+        assert!(unknown.starts_with("SLOT_NODE=build-1\n"), "{unknown}");
+        assert!(unknown.contains("\nSLOT_PLACED=build-1\n"), "{unknown}");
+        let pinned = route_with(ROUTED, dir, Some("build-2"), |_| {
+            panic!("a pinned job is not placed")
+        })
+        .unwrap();
+        assert!(pinned.starts_with("SLOT_NODE=build-2\n"), "{pinned}");
+        assert!(pinned.contains("\nSLOT_PLACED=\n"), "{pinned}");
+        assert!(route_with(ROUTED, dir, Some("build-9"), |_| None).is_err());
+
+        assert_eq!(pinned_node(Some("build-2"), None), Some("build-2".into()));
+        assert_eq!(
+            pinned_node(Some("build-2"), Some("build-1")),
+            Some("build-2".into())
+        );
+        assert_eq!(
+            pinned_node(Some("build-2"), Some("build-2")),
+            None,
+            "placed by a route"
+        );
+        assert_eq!(pinned_node(Some(""), None), None);
+        assert_eq!(pinned_node(None, Some("build-2")), None);
     }
 
     /// `slot nodes route` in a checkout: a linked worktree of `repo-b` goes

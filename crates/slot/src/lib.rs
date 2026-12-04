@@ -32,6 +32,7 @@ pub mod mirror;
 pub mod never_sync;
 pub mod paths;
 pub mod phases;
+pub mod placement;
 pub mod policy;
 pub mod procstat;
 pub mod project;

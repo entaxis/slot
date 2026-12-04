@@ -365,9 +365,9 @@ slot nodes list [OPTIONS]
 
 #### `slot nodes route`
 
-Print the node a job in DIR goes to, as shell assignments of `SLOT_NODE` (the entry's name), `SLOT_HOST`, `SLOT_SSH`, `SLOT_REMOTE` and `SLOT_NODE_END` (the node's deadline, Unix seconds; empty without one, so an earlier value is cleared) and an `export` line of all five, for `eval "$(slot nodes route)"`.
+Print the node a job in DIR goes to, as shell assignments of `SLOT_NODE` (the entry's name), `SLOT_HOST`, `SLOT_SSH`, `SLOT_REMOTE`, `SLOT_NODE_END` (the node's deadline, Unix seconds; empty without one, so an earlier value is cleared) and `SLOT_PLACED` (the node's name when the route placed the job, empty for a pinned node) and an `export` line of all six, for `eval "$(slot nodes route)"`.
 
-The node is the entry whose `repositories` lists the repository of DIR (the name `slot status` shows), else `default_node`. Reads only the file: no daemon and no network. Exits 3 with one line naming the file when no entry matches or the matched name has no entry.
+The nodes of a repository are the entries whose `repositories` list it (the name `slot status` shows), else `default_node`. The daemon places the job on the one with the most free share by the nodes' last answers; when none of them has room, on the default node or a node without `spill = false` that has. A job marked placed moves to another such node with room while it waits on one without. Without an answer from the daemon the node is the first entry that lists the repository, else `default_node`. A `SLOT_NODE` of the caller that is not the node of an earlier route pins the job there: it is printed as it is, not marked placed, and never moves. Exits 3 with one line naming the file when no entry matches or the matched name has no entry.
 
 ```text
 slot nodes route [OPTIONS] [DIR]
@@ -375,6 +375,7 @@ slot nodes route [OPTIONS] [DIR]
 
 - `<DIR>`: A directory of the checkout; the working directory when absent
 - `--cluster-file`: The host configuration file (env `SLOT_CLUSTER_FILE`)
+- `--socket`: The daemon's socket, asked where the job goes (env `SLOT_SOCKET`)
 
 #### `slot nodes add`
 

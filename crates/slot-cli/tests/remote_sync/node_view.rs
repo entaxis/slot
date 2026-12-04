@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use super::{SLOT, repository, script};
 
+mod placement;
+
 /// A daemon with its web view on a free loopback port and the cluster
 /// file `cluster`.
 struct Web {

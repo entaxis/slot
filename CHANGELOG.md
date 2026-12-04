@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Two build nodes: a repository's jobs no longer queue on one node while the other is idle
+  (#208). A job went to the one node its repository was routed to and waited there, held at
+  that node's CPU mark or behind its full slots, while another node ran nothing; a repository
+  could be routed to one node only. Now a repository may be listed under several `[remote.*]`
+  entries (the file stays as it was; a repository under two entries was refused before), and
+  `slot nodes route` asks the daemon, which places each job on the node it is routed to with
+  the most free share by the nodes' last answers, then on the default node or a node that
+  spills when none of those has room, and counts each placement against that node's room
+  until its answer shows it. A job the route placed (`SLOT_PLACED`, new in the route's
+  assignments) and that waits on a node without room moves to a node with room before it
+  starts: its client asks every second, takes the job back with a `withdraw` line on its open
+  connection (the node gives it back only while it waits, under the lock its start is claimed
+  under), syncs the tree there and queues it again; it never moves back to a node it waited
+  on. A job pinned by the caller (`SLOT_HOST`, or a `SLOT_NODE` of its own) keeps its node and
+  never spills. `slot status` says why a job waits on a node while another has room: pinned,
+  moved at the next look, or no client here moves it. A node with a hold file
+  (`node-hold`, `node-hold.<name>`) gets no placed job. Without an answer from the daemon the
+  route is the file's, as before.
+
 ## 0.52.0 — 2026-12-03
 
 - `slot --local <cmd>` runs the command here also while a build node is in the environment

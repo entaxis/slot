@@ -123,7 +123,54 @@ pub struct Request {
     /// lines follow on the connection; it ends with the client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<Track>,
+    /// `slot nodes route` and a client whose job the route placed: which
+    /// build node a job of a repository goes to now, in place of running
+    /// `argv`. The daemon answers a [`Frame::Placed`] and an exit; one that
+    /// predates it answers "empty command", and the caller takes the
+    /// file's route or keeps its node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<PlaceAsk>,
 }
+
+/// A question for a node ([`Request::place`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PlaceAsk {
+    /// The job's repository, by the name `slot status` shows; `None`
+    /// outside a git checkout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// The node the job is queued on; `None` for a new job. With a node,
+    /// the answer names another node only while that one has no room and
+    /// the other has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Nodes the job waited on before: never an answer.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tried: Vec<String>,
+}
+
+/// The node a job goes to ([`Frame::Placed`]); an empty `node` is none.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Placed {
+    /// Node name, as `cluster.toml` names it.
+    pub node: String,
+    /// `SLOT_HOST` of the node: the last word of its ssh line.
+    pub host: String,
+    /// `SLOT_SSH`: the words of its ssh line before the host.
+    pub ssh: Vec<String>,
+    /// `SLOT_REMOTE`: `slot` on the node.
+    pub slot_path: String,
+    /// Why it goes there.
+    pub why: String,
+}
+
+/// The line a client writes on its open connection to take its job back
+/// before it starts: the daemon answers [`Frame::Withdrawn`] while the job
+/// waits, and nothing once it started. A daemon that predates it reads the
+/// line as nothing.
+pub const WITHDRAW: &str = "withdraw";
 
 /// The job a remote-mode client shows ([`Request::track`]).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -139,6 +186,10 @@ pub struct Track {
     /// The phase it starts in ([`crate::types::Job::phase`]).
     #[serde(default)]
     pub phase: String,
+    /// The route placed the job, and its client moves it to another node
+    /// with room while it waits; `false` for a node its caller pinned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub movable: bool,
 }
 
 /// A line a tracking client sends after its [`Track`] request.
@@ -157,6 +208,9 @@ pub struct TrackUpdate {
     /// The job ended with this code; the last line.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit: Option<i32>,
+    /// The job moved to the build server with this ssh host.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub host: String,
 }
 
 /// What a client adds to the record of a remote job after it ended
@@ -372,6 +426,14 @@ pub enum Frame {
     /// which runs it on its own machine's daemon. Sent only to a client
     /// whose request set `fetch_once`, after its fetch failed.
     Fallback {
+        /// Why, for the client's stderr.
+        msg: String,
+    },
+    /// The answer to [`Request::place`].
+    Placed(Placed),
+    /// The job left the queue on the client's [`WITHDRAW`] line before it
+    /// started; the client sends it to another node.
+    Withdrawn {
         /// Why, for the client's stderr.
         msg: String,
     },

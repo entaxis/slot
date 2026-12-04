@@ -306,6 +306,23 @@ impl Settings {
     }
 }
 
+impl Settings {
+    /// These settings with the node of `p` in place of the build server
+    /// (`SLOT_HOST`, `SLOT_SSH`, `SLOT_REMOTE`): a job that moved there.
+    #[must_use]
+    pub fn moved_to(&self, p: &crate::proto::Placed) -> Self {
+        let mut s = self.clone();
+        s.host = Some(p.host.clone());
+        if !p.ssh.is_empty() {
+            s.ssh.clone_from(&p.ssh);
+        }
+        if !p.slot_path.is_empty() {
+            s.remote_slot.clone_from(&p.slot_path);
+        }
+        s
+    }
+}
+
 /// Runs `argv` through the daemon and returns the exit code to use.
 pub fn run(argv: &[String], s: &Settings) -> i32 {
     if nested() {
@@ -455,59 +472,105 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
                 .filter_map(|(root, _)| sync::TreeJob::register(dir.as_deref()?, root))
                 .collect::<Vec<_>>()
         };
+        // A job the route placed moves to another node with room while it
+        // waits on one without; a node its caller pinned keeps it.
+        let mut mover = Mover::of(s, &req);
         // Shown on this machine's daemon from before the scan of the tree to
         // the job's end (`track`).
-        let track =
-            crate::track::Tracker::start(&s.socket, &req, &cwd, host, crate::track::handed_job());
-        let sent = remote(host, top.as_deref(), &cwd, &declared, &mut req, s).and_then(|files| {
-            track.phase(&crate::track::queued_on(host));
-            sent_files = files;
-            if s.return_sync && !s.warm {
-                for (root, _) in &sent_files {
-                    let tree = mirror_path(root, &req, s);
-                    let node = artifacts::Source {
-                        host,
-                        ssh: &s.ssh,
-                        target: &tree,
-                    };
-                    back_before.push(return_sync::list(&node, &s.sync));
-                }
-            }
-            // After the sync, which may delete below the path, and before
-            // the job: what the path holds on the node without this job.
-            if let (Some(g), Some(top)) = (&go, top.as_deref()) {
-                let tree = mirror_path(top, &req, s);
-                let src = artifacts::Source {
-                    host,
-                    ssh: &s.ssh,
-                    target: &tree,
-                };
-                go_before = Some(artifacts::list(&src, &g.rel, &s.sync));
-            }
-            send_waiting(
-                host,
-                s.node_wait,
-                |again| proxy(host, s, again),
-                |c| {
-                    collector = plan.as_ref().map(|p| artifacts::Collector::new(p.strip));
-                    // Registered at the start frame: the job then runs there.
-                    talk_with(c, &req, collector.as_mut(), &mut || {
-                        if tree_jobs.is_none() {
-                            tree_jobs = Some(register(&sent_files));
-                            track.started();
+        let track = crate::track::Tracker::start_movable(
+            &s.socket,
+            &req,
+            &cwd,
+            host,
+            crate::track::handed_job(),
+            mover.is_some(),
+        );
+        // What a move starts again from: the request before its first sync,
+        // and the settings of the node it goes to.
+        let base = req.clone();
+        let mut cur = s.clone();
+        cur.host = Some(host.clone());
+        let sent = loop {
+            let s = &cur;
+            let host = s.host.as_deref().unwrap_or_default();
+            let sent =
+                remote(host, top.as_deref(), &cwd, &declared, &mut req, s).and_then(|files| {
+                    track.phase(&crate::track::queued_on(host));
+                    sent_files = files;
+                    if s.return_sync && !s.warm {
+                        for (root, _) in &sent_files {
+                            let tree = mirror_path(root, &req, s);
+                            let node = artifacts::Source {
+                                host,
+                                ssh: &s.ssh,
+                                target: &tree,
+                            };
+                            back_before.push(return_sync::list(&node, &s.sync));
                         }
-                    })
-                },
-                &mut |waits| {
-                    if waits {
-                        track.phase(crate::track::NODE_DRAINING);
-                    } else {
-                        track.phase(&crate::track::queued_on(host));
                     }
-                },
-                &mut std::io::stderr(),
-            )
-        });
+                    // After the sync, which may delete below the path, and before
+                    // the job: what the path holds on the node without this job.
+                    if let (Some(g), Some(top)) = (&go, top.as_deref()) {
+                        let tree = mirror_path(top, &req, s);
+                        let src = artifacts::Source {
+                            host,
+                            ssh: &s.ssh,
+                            target: &tree,
+                        };
+                        go_before = Some(artifacts::list(&src, &g.rel, &s.sync));
+                    }
+                    send_waiting(
+                        host,
+                        s.node_wait,
+                        |again| proxy(host, s, again),
+                        |c| {
+                            collector = plan.as_ref().map(|p| artifacts::Collector::new(p.strip));
+                            // Registered at the start frame: the job then runs there.
+                            talk_with(
+                                c,
+                                &req,
+                                collector.as_mut(),
+                                &mut || {
+                                    if tree_jobs.is_none() {
+                                        tree_jobs = Some(register(&sent_files));
+                                        track.started();
+                                    }
+                                },
+                                mover.as_ref(),
+                            )
+                        },
+                        &mut |waits| {
+                            if waits {
+                                track.phase(crate::track::NODE_DRAINING);
+                            } else {
+                                track.phase(&crate::track::queued_on(host));
+                            }
+                        },
+                        &mut std::io::stderr(),
+                    )
+                });
+            // Its node took the job back before it started: it goes to the
+            // node with room, synced there from the start.
+            if matches!(sent, Ok(Ended::Withdrawn))
+                && let Some(next) = mover.as_mut().and_then(Mover::take)
+            {
+                eprintln!(
+                    "slot: job moves from {host} to node {}: {}",
+                    next.node, next.why
+                );
+                track.moved(&next.host);
+                cur = cur.moved_to(&next);
+                req = base.clone();
+                go_before = None;
+                back_before.clear();
+                sent_files.clear();
+                collector = None;
+                continue;
+            }
+            break sent;
+        };
+        let s = &cur;
+        let host = s.host.as_deref().unwrap_or_default();
         let why = match sent {
             Ok(Ended::Fallback(msg)) => msg,
             Ok(ended) => {
@@ -1422,6 +1485,138 @@ fn local(socket: &Path) -> Result<Conn> {
     })
 }
 
+/// Asks this machine's daemon at `socket` where a job goes
+/// ([`Request::place`]): the node, or `None` when it names none, does not
+/// answer within 2 s, or predates the question.
+pub fn ask_place(socket: &Path, ask: crate::proto::PlaceAsk) -> Option<crate::proto::Placed> {
+    let mut c = UnixStream::connect(socket).ok()?;
+    c.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
+    c.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    let req = Request {
+        place: Some(ask),
+        ..Request::default()
+    };
+    let mut line = serde_json::to_vec(&req).ok()?;
+    line.push(b'\n');
+    c.write_all(&line).ok()?;
+    for l in BufReader::new(c).lines() {
+        match serde_json::from_str::<Frame>(&l.ok()?) {
+            Ok(Frame::Placed(p)) if !p.node.is_empty() => return Some(p),
+            Ok(Frame::Exit { .. } | Frame::Placed(_)) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The node `slot nodes route` placed this job on: `SLOT_PLACED` when it
+/// is the `SLOT_NODE` of the job. A node the caller pinned has no mark.
+fn placed_node() -> Option<String> {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let placed = var(crate::hostconfig::PLACED_ENV)?;
+    (var("SLOT_NODE").as_deref() == Some(placed.as_str())).then_some(placed)
+}
+
+/// Moves a job the route placed while it waits on a node without room: it
+/// asks this machine's daemon every [`crate::server::spill::TICK`] for a
+/// node with room it has not waited on, and on an answer takes the job
+/// back from its node ([`crate::proto::WITHDRAW`]) to send it there.
+#[derive(Debug, Clone)]
+pub struct Mover {
+    socket: PathBuf,
+    repo: Option<String>,
+    /// The node the job waits on now.
+    from: String,
+    /// The nodes it waited on, this one counted.
+    tried: Vec<String>,
+    /// The node the daemon named last, while the job waits for its answer.
+    next: Arc<Mutex<Option<crate::proto::Placed>>>,
+}
+
+impl Mover {
+    /// The mover of a job of `req` the route placed on its node, sent to
+    /// it by `s`; `None` for a job its caller pinned, one this machine's
+    /// daemon handed to a node, and a warm-up.
+    fn of(s: &Settings, req: &Request) -> Option<Self> {
+        if s.handed || s.warm {
+            return None;
+        }
+        let from = placed_node()?;
+        Some(Self {
+            socket: s.socket.clone(),
+            repo: (!req.repo.is_empty()).then(|| req.repo.clone()),
+            tried: vec![from.clone()],
+            from,
+            next: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// Where the job goes now, when another node has room.
+    fn look(&self) -> Option<crate::proto::Placed> {
+        ask_place(
+            &self.socket,
+            crate::proto::PlaceAsk {
+                repo: self.repo.clone(),
+                from: Some(self.from.clone()),
+                tried: self.tried.clone(),
+            },
+        )
+    }
+
+    /// The node to send the job to after its node withdrew it; the mover
+    /// then waits on that node.
+    fn take(&mut self) -> Option<crate::proto::Placed> {
+        let p = self.next.lock().ok()?.take()?;
+        self.from.clone_from(&p.node);
+        if !self.tried.contains(&p.node) {
+            self.tried.push(p.node.clone());
+        }
+        Some(p)
+    }
+
+    /// The job started where it is: it does not move.
+    fn stay(&self) {
+        if let Ok(mut n) = self.next.lock() {
+            *n = None;
+        }
+    }
+}
+
+/// The thread that looks for a better node while a job waits: every
+/// [`crate::server::spill::TICK`] until `stop`, and on an answer writes the
+/// withdraw line to `writer`.
+fn watch_room(
+    mover: Mover,
+    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let stopped = || stop.load(Ordering::SeqCst);
+        loop {
+            let until = Instant::now() + crate::server::spill::TICK;
+            while Instant::now() < until {
+                if stopped() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let Some(p) = mover.look() else { continue };
+            if stopped() {
+                return;
+            }
+            if let Ok(mut n) = mover.next.lock() {
+                *n = Some(p);
+            }
+            let line = format!("{}\n", crate::proto::WITHDRAW);
+            if let Ok(mut w) = writer.lock()
+                && let Some(w) = w.as_mut()
+            {
+                let _ = w.write_all(line.as_bytes()).and_then(|()| w.flush());
+            }
+        }
+    })
+}
+
 /// Syncs what a same-path job needs beside the roots of its workspace,
 /// whose first is the tree at `top` and the rest `others`: the git
 /// directories of every root (a failed sync is reported, and the job runs
@@ -1759,6 +1954,9 @@ enum Ended {
     Signalled(i32),
     /// The server sent the job back without starting it, for this reason.
     Fallback(String),
+    /// The server took the job back before it started, on the client's
+    /// withdraw line: it goes to another node.
+    Withdrawn,
 }
 
 impl Ended {
@@ -1780,21 +1978,43 @@ impl Ended {
                 eprintln!("slot: the job did not start: {msg}");
                 3
             }
+            Self::Withdrawn => {
+                eprintln!("slot: the job did not start: withdrawn from its node");
+                3
+            }
         }
     }
 }
 
 fn talk(conn: Conn, req: &Request) -> Ended {
-    talk_with(conn, req, None, &mut || {})
+    talk_with(conn, req, None, &mut || {}, None)
+}
+
+/// Stops a [`watch_room`] thread when dropped.
+struct Watching(
+    Arc<std::sync::atomic::AtomicBool>,
+    Option<std::thread::JoinHandle<()>>,
+);
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+        if let Some(t) = self.1.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 /// Talks to the daemon; the job's stdout goes through `collector` when
-/// given, and `on_start` runs at the daemon's start frame.
+/// given, and `on_start` runs at the daemon's start frame. With `mover`,
+/// a job that waits there is taken back when another node has room
+/// ([`Ended::Withdrawn`]).
 fn talk_with(
     conn: Conn,
     req: &Request,
     mut collector: Option<&mut artifacts::Collector>,
     on_start: &mut dyn FnMut(),
+    mover: Option<&Mover>,
 ) -> Ended {
     let Conn {
         reader,
@@ -1815,6 +2035,12 @@ fn talk_with(
     }
     // The writer stays open until the job ends: closing it tells the daemon
     // the client is gone, and the daemon cancels the job.
+    let writer = Arc::new(Mutex::new(Some(writer)));
+    let close_writer = || {
+        if let Ok(mut w) = writer.lock() {
+            w.take();
+        }
+    };
     if let Ok(mut c) = CLOSER.lock() {
         *c = Some(closer);
     }
@@ -1822,12 +2048,23 @@ fn talk_with(
     if let Some(sig) = signalled() {
         return Ended::Signalled(sig);
     }
+    let mut watching = mover.map(|m| {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let t = watch_room(m.clone(), Arc::clone(&writer), Arc::clone(&stop));
+        Watching(stop, Some(t))
+    });
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();
     let mut started = false;
     for l in BufReader::new(reader).lines() {
         let Ok(l) = l else { break };
         match serde_json::from_str::<Frame>(&l) {
+            Ok(Frame::Withdrawn { msg }) if !started => {
+                drop(watching.take());
+                close_writer();
+                eprintln!("{msg}");
+                return Ended::Withdrawn;
+            }
             Ok(Frame::Out { b }) => {
                 started = true;
                 match collector.as_deref_mut() {
@@ -1850,6 +2087,15 @@ fn talk_with(
                 seeded_from,
             }) => {
                 started = true;
+                // It started where it is: it no longer moves. The look in
+                // flight ends by itself; a withdraw line it still writes
+                // does nothing to a job that started.
+                if let Some(w) = &watching {
+                    w.0.store(true, Ordering::SeqCst);
+                }
+                if let Some(m) = mover {
+                    m.stay();
+                }
                 on_start();
                 if let Ok(mut t) = JOB_TARGET.lock() {
                     *t = target_dir;
@@ -1861,7 +2107,7 @@ fn talk_with(
             }
             Ok(Frame::Info { msg }) => eprintln!("{msg}"),
             Ok(Frame::Exit { code }) => {
-                drop(writer);
+                close_writer();
                 if let Some(c) = collector.as_deref_mut() {
                     write_out(&mut stdout, &c.finish());
                     let _ = stdout.flush();
@@ -1869,10 +2115,10 @@ fn talk_with(
                 return Ended::Exit(code);
             }
             Ok(Frame::Fallback { msg }) if !started => {
-                drop(writer);
+                close_writer();
                 return Ended::Fallback(msg);
             }
-            Ok(Frame::Fallback { .. }) | Err(_) => {}
+            Ok(Frame::Fallback { .. } | Frame::Withdrawn { .. } | Frame::Placed(_)) | Err(_) => {}
         }
     }
     if let Some(c) = collector {

@@ -996,8 +996,38 @@ repositories = ["repo-b", "repo-c"]
 
 - `repositories`: the repositories whose jobs go to the node, by the name `slot status`
   prints (the directory of the checkout's common git directory, without `.git`; a linked
-  worktree has its main repository's name). A repository is listed under one node at most.
+  worktree has its main repository's name). A repository may be listed under several nodes.
 - `default_node`: the node of every repository no entry lists.
+
+### Placement over several nodes
+
+The nodes a repository is *routed* to are the entries that list it, else `default_node`. The
+default node and every node without `spill = false` also take a repository's jobs when none of
+its routed nodes has room. A node has room while it is `Ready`, before its deadline, has free
+slots by its last answer and no queue: a node held at its CPU mark or for disk queues its jobs,
+so it has none. A node with a hold file beside the cluster file (`node-hold`, or
+`node-hold.<name>`) takes no job.
+
+- A new job goes to the routed node with room that has the most free share (free slots over
+  slots); with none, to the overflow node with room that has the most. With no room anywhere
+  it waits on the routed node with the shortest queue for its size. The daemon counts each job
+  it places against that node's room until the node's answer shows it, so a burst of jobs is
+  spread rather than sent to one node.
+- A job queued on a node without room moves to a node with room, before it starts: its client
+  asks the daemon every second, and on an answer takes the job back from its node, syncs the
+  tree to the other node and queues it there. The node gives the job back only while it waits;
+  once it claimed its start, the job runs where it is. A job never moves back to a node it
+  waited on, so two nodes do not hand it back and forth. The move happens within one poll of
+  the nodes (5 s) of the other node's room showing.
+- A job pinned to a node stays there. A caller pins a node with `SLOT_HOST` (no route at all)
+  or with a `SLOT_NODE` of its own: `slot nodes route` then prints that node without the
+  placement mark. A pinned job does not spill, even when its node is full and its repository
+  may go elsewhere: the caller named the node, for a reason the daemon cannot see (a warm cache,
+  a file only that node has, a test of the node itself). `slot status` says so on the job:
+  `waiting: pinned to build-2 while build-1 has room: its caller named the node (SLOT_HOST or
+  SLOT_NODE), or its client predates moving`. A job that waits on a node while another has
+  room says why in the same place: its client moves it at its next look, or no client on this
+  host moves it (a nested job runs where its parent runs).
 
 `slot nodes` reads and writes the file (`--cluster-file`, else `SLOT_CLUSTER_FILE`, else
 `$XDG_CONFIG_HOME/slot/cluster.toml`, the file the daemon reads):
@@ -1005,7 +1035,8 @@ repositories = ["repo-b", "repo-c"]
 - `slot nodes list` prints each node: name, state as the daemon sees it (`-` when the daemon
   does not answer), spill, whether it is the default, and its repositories.
 - `slot nodes route [<dir>]` prints the node a job in `<dir>` (default: the working directory)
-  goes to, as shell assignments. It reads only the file: no daemon and no network.
+  goes to, as shell assignments. It asks the daemon where the job goes (above); without an
+  answer it takes the first entry that lists the repository, else `default_node`.
 
   ```sh
   $ slot nodes route ~/src/repo-b
@@ -1014,20 +1045,23 @@ repositories = ["repo-b", "repo-c"]
   SLOT_SSH='ssh -o BatchMode=yes'
   SLOT_REMOTE=slot
   SLOT_NODE_END=
-  export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_NODE_END
+  SLOT_PLACED=build-2
+  export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_NODE_END SLOT_PLACED
   ```
 
   `SLOT_NODE` is the entry's name, `SLOT_HOST` the last word of its `ssh` line, `SLOT_SSH` the
   words before it, `SLOT_REMOTE` its `slot_path` (`slot` when absent) and `SLOT_NODE_END` its
   `deadline` in Unix seconds, empty without a deadline, so a value from an earlier `eval` does
-  not stay set. With no entry
+  not stay set. `SLOT_PLACED` is the node's name when the route placed the job, so its client
+  may move it; it is empty when the caller's own `SLOT_NODE` pinned the node. With no entry
   for the repository and no `default_node`, or a `default_node` without an entry, it prints
   one line naming the file and exits 3. A wrapper in front of `slot` sources it and names no
   node of its own: `eval "$(slot nodes route)" && exec slot "$@"`.
 - `slot nodes add <name> --ssh <cmd> [--slot-path <path>] [--deadline <rfc3339>]
   [--price-per-hour-cents <n>] [--spill true|false] [--repository <name>]… [--default]` writes
   the entry at the end of the file. A repository listed under another node moves to the new
-  one (a node left without repositories loses the key); `--default` makes it `default_node`.
+  one (a node left without repositories loses the key); to route a repository to several nodes,
+  list it under each entry in the file. `--default` makes it `default_node`.
 - `slot nodes remove <name>` takes the entry out; its repositories then go to `default_node`,
   and removing the default node clears `default_node`.
 

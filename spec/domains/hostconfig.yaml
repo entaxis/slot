@@ -132,7 +132,7 @@ types:
       - {name: location, type: Optional<String>}
       - {name: machine_type, type: Optional<String>}
       - {name: spill, type: Optional<Boolean>, summary: "`false`: the endpoint never hands a queued local job to the node; `true` when absent."}
-      - {name: repositories, type: List<String>, summary: "Repositories whose jobs go to the node (`slot nodes route`), by the name `slot status` shows: the directory of the checkout's common git directory, without `.git`. A repository is listed under one node at most."}
+      - {name: repositories, type: List<String>, summary: "Repositories whose jobs go to the node (`slot nodes route`), by the name `slot status` shows: the directory of the checkout's common git directory, without `.git`. A repository may be listed under several nodes: the endpoint places each job on the one with the most free share, and on the default node or a node that spills when none of them has room."}
 
   # The file is the one registry of the endpoint's build nodes: the daemon, `slot status`, the web
   # view and `slot usage` read their nodes from it, and a host wrapper sources

@@ -20,6 +20,7 @@ use super::nodes::Remotes;
 use super::ring::Ring;
 use super::{Server, installed_exe, now_ms};
 use crate::hostconfig::RemoteNode;
+use crate::placement::Seat;
 use crate::proto::{Frame, Request};
 use crate::run_limit;
 use crate::types::{JobState, LOCAL_NODE, Node, NodeState};
@@ -507,6 +508,135 @@ impl Remotes {
         best.handed.push(now);
         Some(t)
     }
+
+    /// The cluster file's directory and `default_node`, read before the
+    /// nodes lock is taken: a reread takes the file lock, then the nodes
+    /// lock.
+    fn outside(&self) -> Outside {
+        Outside {
+            dir: self.file_dir(),
+            default_node: self.default_node.lock().expect("default lock").clone(),
+        }
+    }
+
+    /// Where a job of `ask.repo` goes now ([`crate::placement`]): for a new
+    /// job the node with the most free share, for one queued on
+    /// `ask.from` another node with room while that one has none, or none
+    /// (an empty `node`) while it stays. A node it goes to with room counts
+    /// the job handed, so a burst of jobs does not all see the same room.
+    pub fn place(&self, ask: &crate::proto::PlaceAsk, now: i64) -> crate::proto::Placed {
+        let out = self.outside();
+        let mut g = self.nodes.lock().expect("nodes lock");
+        let seats = seats(&mut g, &out, ask.repo.as_deref(), now);
+        let pick = match ask.from.as_deref() {
+            None => crate::placement::for_new(&seats),
+            Some(from) => crate::placement::for_queued(&seats, from, &ask.tried),
+        };
+        let Some((seat, why)) = pick else {
+            return crate::proto::Placed::default();
+        };
+        let Some(e) = g.iter_mut().find(|e| e.conf.name == seat.name) else {
+            return crate::proto::Placed::default();
+        };
+        let Some(t) = Target::of(&e.conf) else {
+            return crate::proto::Placed::default();
+        };
+        if seat.room > 0 {
+            e.handed.push(now);
+        }
+        crate::proto::Placed {
+            node: t.name,
+            host: t.host,
+            ssh: t.ssh,
+            slot_path: t.slot_path,
+            why: why.text().to_string(),
+        }
+    }
+
+    /// For a job of `repo` queued on node `on`: another candidate node that
+    /// has room at `now`, while `on` has none.
+    pub fn room_elsewhere(&self, repo: Option<&str>, on: &str, now: i64) -> Option<String> {
+        let out = self.outside();
+        let mut g = self.nodes.lock().expect("nodes lock");
+        let seats = seats(&mut g, &out, repo, now);
+        crate::placement::for_queued(&seats, on, &[]).map(|(s, _)| s.name.clone())
+    }
+
+    /// The name of the node whose ssh host is `host`, or whose name it is.
+    pub fn node_of_host(&self, host: &str) -> Option<String> {
+        let g = self.nodes.lock().expect("nodes lock");
+        g.iter()
+            .find(|e| e.conf.name == host)
+            .or_else(|| {
+                g.iter()
+                    .find(|e| Target::of(&e.conf).is_some_and(|t| t.host == host))
+            })
+            .map(|e| e.conf.name.clone())
+    }
+}
+
+/// What placement reads from outside the nodes lock ([`Remotes::outside`]).
+struct Outside {
+    /// The directory of the cluster file, where the hold files lie.
+    dir: Option<std::path::PathBuf>,
+    /// The file's `default_node`.
+    default_node: Option<String>,
+}
+
+/// The candidates of repository `repo` as their last answers show them at
+/// `now` ([`crate::placement::Seat`]), routed ones first; a node is open
+/// while Ready, before its deadline, reachable and not held by a hold file
+/// beside the cluster file.
+fn seats(g: &mut [super::nodes::Entry], out: &Outside, repo: Option<&str>, now: i64) -> Vec<Seat> {
+    let reg = crate::hostconfig::Registry {
+        nodes: g.iter().map(|e| e.conf.clone()).collect(),
+        spill: crate::hostconfig::SpillConf::default(),
+        default_node: out.default_node.clone(),
+    };
+    let c = crate::hostconfig::candidates(&reg, repo);
+    let groups = [(true, &c.routed), (false, &c.overflow)];
+    let mut seats = Vec::new();
+    for (routed, nodes) in groups {
+        for n in nodes {
+            let Some(e) = g.iter_mut().find(|e| e.conf.name == n.name) else {
+                continue;
+            };
+            e.handed.retain(|&t| now - t < HANDED_MS);
+            let held = out
+                .dir
+                .as_deref()
+                .is_some_and(|d| crate::hostconfig::held(d, &n.name));
+            let open = e.row.state == NodeState::Ready
+                && Target::of(&e.conf).is_some()
+                && !held
+                && room_before_deadline(&e.row, now);
+            seats.push(Seat {
+                name: n.name.clone(),
+                routed,
+                open,
+                room: if open {
+                    room(&e.row, &e.handed, now)
+                } else {
+                    0
+                },
+                slots: e.row.slots,
+                load: e.row.slots_in_use.saturating_add(e.row.queued_jobs),
+            });
+        }
+    }
+    seats
+}
+
+/// Whether `row` is before its deadline at `now`; a row without one, or
+/// with one that does not parse, is.
+fn room_before_deadline(row: &Node, now: i64) -> bool {
+    let Some(d) = &row.deadline else {
+        return true;
+    };
+    time::OffsetDateTime::parse(d, &time::format_description::well_known::Rfc3339)
+        .map_or(true, |t| {
+            (t.unix_timestamp_nanos() / 1_000_000) as i64 > now
+        })
 }
 
 #[cfg(test)]
@@ -710,6 +840,82 @@ mod tests {
         assert!(!r.has_room(1_000, &gpu), "the GPU node is full");
         assert!(r.has_room(1_000, &[]));
         assert_eq!(r.take(1_000, &[]).map(|t| t.name).as_deref(), Some("plain"));
+    }
+
+    /// Two nodes that both take repository `r`: node A held at its mark (a
+    /// job waits there) and node B idle. A new job of `r` goes to B, and a
+    /// job of `r` queued on A moves to B; once B's room is taken by the
+    /// jobs placed there, the next waits where it is.
+    #[test]
+    fn a_job_of_a_repository_two_nodes_take_goes_to_the_one_with_room() {
+        let file = "[remote.a]\nssh = \"ssh a\"\nrepositories = [\"r\"]\n\
+            [remote.b]\nssh = \"ssh b\"\nrepositories = [\"r\"]\n";
+        let (nodes, _) = crate::hostconfig::parse_all(file).unwrap();
+        let r = Remotes::new(nodes, "endpoint");
+        ready(&r, 0, 32, 0);
+        r.nodes.lock().unwrap()[0].row.queued_jobs = 1;
+        ready(&r, 1, 2, 0);
+        let ask = |from: Option<&str>| crate::proto::PlaceAsk {
+            repo: Some("r".into()),
+            from: from.map(str::to_string),
+            tried: from.map(str::to_string).into_iter().collect(),
+        };
+        let new = r.place(&ask(None), 1_000);
+        assert_eq!(new.node, "b", "{new:?}");
+        assert_eq!(
+            (new.host.as_str(), new.ssh.as_slice()),
+            ("b", &["ssh".to_string()][..])
+        );
+        assert_eq!(r.place(&ask(Some("a")), 1_000).node, "b");
+        // B's two slots are counted taken: the next stays on A.
+        assert_eq!(r.place(&ask(Some("a")), 1_000).node, "");
+        assert_eq!(r.room_elsewhere(Some("r"), "a", 1_000), None);
+        assert_eq!(
+            r.room_elsewhere(Some("r"), "a", 1_000 + HANDED_MS)
+                .as_deref(),
+            Some("b")
+        );
+        // A repository neither node lists, and no default node: both take
+        // it only because they spill.
+        assert_eq!(
+            r.place(&crate::proto::PlaceAsk::default(), 1_000 + HANDED_MS)
+                .node,
+            "b"
+        );
+        assert_eq!(r.node_of_host("b").as_deref(), Some("b"));
+    }
+
+    /// A node held by a hold file beside the cluster file, past its
+    /// deadline or not Ready gets no job.
+    #[test]
+    fn a_held_or_ended_node_gets_no_job() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("cluster.toml");
+        std::fs::write(
+            &path,
+            "default_node = \"a\"\n[remote.a]\nssh = \"ssh a\"\n[remote.b]\nssh = \"ssh b\"\n",
+        )
+        .unwrap();
+        let r = Remotes::load(Some(&path), "endpoint");
+        ready(&r, 0, 4, 4);
+        ready(&r, 1, 4, 0);
+        let any = crate::proto::PlaceAsk::default();
+        assert_eq!(
+            r.place(&any, 1_000).node,
+            "b",
+            "a is full, b takes the overflow"
+        );
+        std::fs::write(d.path().join("node-hold.b"), "").unwrap();
+        assert_eq!(
+            r.place(&any, 1_000).node,
+            "a",
+            "b held: the default node, full"
+        );
+        std::fs::remove_file(d.path().join("node-hold.b")).unwrap();
+        r.nodes.lock().unwrap()[1].row.deadline = Some("1970-01-01T00:00:01Z".into());
+        assert_eq!(r.place(&any, 1_000 + HANDED_MS).node, "a");
+        r.nodes.lock().unwrap()[0].row.state = NodeState::Gone;
+        assert_eq!(r.place(&any, 1_000 + HANDED_MS).node, "", "no open node");
     }
 
     #[test]
