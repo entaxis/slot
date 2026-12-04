@@ -1899,9 +1899,44 @@ crates.io succeeded with `CARGO_HOME` read-only but `registry/`, `git/` and the 
 - A sccache server started by a job, where no server runs, starts inside the sandbox: it cannot
   write its store and ends with the job. Run sccache as a service on a sandboxed host.
 
-## 28. One target path that every job sees (measured 2026-11-26, not built)
+## 28. One target path that every job sees (measured 2026-11-26, built 2026-12-04 as `--tree-view`)
 
-Nothing in this section is built in slot. The view below was made by a probe inside its own jobs
+**What was built (2026-12-04, #221).** `slot serve --tree-view <dir>` (`view.rs`), off by
+default, set by the node's provisioning (`/srv/slot/view`). It differs from the recommendation
+at the end of this section in three ways: the sources are bound too, because the measured case
+was a consumer workspace's own library, compiled again in every tree; only cargo jobs
+(toolchain `rust`) get the view, because a container a generic job starts gets the view's paths,
+which the container daemon outside the namespace does not have; and the path is per repository
+(`<dir>/src/<repository>`, `<dir>/target/<repository>`, the name of `Request::repo`). The job runs
+under `bwrap --dev-bind / / --tmpfs <dir> --bind <tree> <src> --bind <target> <tgt> --chdir …`
+with `CARGO_TARGET_DIR=<tgt>`, `PWD` and `SCCACHE_CLIENT_SIDE=1`; its output rewrites the two
+view paths to the target directory on the node and the client's tree (`Rewriter::pairs`; a
+handover carries them in `rewrite_view`). The record, eviction and the `start` frame keep the
+real target directory.
+
+Measured 2026-12-04 on a build node (sccache 0.18.0, rustc 1.99.1), one job, a private sccache
+server and store so the counts are its own:
+
+- Which input differs, one `sccache rustc` call each with the same arguments: the same working
+  directory and `CARGO_MANIFEST_DIR` hit; only `CARGO_MANIFEST_DIR` different missed; only the
+  working directory different missed; `--remap-path-prefix=<tree>=/src` with the manifest
+  directory `/src` in two trees missed.
+- A three-crate workspace (a build script writing `OUT_DIR`, a library, a binary) in two trees:
+  one tree twice on one target path, 3 hits; two trees, 3 misses, also with the target path the
+  same; `SCCACHE_BASEDIRS` naming both trees' parents on the server, 3 misses; the view without
+  `SCCACHE_CLIENT_SIDE`, exit 101 (the server's rustc cannot read the view); the view with it,
+  3 hits.
+- This repository at one commit in two trees, `cargo build -p b10x-slot-cli`: first tree 24.0 s,
+  99 misses; second tree at its own path 25.8 s, 0 hits, 99 misses. In the view: first 25.8 s,
+  98 misses; second 15.7 s, 98 hits, 0 misses; the binary crate compiled again with the link
+  alone (its `main.rs` touched), 12.3 s.
+
+The tests: `in_a_tree_view_a_second_tree_is_served_from_the_compile_cache` and its negative
+`without_a_tree_view_a_second_tree_misses_the_compile_cache` (a private sccache server; skipped
+without `sccache` or `bwrap`), and
+`in_a_tree_view_each_tree_of_a_repository_is_at_one_path_and_sees_only_itself` (two jobs at once).
+
+The rest of this section is the measurement and proposal of 2026-11-26. The view below was made by a probe inside its own jobs
 (`contrib/cache-key-probe.sh both`), on one build node: Amazon Linux 2023, kernel 6.18,
 bubblewrap 0.12.0, `unshare` of util-linux 2.37.4, sccache 0.18.0, rustc 1.100.0,
 `user.max_user_namespaces` 252898, the daemon without `--sandbox`, same-path mirrors. A statement

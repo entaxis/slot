@@ -100,6 +100,10 @@ pub struct Running {
     /// Path rewrite of remote jobs: from, to.
     #[serde(default)]
     pub rewrite: (String, String),
+    /// The rewrites a job in a tree view applies before `rewrite`
+    /// (`crate::view`). Absent from an older daemon, which has no view.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewrite_view: Vec<(String, String)>,
     /// Output already read from the job's pipes, kept for the dashboard.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub output: Vec<Chunk>,

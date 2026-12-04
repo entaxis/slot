@@ -1,0 +1,367 @@
+//! One path for every tree of a repository (`slot serve --tree-view <dir>`).
+//!
+//! sccache keys a Rust compile on its working directory, on every `CARGO_*`
+//! variable (`CARGO_MANIFEST_DIR` and `CARGO_MANIFEST_PATH` name the tree)
+//! and on every variable rustc records in dep-info (`OUT_DIR` names the
+//! target directory). Two trees of one repository at two paths therefore
+//! share no entry, on one node and with one cache: each tree compiles its
+//! workspace's crates again. sccache's base directories (`SCCACHE_BASEDIRS`)
+//! apply to C and C++ only, and `--remap-path-prefix` names the tree in the
+//! command line, which is part of the key too.
+//!
+//! In a tree view a synced cargo job runs in a mount namespace of its own
+//! (bubblewrap, as the daemon's user): its tree is at
+//! `<dir>/src/<repository>` and its target directory at
+//! `<dir>/target/<repository>`, so every tree of a repository builds at the
+//! same two paths, each with its own files. `<dir>` is a tmpfs in that
+//! namespace alone: two jobs of one repository each see their own tree
+//! there, never the other's. The compile cache server runs outside the
+//! namespace and cannot read the view's paths; the job's sccache clients
+//! compile themselves (`SCCACHE_CLIENT_SIDE=1`) and use the server only as
+//! the store. The job's output names the real paths again ([`Wrapped::rewrite`]).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+
+use crate::toolchain;
+
+/// Set to `1` in a job in a tree view: sccache's client computes the key and
+/// runs rustc in the job, and the server outside the view only stores.
+pub const CLIENT_SIDE: &str = "SCCACHE_CLIENT_SIDE";
+
+/// The tree view of a daemon started with `--tree-view`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeView {
+    bwrap: PathBuf,
+    dir: PathBuf,
+}
+
+/// A job's command in its view: what the daemon starts, the environment it
+/// starts it with and the paths to rewrite in its output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wrapped {
+    /// `bwrap`, its options, `--`, the job's own command.
+    pub argv: Vec<String>,
+    /// The job's environment with the view's target directory and
+    /// [`CLIENT_SIDE`].
+    pub env: Vec<String>,
+    /// `(view path, real path)` pairs for the job's output.
+    pub rewrite: Vec<(String, String)>,
+}
+
+impl TreeView {
+    /// The view at `dir` with `bwrap` from `PATH`, after a probe that it can
+    /// put a tmpfs over `dir` in a namespace of its own. `dir` must be an
+    /// absolute, existing directory; the view hides what it holds from the
+    /// jobs, nothing is written to it. An error says why no job could run
+    /// in the view: the daemon then does not start.
+    pub fn find(dir: PathBuf) -> Result<Self> {
+        if !crate::same_path::plain(&dir) || dir == Path::new("/") {
+            bail!(
+                "--tree-view {}: name an absolute directory below /, without . or ..",
+                dir.display()
+            );
+        }
+        if !dir.is_dir() {
+            bail!(
+                "--tree-view {}: no such directory; create it (empty, any owner) or start \
+                 without --tree-view",
+                dir.display()
+            );
+        }
+        let path = std::env::var("PATH").unwrap_or_default();
+        let bwrap = std::env::split_paths(&path)
+            .chain([PathBuf::from("/usr/bin")])
+            .map(|d| d.join("bwrap"))
+            .find(|p| p.is_file())
+            .context(
+                "--tree-view needs bubblewrap, and `bwrap` is not on PATH: install it \
+                 (`dnf install bubblewrap`, `apt install bubblewrap`, `pacman -S bubblewrap`) \
+                 or start without --tree-view",
+            )?;
+        let v = Self { bwrap, dir };
+        v.probe()?;
+        Ok(v)
+    }
+
+    /// Runs `true` in the view of an empty tree.
+    fn probe(&self) -> Result<()> {
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let out = Command::new(&self.bwrap)
+            .args(["--dev-bind", "/", "/", "--tmpfs"])
+            .arg(s(&self.dir))
+            .args(["--dir"])
+            .arg(s(&self.dir.join("src/probe")))
+            .args(["--", "true"])
+            .output()
+            .with_context(|| format!("--tree-view: run {}", self.bwrap.display()))?;
+        if !out.status.success() {
+            bail!(
+                "--tree-view: {} cannot make a mount namespace here ({}): {}; unprivileged \
+                 user namespaces may be off (`sysctl user.max_user_namespaces`)",
+                self.bwrap.display(),
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+
+    /// The directory the view covers.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Where a job of repository `repo` sees its tree and its target
+    /// directory.
+    pub fn paths(&self, repo: &str) -> (PathBuf, PathBuf) {
+        let n = name(repo);
+        (
+            self.dir.join("src").join(&n),
+            self.dir.join("target").join(n),
+        )
+    }
+
+    /// `argv` of `job` in its view: its tree at the view's source path, its
+    /// target directory (created when missing) at the view's target path,
+    /// started in its working directory's place below the source path. The
+    /// output's source paths go back to the tree's path on the client.
+    pub fn wrap(&self, job: &Job<'_>, env: Vec<String>, argv: Vec<String>) -> Wrapped {
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let (src, target) = self.paths(job.repo);
+        let under = |rel: &Path| {
+            if rel.as_os_str().is_empty() {
+                src.clone()
+            } else {
+                src.join(rel)
+            }
+        };
+        let cwd = job
+            .cwd
+            .strip_prefix(job.tree)
+            .map_or_else(|_| src.clone(), under);
+        let _ = std::fs::create_dir_all(job.target);
+        let mut a = vec![
+            s(&self.bwrap),
+            "--dev-bind".into(),
+            "/".into(),
+            "/".into(),
+            "--tmpfs".into(),
+            s(&self.dir),
+            "--bind".into(),
+            s(job.tree),
+            s(&src),
+            "--bind".into(),
+            s(job.target),
+            s(&target),
+            "--chdir".into(),
+            s(&cwd),
+            "--".into(),
+        ];
+        a.extend(argv);
+        let env = toolchain::set(env, "CARGO_TARGET_DIR", &s(&target));
+        let env = toolchain::unset(env, &["CARGO_BUILD_TARGET_DIR"]);
+        let env = toolchain::set(env, "PWD", &s(&cwd));
+        let mut env = toolchain::set(env, CLIENT_SIDE, "1");
+        // The tree's root as git prints it, where a job compares it with
+        // git's own answer: in the view that is the source path.
+        let key = format!("{}=", crate::git_state::TOPLEVEL_ENV);
+        for e in &mut env {
+            if let Some(v) = e.strip_prefix(&key) {
+                let real = job
+                    .tree
+                    .canonicalize()
+                    .unwrap_or_else(|_| job.tree.to_path_buf());
+                if let Ok(rel) = Path::new(v).strip_prefix(&real) {
+                    *e = format!("{key}{}", under(rel).display());
+                }
+            }
+        }
+        Wrapped {
+            argv: a,
+            env,
+            rewrite: vec![(s(&target), s(job.target)), (s(&src), job.client.into())],
+        }
+    }
+}
+
+/// What the daemon knows about a job as it starts it in a view.
+#[derive(Debug, Clone, Copy)]
+pub struct Job<'a> {
+    /// The job's repository name (`Request::repo`).
+    pub repo: &'a str,
+    /// The job's tree on this host.
+    pub tree: &'a Path,
+    /// The job's target directory on this host.
+    pub target: &'a Path,
+    /// The job's working directory, below `tree`.
+    pub cwd: &'a Path,
+    /// The tree's path on the client.
+    pub client: &'a str,
+}
+
+/// `repo` as one path component: letters, digits, `.`, `_` and `-`, every
+/// other character `_`, at most 64 characters, never `.` or `..` or
+/// starting with a dot; `tree` when nothing is left.
+pub fn name(repo: &str) -> String {
+    let n: String = repo
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    let n = n.trim_start_matches('.');
+    if n.is_empty() {
+        "tree".into()
+    } else {
+        n.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view() -> TreeView {
+        TreeView {
+            bwrap: "/usr/bin/bwrap".into(),
+            dir: "/srv/view".into(),
+        }
+    }
+
+    /// Two trees of one repository get the same command line, working
+    /// directory and target variable; each binds its own tree and target
+    /// directory, and the output goes back to each one's real paths.
+    #[test]
+    fn two_trees_of_one_repository_see_the_same_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let mut lines = Vec::new();
+        for wt in ["wt-a", "wt-b"] {
+            let tree = root.path().join(wt);
+            let target = root.path().join("cache/target").join(wt);
+            let w = view().wrap(
+                &Job {
+                    repo: "slot",
+                    tree: &tree,
+                    target: &target,
+                    cwd: &tree.join("crates/x"),
+                    client: &format!("/client/{wt}"),
+                },
+                vec![
+                    "HOME=/h".into(),
+                    format!("CARGO_TARGET_DIR={}", target.display()),
+                    "CARGO_BUILD_TARGET_DIR=/elsewhere".into(),
+                ],
+                vec!["cargo".into(), "build".into()],
+            );
+            assert!(target.is_dir(), "the target directory is created");
+            let line = w.argv.join(" ");
+            assert!(line.starts_with("/usr/bin/bwrap --dev-bind / / --tmpfs /srv/view "));
+            assert!(line.contains(&format!("--bind {} /srv/view/src/slot ", tree.display())));
+            assert!(line.contains(&format!(
+                "--bind {} /srv/view/target/slot ",
+                target.display()
+            )));
+            assert!(line.ends_with("--chdir /srv/view/src/slot/crates/x -- cargo build"));
+            assert_eq!(
+                w.env,
+                [
+                    "HOME=/h",
+                    "CARGO_TARGET_DIR=/srv/view/target/slot",
+                    "PWD=/srv/view/src/slot/crates/x",
+                    "SCCACHE_CLIENT_SIDE=1",
+                ]
+            );
+            assert_eq!(
+                w.rewrite,
+                [
+                    (
+                        "/srv/view/target/slot".to_string(),
+                        target.display().to_string()
+                    ),
+                    ("/srv/view/src/slot".to_string(), format!("/client/{wt}")),
+                ]
+            );
+            let mut env = w.env.clone();
+            env.sort();
+            lines.push((
+                w.argv
+                    .iter()
+                    .filter(|a| !a.starts_with(&root.path().display().to_string()))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                env,
+            ));
+        }
+        assert_eq!(lines[0], lines[1]);
+    }
+
+    /// The tree's root that `git_state` names is the source path in the view,
+    /// so a job that compares it with git's toplevel there finds them equal;
+    /// another value stays.
+    #[test]
+    fn the_git_toplevel_of_the_tree_is_its_path_in_the_view() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("wt");
+        std::fs::create_dir_all(tree.join("inner")).unwrap();
+        let real = tree.canonicalize().unwrap();
+        let job = Job {
+            repo: "slot",
+            tree: &tree,
+            target: &root.path().join("t"),
+            cwd: &tree,
+            client: "/client/wt",
+        };
+        for (given, want) in [
+            (real.display().to_string(), "/srv/view/src/slot".to_string()),
+            (
+                real.join("inner").display().to_string(),
+                "/srv/view/src/slot/inner".to_string(),
+            ),
+            ("/elsewhere".to_string(), "/elsewhere".to_string()),
+        ] {
+            let w = view().wrap(&job, vec![format!("SLOT_GIT_TOPLEVEL={given}")], vec![]);
+            assert!(
+                w.env.contains(&"PWD=/srv/view/src/slot".to_string()),
+                "{:?}",
+                w.env
+            );
+            assert!(w.argv.join(" ").ends_with("--chdir /srv/view/src/slot --"));
+            assert!(
+                w.env.contains(&format!("SLOT_GIT_TOPLEVEL={want}")),
+                "{given}: {:?}",
+                w.env
+            );
+        }
+    }
+
+    #[test]
+    fn a_repository_name_is_one_plain_path_component() {
+        assert_eq!(name("slot"), "slot");
+        assert_eq!(name("my repo/x"), "my_repo_x");
+        assert_eq!(name(".."), "tree");
+        assert_eq!(name(".hidden"), "hidden");
+        assert_eq!(name(""), "tree");
+        assert_eq!(name(&"a".repeat(100)).len(), 64);
+    }
+
+    #[test]
+    fn the_view_needs_an_existing_absolute_directory() {
+        let e = TreeView::find("relative".into()).unwrap_err().to_string();
+        assert!(e.contains("absolute"), "{e}");
+        let e = TreeView::find("/".into()).unwrap_err().to_string();
+        assert!(e.contains("absolute directory below /"), "{e}");
+        let d = tempfile::tempdir().unwrap();
+        let e = TreeView::find(d.path().join("missing"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no such directory"), "{e}");
+    }
+}

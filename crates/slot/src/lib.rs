@@ -57,5 +57,6 @@ pub mod toolchain;
 pub mod track;
 pub mod types;
 pub mod usage;
+pub mod view;
 pub mod waits;
 pub mod width;

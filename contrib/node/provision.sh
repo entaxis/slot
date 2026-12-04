@@ -1020,8 +1020,10 @@ root_name() {
 tokens() {
   if [ -n "$TOKENS" ]; then echo "$TOKENS"; else q_nproc; fi
 }
+# --tree-view: a cargo job sees its tree and target directory at one path per repository, so a
+# second tree of a repository is served from the compile cache (docs/design.md § 28).
 serve_args() {
-  echo "$STORE/bin/slot serve --tokens $(tokens) --min-free-disk $MIN_FREE_DISK --cache-budget $WORKSPACE_BUDGET_GB --cache-idle $WORKSPACE_IDLE --same-path-root $H"
+  echo "$STORE/bin/slot serve --tokens $(tokens) --min-free-disk $MIN_FREE_DISK --cache-budget $WORKSPACE_BUDGET_GB --cache-idle $WORKSPACE_IDLE --same-path-root $H --tree-view $STORE/view"
 }
 go_env() {
   [ -n "$GO_PRIVATE" ] && printf ' GOPRIVATE=%s GONOSUMDB=%s' "$GO_PRIVATE" "$GO_PRIVATE"
@@ -1669,7 +1671,7 @@ p_dirs() {
       if fixing; then a_chown root:root "$R$p" && chmod 755 "$R$p" && changed dirs "$p owner root"; fi
     fi
   done
-  for d in bin cargo nodebin rustup sccache state tmp $(for m in $MIRROR_DIRS; do echo "home/$m"; done); do
+  for d in bin cargo nodebin rustup sccache state tmp view $(for m in $MIRROR_DIRS; do echo "home/$m"; done); do
     p=$STORE/$d
     if [ ! -d "$R$p" ]; then
       drift dirs "$p missing"
