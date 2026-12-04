@@ -113,19 +113,67 @@ pub fn named(cwd: &Path, given: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
 /// each that is `first`, lies in `first` or lies in another of them: its
 /// files go with that root's sync. The order stays.
 pub fn distinct(first: &Path, others: &[PathBuf]) -> Vec<PathBuf> {
-    let within = |a: &Path, b: &Path| a.starts_with(b);
-    let mut out: Vec<PathBuf> = Vec::new();
-    for (i, r) in others.iter().enumerate() {
-        let covered = within(r, first)
-            || others
-                .iter()
-                .enumerate()
-                .any(|(j, o)| j != i && within(r, o) && (r != o || j < i));
-        if !covered {
-            out.push(r.clone());
-        }
+    (0..others.len())
+        .filter(|&i| holder(first, others, i).is_none())
+        .map(|i| others[i].clone())
+        .collect()
+}
+
+/// A root of the workspace that lies in another root, `by`: it is not
+/// synced on its own, so its own filters, git directories and lock-file
+/// git dependencies do not apply; `by`'s sync takes it under `by`'s rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    /// The root that is dropped.
+    pub root: PathBuf,
+    /// The root whose sync takes it.
+    pub by: PathBuf,
+}
+
+impl Held {
+    /// The line the client prints on stderr when the job is synced.
+    pub fn line(&self) -> String {
+        format!(
+            "slot: root {} is not synced on its own: it lies in root {}, whose sync takes it \
+             under that root's rules (what git ignores there is sent only with {}=1, a cargo \
+             build directory never)",
+            self.root.display(),
+            self.by.display(),
+            crate::sync::SYNC_IGNORED_ENV,
+        )
     }
-    out
+}
+
+/// The roots of `others` that [`distinct`] drops because they lie in
+/// another root (`first` or the outermost of `others` that holds them), in
+/// their order. A root named twice, or `first` named again, is no inner
+/// root and is not listed.
+pub fn held(first: &Path, others: &[PathBuf]) -> Vec<Held> {
+    (0..others.len())
+        .filter_map(|i| {
+            let by = holder(first, others, i)?;
+            (by != others[i]).then(|| Held {
+                root: others[i].clone(),
+                by: by.to_path_buf(),
+            })
+        })
+        .collect()
+}
+
+/// The root whose sync takes `others[i]`: `first` when it lies there, else
+/// the outermost other root it lies in (an earlier one when both are the
+/// same path); `None` when it is synced on its own.
+fn holder<'a>(first: &'a Path, others: &'a [PathBuf], i: usize) -> Option<&'a Path> {
+    let r = &others[i];
+    if r.starts_with(first) {
+        return Some(first);
+    }
+    others
+        .iter()
+        .enumerate()
+        .filter(|&(j, o)| j != i && r.starts_with(o) && (r != o || j < i))
+        .map(|(_, o)| o.as_path())
+        .min_by_key(|o| o.components().count())
 }
 
 /// The entry `entry` of `.slot.toml` `roots` with a leading `~/` replaced by the home
@@ -260,6 +308,32 @@ pub fn gather<S: BuildHasher>(
     vars: &HashMap<String, String, S>,
     home: Option<&Path>,
 ) -> Result<Vec<PathBuf>, String> {
+    Ok(distinct(first, &listed(top, named, vars, home)?))
+}
+
+/// The roots [`gather`] drops because another root holds them ([`held`]),
+/// for the client to name when it syncs the job; none when a root of
+/// `.slot.toml` does not resolve.
+pub fn held_of<S: BuildHasher>(
+    top: Option<&Path>,
+    first: &Path,
+    named: &[PathBuf],
+    vars: &HashMap<String, String, S>,
+    home: Option<&Path>,
+) -> Vec<Held> {
+    listed(top, named, vars, home)
+        .map(|roots| held(first, &roots))
+        .unwrap_or_default()
+}
+
+/// The roots of `.slot.toml` at `top` ([`resolve`]), then those `named`
+/// that it does not list.
+fn listed<S: BuildHasher>(
+    top: Option<&Path>,
+    named: &[PathBuf],
+    vars: &HashMap<String, String, S>,
+    home: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
     let config = top.and_then(|t| Some((t, RepoConfig::load(t).ok()?)));
     let mut roots = match config {
         Some((t, c)) => resolve(t, &c.roots, vars, home)?,
@@ -270,7 +344,7 @@ pub fn gather<S: BuildHasher>(
             roots.push(n.clone());
         }
     }
-    Ok(distinct(first, &roots))
+    Ok(roots)
 }
 
 #[cfg(test)]
@@ -420,6 +494,42 @@ mod tests {
             ],
         );
         assert_eq!(got, [p("/w/lib"), p("/w/other"), p("/w/application")]);
+    }
+
+    #[test]
+    fn a_dropped_inner_root_is_named_with_the_root_that_holds_it() {
+        let p = |s: &str| PathBuf::from(s);
+        let first = p("/w/app");
+        let others = [
+            p("/w/app/.tools/tool"),
+            p("/w/lib/a/b"),
+            p("/w/lib/a"),
+            p("/w/lib"),
+            p("/w/app"),
+            p("/w/lib"),
+            p("/w/other"),
+        ];
+        let held = |root: &str, by: &str| Held {
+            root: p(root),
+            by: p(by),
+        };
+        assert_eq!(
+            super::held(&first, &others),
+            [
+                held("/w/app/.tools/tool", "/w/app"),
+                held("/w/lib/a/b", "/w/lib"),
+                held("/w/lib/a", "/w/lib"),
+            ],
+            "a repeat and the first root named again are no inner roots"
+        );
+        let line = held("/w/app/.tools/tool", "/w/app").line();
+        assert!(
+            line.starts_with(
+                "slot: root /w/app/.tools/tool is not synced on its own: it lies in root /w/app,"
+            ),
+            "{line}"
+        );
+        assert!(line.contains("SLOT_SYNC_IGNORED=1"), "{line}");
     }
 
     #[test]

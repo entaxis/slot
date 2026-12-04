@@ -419,6 +419,19 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
         remote_host(&mut req, s, || listed_local(top.as_deref(), argv))
     };
     if let Some(host) = host {
+        // A root that lies in another root goes with that root's sync, not
+        // its own: said once, so its own rules are not taken to apply.
+        if declared.is_ok() {
+            for h in crate::roots::held_of(
+                top.as_deref(),
+                top.as_deref().unwrap_or(&cwd),
+                &named,
+                &node_vars(argv, s),
+                std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+            ) {
+                eprintln!("{}", h.line());
+            }
+        }
         let wanted = if s.warm {
             // A warm-up builds for the node: nothing comes back.
             None

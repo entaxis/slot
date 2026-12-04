@@ -298,3 +298,44 @@ fn a_missing_declared_tree_ends_the_remote_job_with_exit_3() {
     let log = ssh_calls(&root);
     assert!(!log.contains("rsync"), "a sync ran: {log}");
 }
+
+/// A root inside the job's tree (a git-ignored tool checkout), named in
+/// `.slot.toml` or with `--root`, is not synced on its own: the tree's sync
+/// takes it under the tree's rules. The client says so on stderr, naming
+/// the root and the root that holds it, and the job runs.
+#[test]
+fn an_inner_root_that_the_tree_holds_is_reported_on_stderr() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (a, _) = repository(&root);
+    let tool = a.join(".tools/tool");
+    std::fs::create_dir_all(&tool).unwrap();
+    git(&tool, &["init", "-q"]);
+    std::fs::write(a.join(".gitignore"), ".tools/\n").unwrap();
+    let (d, ssh) = node(&root);
+    let want = format!(
+        "slot: root {} is not synced on its own: it lies in root {}",
+        tool.display(),
+        a.display()
+    );
+    for (how, call) in [
+        ("--root", vec!["--root", ".tools/tool", "true"]),
+        (".slot.toml", vec!["true"]),
+    ] {
+        if how == ".slot.toml" {
+            std::fs::write(a.join(".slot.toml"), "roots = [\".tools/tool\"]\n").unwrap();
+        }
+        let out = remote_call_env(&d, &ssh, &a, &call, SAME_PATH);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{how}: {err}");
+        assert_eq!(
+            err.lines().filter(|l| l.starts_with(&want)).count(),
+            1,
+            "{how}: the inner root is dropped without a word: {err}"
+        );
+        assert!(
+            !err.contains(&format!("(root {})", tool.display())),
+            "{how}: the inner root was synced on its own: {err}"
+        );
+    }
+}

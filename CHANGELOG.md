@@ -21,6 +21,25 @@
 - A job that ran on a node has the CPU seconds and peak memory the node measured in this
   machine's record (#218); it showed `cpu_s` 0. The node sends them in a `used` frame before
   the exit; a job this machine handed to a node adds them to its client's own.
+- A node job tells its tree's git state from a nested checkout's (#219). `SLOT_GIT_HEAD`,
+  `SLOT_GIT_DIRTY` and `SLOT_GIT_BRANCH` describe the tree the job was synced from, and a
+  checkout nested in it (a git-ignored tool checkout, sent with `SLOT_SYNC_IGNORED=1`) got the
+  same values, so a build script there that read them stamped the outer commit into its binary.
+  The daemon that runs a remote job now adds `SLOT_GIT_TOPLEVEL`, the tree's root there without
+  links, whenever `SLOT_GIT_HEAD` is set; a forwarded value and the daemon's own are replaced.
+  A consumer uses the variables only when `git rev-parse --show-toplevel` prints it or fails
+  (a mirror has no `.git`); the remote builds page shows the script.
+- A root inside another root (`--root .tools/tool`, or that path in `.slot.toml` `roots`) is no
+  longer dropped without a word (#219). It goes with the sync of the root that holds it, under
+  that root's rules, and the client now prints `slot: root <path> is not synced on its own: it
+  lies in root <path>, …` when it syncs the job.
+- The design names the sync mode node jobs get (#219): `docs/design.md` said a tree goes
+  through the `.gitignore` filter, while the node wrapper sends what git ignores
+  (`SLOT_SYNC_IGNORED=1`, since 0.44.0) so a node builds generated, git-ignored inputs as this
+  host does. The default stays; the design, the remote builds page and the `slot:building`
+  skill now say so, and that a nested checkout git ignores reaches the node with its `.git` but
+  without its cargo build directory. A test in `slot-docs` holds the design to the wrapper's
+  default.
 
 ## 0.53.0 — 2026-12-04
 
