@@ -31,6 +31,21 @@ use crate::toolchain;
 /// runs rustc in the job, and the server outside the view only stores.
 pub const CLIENT_SIDE: &str = "SCCACHE_CLIENT_SIDE";
 
+/// The largest message an sccache server takes. A client in a tree view
+/// stores each entry through the server in one message, and sccache 0.18
+/// takes none over 8 MiB unless this names more: the rlib of a large crate
+/// is then never stored, and every tree compiles it again. A node's server
+/// starts with [`MAX_FRAME`] (`contrib/node/provision.sh`); a job in a view
+/// gets it too, for a server its own client starts.
+pub const MAX_FRAME_ENV: &str = "SCCACHE_MAX_FRAME_LENGTH";
+
+/// 1 GiB, more than any cache entry.
+pub const MAX_FRAME: &str = "1073741824";
+
+/// The socket of `slot __cache-count` in a job's view
+/// ([`crate::cache_count`]).
+const COUNT_SOCKET: &str = "sccache.sock";
+
 /// The tree view of a daemon started with `--tree-view`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeView {
@@ -49,6 +64,8 @@ pub struct Wrapped {
     pub env: Vec<String>,
     /// `(view path, real path)` pairs for the job's output.
     pub rewrite: Vec<(String, String)>,
+    /// The two paths, for the job's record.
+    pub view: crate::types::JobView,
 }
 
 impl TreeView {
@@ -127,7 +144,10 @@ impl TreeView {
     /// `argv` of `job` in its view: its tree at the view's source path, its
     /// target directory (created when missing) at the view's target path,
     /// started in its working directory's place below the source path. The
-    /// output's source paths go back to the tree's path on the client.
+    /// output's source paths go back to the tree's path on the client. With
+    /// [`Job::count`] the command runs under `slot __cache-count`, which
+    /// counts the job's sccache clients on their way to the server the
+    /// job's environment names.
     pub fn wrap(&self, job: &Job<'_>, env: Vec<String>, argv: Vec<String>) -> Wrapped {
         let s = |p: &Path| p.to_string_lossy().into_owned();
         let (src, target) = self.paths(job.repo);
@@ -160,10 +180,28 @@ impl TreeView {
             s(&cwd),
             "--".into(),
         ];
+        if let Some(c) = &job.count {
+            a.extend([
+                s(c.exe),
+                "__cache-count".into(),
+                "--listen".into(),
+                s(&self.dir.join(COUNT_SOCKET)),
+                "--upstream".into(),
+                crate::cache_count::Upstream::of(&env).arg(),
+                "--out".into(),
+                s(c.out),
+                "--".into(),
+            ]);
+        }
         a.extend(argv);
         let env = toolchain::set(env, "CARGO_TARGET_DIR", &s(&target));
         let env = toolchain::unset(env, &["CARGO_BUILD_TARGET_DIR"]);
         let env = toolchain::set(env, "PWD", &s(&cwd));
+        let env = if toolchain::get(&env, MAX_FRAME_ENV).is_some() {
+            env
+        } else {
+            toolchain::set(env, MAX_FRAME_ENV, MAX_FRAME)
+        };
         let mut env = toolchain::set(env, CLIENT_SIDE, "1");
         // The tree's root as git prints it, where a job compares it with
         // git's own answer: in the view that is the source path.
@@ -183,8 +221,21 @@ impl TreeView {
             argv: a,
             env,
             rewrite: vec![(s(&target), s(job.target)), (s(&src), job.client.into())],
+            view: crate::types::JobView {
+                source: s(&src),
+                target: s(&target),
+            },
         }
     }
+}
+
+/// `slot __cache-count` for a job in a view ([`crate::cache_count`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Count<'a> {
+    /// The slot binary.
+    pub exe: &'a Path,
+    /// The file the counts go to when the job ends.
+    pub out: &'a Path,
 }
 
 /// What the daemon knows about a job as it starts it in a view.
@@ -200,6 +251,8 @@ pub struct Job<'a> {
     pub cwd: &'a Path,
     /// The tree's path on the client.
     pub client: &'a str,
+    /// Counts the job's sccache clients when set.
+    pub count: Option<Count<'a>>,
 }
 
 /// `repo` as one path component: letters, digits, `.`, `_` and `-`, every
@@ -253,6 +306,7 @@ mod tests {
                     target: &target,
                     cwd: &tree.join("crates/x"),
                     client: &format!("/client/{wt}"),
+                    count: None,
                 },
                 vec![
                     "HOME=/h".into(),
@@ -276,8 +330,16 @@ mod tests {
                     "HOME=/h",
                     "CARGO_TARGET_DIR=/srv/view/target/slot",
                     "PWD=/srv/view/src/slot/crates/x",
+                    "SCCACHE_MAX_FRAME_LENGTH=1073741824",
                     "SCCACHE_CLIENT_SIDE=1",
                 ]
+            );
+            assert_eq!(
+                w.view,
+                crate::types::JobView {
+                    source: "/srv/view/src/slot".into(),
+                    target: "/srv/view/target/slot".into(),
+                }
             );
             assert_eq!(
                 w.rewrite,
@@ -318,6 +380,7 @@ mod tests {
             target: &root.path().join("t"),
             cwd: &tree,
             client: "/client/wt",
+            count: None,
         };
         for (given, want) in [
             (real.display().to_string(), "/srv/view/src/slot".to_string()),
@@ -340,6 +403,50 @@ mod tests {
                 w.env
             );
         }
+    }
+
+    /// With counting, the job's command runs under `slot __cache-count`
+    /// inside the view, its socket in the view's own directory and its
+    /// upstream the server the job's environment names; a frame limit the
+    /// job sets itself stays.
+    #[test]
+    fn a_counted_job_runs_under_the_cache_counter() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("wt");
+        let out = Path::new("/state/cache-7.json");
+        let w = view().wrap(
+            &Job {
+                repo: "slot",
+                tree: &tree,
+                target: &root.path().join("t"),
+                cwd: &tree,
+                client: "/client/wt",
+                count: Some(Count {
+                    exe: Path::new("/usr/local/bin/slot"),
+                    out,
+                }),
+            },
+            vec![
+                "SCCACHE_SERVER_PORT=4300".into(),
+                "SCCACHE_MAX_FRAME_LENGTH=99999999".into(),
+            ],
+            vec!["cargo".into(), "build".into()],
+        );
+        assert!(
+            w.argv.join(" ").ends_with(
+                "--chdir /srv/view/src/slot -- /usr/local/bin/slot __cache-count \
+                 --listen /srv/view/sccache.sock --upstream 4300 \
+                 --out /state/cache-7.json -- cargo build"
+            ),
+            "{:?}",
+            w.argv
+        );
+        assert!(
+            w.env
+                .contains(&"SCCACHE_MAX_FRAME_LENGTH=99999999".to_string()),
+            "{:?}",
+            w.env
+        );
     }
 
     #[test]

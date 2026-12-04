@@ -1937,6 +1937,40 @@ The tests: `in_a_tree_view_a_second_tree_is_served_from_the_compile_cache` and i
 without `sccache` or `bwrap`), and
 `in_a_tree_view_each_tree_of_a_repository_is_at_one_path_and_sees_only_itself` (two jobs at once).
 
+**Found after 0.54.0: entries over 8 MiB were never stored.** A consumer's second tree on a node
+with 0.54.0 was still a full miss: 128 s, 611 CPU s, against about 13.6 s served. A pinned job
+on that node logged what goes into the key of every rustc call (a `RUSTC_WRAPPER` that wrote the
+working directory, every `CARGO_*`, `OUT_DIR`, `SLOT_GIT_*` and `SCCACHE_*` variable, the
+arguments, the hash of every `--extern` and static library, and the files in `OUT_DIR`, then ran
+`sccache`) for two trees of one commit built one after the other: every input was the same in
+both trees, all 84 other units were served in about 0.2 s each, and the consumer's main library
+(a 93 MB rlib) compiled again in both, 108 s and 112 s. The cause: in the client-side mode the
+client stores an entry through the server in one message (`StoragePutRaw`, sccache 0.18
+`src/cache/ipc_storage.rs`), the server reads its messages with tokio's length-delimited codec,
+whose limit is 8 MiB unless `SCCACHE_MAX_FRAME_LENGTH` names another (`src/server.rs`), and it
+ends the connection on a larger one. The client's store fails, and so does the report of its
+counts after it on the same connection: the server's counters showed no write error. The node's
+server now starts with `SCCACHE_MAX_FRAME_LENGTH=1073741824` (`contrib/node/provision.sh`,
+`view::MAX_FRAME`), and a job in the view gets it too, for a server its own client starts. The
+test `in_a_tree_view_a_second_tree_is_served_a_crate_over_8_mib` (a library holding 12 MiB that
+do not compress) failed with the server's default limit (second build 1 miss, 1 error, 0 hits)
+and passes with it; `in_a_tree_view_a_server_without_a_frame_limit_stores_no_entry_over_8_mib` is
+the cause as a test.
+
+**Per job counts (`slot __cache-count`, `cache_count.rs`).** The server's counters are shared by
+every job, and in the client-side mode the compiles run in the job, so `compile_server_cpu_s` is
+0 and said nothing about a hit. A cargo job in the view now runs under `slot __cache-count`: it
+listens on a socket in the job's own view directory, points the job's clients at it
+(`SCCACHE_SERVER_UDS`), passes each request to the server and each answer back unchanged, one
+request at a time as the client sends them, and adds up the `RecordStats` requests (each client's
+counts of its one compile; bincode of sccache 0.18's `ServerStats`, read only up to
+`cache_writes`). When the server ends a connection, the counter answers a store with an error and
+a `RecordStats` with its acknowledgement in its place, so a refused store shows as an error. At
+the end it writes the sums to `<state>/cache-<id>.json`, and the daemon puts them in the job's
+record (`cache`: `hits`, `misses`, `not_cacheable`, `writes`, `errors`) next to `view`, the two
+paths. The cluster specification declares both (`spec/domains/cluster.yaml`:
+`slot.cluster.TreeView`, `slot.cluster.CacheCounts`, `Job.view`, `Job.cache`).
+
 The rest of this section is the measurement and proposal of 2026-11-26. The view below was made by a probe inside its own jobs
 (`contrib/cache-key-probe.sh both`), on one build node: Amazon Linux 2023, kernel 6.18,
 bubblewrap 0.12.0, `unshare` of util-linux 2.37.4, sccache 0.18.0, rustc 1.100.0,

@@ -1074,6 +1074,9 @@ Restart=always
 WantedBy=multi-user.target
 EOF
       ;;
+    # SCCACHE_MAX_FRAME_LENGTH: a cargo job in the tree view stores each cache entry through this
+    # server in one message, and sccache takes none over 8 MiB by default; a large crate's entry
+    # was then never stored and every tree compiled it again (slot#221, crates/slot/src/view.rs).
     sccache-node.service)
       cat <<EOF
 [Unit]
@@ -1084,7 +1087,7 @@ Before=slot-node.service
 [Service]
 User=$U
 Group=$U
-Environment=HOME=$H XDG_RUNTIME_DIR=/run/user/$BUILD_UID SCCACHE_NO_DAEMON=1 SCCACHE_START_SERVER=1 SCCACHE_IDLE_TIMEOUT=0
+Environment=HOME=$H XDG_RUNTIME_DIR=/run/user/$BUILD_UID SCCACHE_NO_DAEMON=1 SCCACHE_START_SERVER=1 SCCACHE_IDLE_TIMEOUT=0 SCCACHE_MAX_FRAME_LENGTH=1073741824
 Environment=PATH=$STORE/nodebin:$H/.cargo/bin:/usr/local/bin:/usr/bin:/bin TMPDIR=$STORE/tmp
 ExecStart=$H/.cargo/bin/sccache
 LimitNOFILE=65536

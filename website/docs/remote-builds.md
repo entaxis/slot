@@ -540,6 +540,27 @@ namespace alone: two jobs of one repository that run at once each see their own 
   elsewhere (fetched to the workstation) it does not.
 - bubblewrap sets `no_new_privs`: a set-user-id program (`sudo`) does not gain privileges in a
   cargo job.
+- The job's clients store each cache entry through the server in one message. sccache's server
+  takes none over 8 MiB unless `SCCACHE_MAX_FRAME_LENGTH` names more, and a large crate's entry
+  is then never stored: every tree compiles that crate again. The build node's sccache server
+  starts with `SCCACHE_MAX_FRAME_LENGTH=1073741824`; a server you start yourself for a daemon with
+  `--tree-view` needs it too. A job in the view gets the variable as well, for a server its own
+  client starts.
+
+The job's record says what the cache did for it, in `cache`:
+
+```json
+"view": {"source": "/srv/slot/view/src/slot", "target": "/srv/slot/view/target/slot"},
+"cache": {"hits": 98, "misses": 0, "not_cacheable": 4, "writes": 0, "errors": 0}
+```
+
+The daemon starts the job's command under `slot __cache-count`, which points the job's sccache
+clients at a socket of its own (`SCCACHE_SERVER_UDS`), passes every message to the server and
+back unchanged, and adds up what each client reports for its compile. `hits` and `misses` count
+compiles of every language; `errors` counts lookups and stores that failed, a store the server
+refused too. `cache` is absent when the server could not be reached as the job started; the
+job's clients then use their own address. `compile_server_cpu_s` stays 0 for such a job: its
+compiles run in the job, and their CPU time is in `cpu_s`.
 
 Measured on a build node (sccache 0.18.0), `cargo build -p b10x-slot-cli` of this repository in
 two trees of one commit: the second tree 25.8 s with 99 Rust misses and no hit at its own path,

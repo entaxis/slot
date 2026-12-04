@@ -77,6 +77,8 @@ fn row(id: i64, req: &Request, t: &Track, now: i64) -> Job {
         promoted: false,
         cache_env: None,
         warnings: Vec::new(),
+        view: None,
+        cache: None,
         limit_s: None,
         timed_out: false,
         predicted_ms: None,

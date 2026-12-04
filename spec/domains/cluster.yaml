@@ -74,6 +74,32 @@ types:
     naming:
       summary: How a job ended. NodeLost is a job whose node left while it ran; its rerun is a new job (§ 3.5).
 
+  # § 5.7 option (3), built for the compile cache (issue #221): sccache keys a Rust compile on the
+  # working directory, every CARGO_* variable and OUT_DIR, so two trees of one repository at two
+  # paths share no entry. A node with a tree view runs each synced cargo job in a mount namespace
+  # of its own, with a tmpfs over the view directory: the job's tree and its target directory are
+  # bound at two paths named by the repository alone, and no other job's tree is there.
+  - name: slot.cluster.TreeView
+    kind: struct
+    naming:
+      summary: Where a cargo job on a node saw its tree and its target directory. Every tree of one repository is at the same two paths; each job sees only its own tree and its own target directory there.
+    fields:
+      - {name: source, type: String, summary: "`<view>/src/<repository>`: the job's own tree, bound there in the job's own mount namespace."}
+      - {name: target, type: String, summary: "`<view>/target/<repository>`: the tree's own target directory, bound there; the directory stays per tree on the node."}
+
+  # The job's sccache clients compile in the job and report each compile to the server; the node
+  # sums those reports per job on their way to the server (`slot __cache-count`).
+  - name: slot.cluster.CacheCounts
+    kind: struct
+    naming:
+      summary: What the compile cache did for one job's compiles, summed from what its sccache clients reported, so a hit can be told from a miss per job.
+    fields:
+      - {name: hits, type: Integer, summary: "Compiles answered from the cache."}
+      - {name: misses, type: Integer, summary: "Compiles that ran after a miss."}
+      - {name: not_cacheable, type: Integer, summary: "Calls sccache cannot cache."}
+      - {name: writes, type: Integer, summary: "Entries stored after a miss."}
+      - {name: errors, type: Integer, summary: "Lookups and stores that failed or timed out; a store the server refused counts here."}
+
 entities:
   - name: slot.cluster.Cluster
     naming:
@@ -272,6 +298,12 @@ entities:
       - name: remote_id
         type: Optional<Integer>
         summary: The job's id in the remote node's own job log, not an id of this log (§ 3.7).
+      - name: view
+        type: Optional<slot.cluster.TreeView>
+        summary: Where the job saw its tree and target directory, when its node has a tree view and the job is a synced cargo job; absent for every other job.
+      - name: cache
+        type: Optional<slot.cluster.CacheCounts>
+        summary: What the compile cache did for the job, from its own sccache clients; only a job in a tree view has it, and only when its node's sccache server was reachable as it started.
     relations:
       # A job is a line of the endpoint's job log and outlives the node it ran on (§ 3.4, § 7.4 stop).
       - name: node
@@ -289,6 +321,7 @@ entities:
       # whose node is lost too is rerun again, so how many reruns one job may have is open.
     invariants:
       - tokens > 0
+      - any: [not defined(cache), defined(view)]
     lifecycle:
       initial: Queued
       states:
@@ -956,6 +989,9 @@ commands:
       - name: git_synced
         type: Boolean
         summary: "Whether every git directory of the job's workspace reached the node by a sync for this start that ended well. False when that sync failed, including when its wait for another sync of the same directory ran past the sync limit. True on the local node and for a mirror, which has no git directory (#226)."
+      - name: view
+        type: Optional<slot.cluster.TreeView>
+        summary: The paths the node binds the job's tree and target directory at, when it starts the job in its tree view.
     outcomes:
       # #226, § 3.5: a node job never runs on the node's older copy of its git directory. It does
       # not start there: the client exits 3 with the reason, and a job the endpoint handed to the
@@ -969,6 +1005,8 @@ commands:
       - name: started
         moves: slot.cluster.Job.start
         instance: job_id
+        sets:
+          view: input.view
         emits: [slot.cluster.JobStarted]
         payload:
           slot.cluster.JobStarted: {job_id: input.job_id}
@@ -995,6 +1033,9 @@ commands:
         type: Optional<Integer>
       - name: remote_id
         type: Optional<Integer>
+      - name: cache
+        type: Optional<slot.cluster.CacheCounts>
+        summary: What the job's sccache clients reported, summed, for a job that ran in a tree view.
     outcomes:
       - name: unknown
         unknown_instance: true
@@ -1008,6 +1049,7 @@ commands:
           sync_ms: input.sync_ms
           fetch_ms: input.fetch_ms
           remote_id: input.remote_id
+          cache: input.cache
         emits: [slot.cluster.JobEnded]
         payload:
           slot.cluster.JobEnded: {job_id: input.job_id, how: input.how}
@@ -1248,6 +1290,8 @@ views:
       - {name: sync_ms, type: Optional<Integer>}
       - {name: fetch_ms, type: Optional<Integer>}
       - {name: remote_id, type: Optional<Integer>}
+      - {name: view, type: Optional<slot.cluster.TreeView>}
+      - {name: cache, type: Optional<slot.cluster.CacheCounts>}
 
   # The node filter of the web UI's job views reads this view.
   - name: slot.cluster.JobsOnNode

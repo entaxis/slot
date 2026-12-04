@@ -122,6 +122,11 @@ pub enum Cmd {
     /// place (same pid, same process group). Started by the daemon only.
     #[command(name = "__exec", hide = true)]
     Exec(ExecArgs),
+    /// The process the daemon starts for a cargo job in its tree view: runs
+    /// the job's command with its sccache clients counted on their way to
+    /// the server (`crate::cache_count`). Started by the daemon only.
+    #[command(name = "__cache-count", hide = true)]
+    CacheCount(CacheCountArgs),
     /// The step a remote client runs on the build server before a sync:
     /// records the mirror's repository and prints the sibling mirrors it
     /// can copy from. Run by remote clients only.
@@ -488,6 +493,24 @@ pub struct ExecArgs {
     #[arg(long)]
     pub arg0: OsString,
     /// The program, a resolved path, and its arguments.
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<OsString>,
+}
+
+/// `slot __cache-count` arguments.
+#[derive(Debug, Clone, Args)]
+pub struct CacheCountArgs {
+    /// The socket the job's sccache clients connect to.
+    #[arg(long)]
+    pub listen: PathBuf,
+    /// The sccache server: a port on the loopback address, or the absolute
+    /// path of its socket.
+    #[arg(long, value_parser = crate::cache_count::Upstream::parse)]
+    pub upstream: crate::cache_count::Upstream,
+    /// The file the counts are written to when the command ends.
+    #[arg(long)]
+    pub out: PathBuf,
+    /// The job's command and its arguments.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<OsString>,
 }
@@ -1198,6 +1221,13 @@ impl ServeArgs {
                 Some(dir) => Some(crate::view::TreeView::find(dir.clone())?),
                 None => None,
             },
+            // The path, not `/proc/self/exe`: in a job's view `bwrap` starts
+            // it, and its own `/proc/self/exe` is `bwrap`.
+            cache_counter: self
+                .tree_view
+                .as_ref()
+                .and_then(|_| std::env::current_exe().ok())
+                .map(|p| crate::cache_count::live_path(&p)),
             cluster_file: (self.cluster_file.as_os_str() != "off")
                 .then(|| self.cluster_file.clone()),
             same_path_roots: self.same_path_root.clone(),

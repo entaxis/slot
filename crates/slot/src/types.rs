@@ -135,6 +135,19 @@ pub struct Job {
     /// each (`crate::sccache::cache_warnings`); the job runs unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// A cargo job its daemon ran in its tree view (`slot serve
+    /// --tree-view`): where it saw its tree and its target directory.
+    /// Absent for every other job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub view: Option<JobView>,
+    /// A job in a tree view: what the compile cache did for its compiles,
+    /// summed from what its own sccache clients reported
+    /// (`crate::cache_count`). Absent for every other job, and when the
+    /// sccache server could not be reached as the job started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cache: Option<crate::cache_count::CacheCounts>,
     /// Seconds the job may run from its start before the daemon ends it:
     /// its own `--timeout`, else the daemon's limit (`crate::run_limit`).
     /// Absent while the job is queued, for a job without a limit and from a
@@ -325,6 +338,18 @@ pub struct Job {
     /// nothing of it. `node` is the server's ssh host.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub direct: bool,
+}
+
+/// Where a cargo job in a tree view saw its tree and its target directory
+/// ([`Job::view`], `crate::view`): the same two paths for every tree of its
+/// repository, each job with only its own tree and target directory there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct JobView {
+    /// `<view>/src/<repository>`, where the job's tree was bound.
+    pub source: String,
+    /// `<view>/target/<repository>`, where the tree's own target directory
+    /// was bound.
+    pub target: String,
 }
 
 /// The time a job waited for one kind of reason ([`Job::waits`]).
