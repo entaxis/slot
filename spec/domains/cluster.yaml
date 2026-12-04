@@ -100,6 +100,26 @@ types:
       - {name: writes, type: Integer, summary: "Entries stored after a miss."}
       - {name: errors, type: Integer, summary: "Lookups and stores that failed or timed out; a store the server refused counts here."}
 
+  # What a job synced to a node gets there (#222). The variables are set in the job's
+  # environment, not kept in the job log.
+  - name: slot.cluster.NodeJobGitState
+    kind: struct
+    naming:
+      summary: "The git state a node job gets in its environment. The first three are read from the tree the job was synced from, so every node gives a job the same answer (#209). They describe that tree only, not a checkout nested in it (a git-ignored tool checkout sent with the tree): a consumer takes them only when `git rev-parse --show-toplevel` prints `SLOT_GIT_TOPLEVEL`, or fails (a mirror has no `.git`), and otherwise asks git (#222)."
+    fields:
+      - {name: head, type: Optional<String>, summary: "`SLOT_GIT_HEAD`: the full commit the tree's `HEAD` names; absent when the tree has no commit."}
+      - {name: dirty, type: Optional<Boolean>, summary: "`SLOT_GIT_DIRTY`: `1` when `git status --porcelain` lists anything, else `0`."}
+      - {name: branch, type: Optional<String>, summary: "`SLOT_GIT_BRANCH`: the branch `HEAD` is on; absent on a detached head."}
+      - {name: toplevel, type: Optional<String>, summary: "`SLOT_GIT_TOPLEVEL` (#222): the tree's root on the machine that runs the job, links resolved, as `git rev-parse --show-toplevel` prints it; in a tree view the view's path of the tree (#223). The daemon that runs the job sets it whenever `SLOT_GIT_HEAD` is set, and replaces a value the client forwarded or its own environment holds. An older node sets none."}
+
+  - name: slot.cluster.InnerRoot
+    kind: struct
+    naming:
+      summary: "A root of a node job's workspace (`--root`, or a `.slot.toml` `roots` entry) that lies in another root (#222). It is not synced on its own: the sync of the root that holds it takes it, under that root's rules (what git ignores there is sent only with `SLOT_SYNC_IGNORED=1`, a cargo build directory never). The client names each one on stderr once, when it syncs the job: `slot: root <root> is not synced on its own: it lies in root <held_by>, whose sync takes it under that root's rules …`. A root named twice, or the job's tree named again, is not an inner root."
+    fields:
+      - {name: root, type: String, summary: "The root that is not synced on its own."}
+      - {name: held_by, type: String, summary: "The job's tree when the root lies in it, else the outermost other root that holds it."}
+
 entities:
   - name: slot.cluster.Cluster
     naming:
@@ -144,9 +164,6 @@ entities:
       - name: disk_gib
         type: Integer
         summary: Disk for mirrors and target directories.
-      - name: max_worktrees
-        type: Optional<Integer>
-        summary: The most worktrees placed on a remote node at once (§ 3.2 rule 5). Absent on the local node, which takes no placements.
       - name: slots_in_use
         type: Integer
         summary: Slots held by running jobs, as the last poll read them.
@@ -225,9 +242,15 @@ entities:
         - {name: drain, from: [Joining, Ready], to: Draining, summary: "On `slot node drain`, at the deadline minus the longest run limit, or on a spot notice (§ 7.4)."}
         - {name: leave, from: [Joining, Ready, Draining], to: Gone, summary: "Drained and idle, lost, reclaimed or past its deadline."}
 
+  # Placement is per job (#216, #220): the endpoint chooses a node for each job of a tree by
+  # load, with affinity to the node of the tree's newest build (SubmitJob). A tree's jobs may run
+  # on several nodes over time, and several of its jobs may be placed at once. The design's
+  # earlier rule, one placement per worktree kept for the node's life (§ 3.2 rule 4), is not what
+  # is built. Rule 5, a node's `max_worktrees`, is dropped: the daemon places per job and never
+  # fills it (#228).
   - name: slot.cluster.Placement
     naming:
-      summary: The endpoint's decision that a worktree builds on a remote node, kept for the node's life (§ 3.2). A worktree has at most one placement; the local node takes none.
+      summary: "The endpoint's choice of a remote node for one job of a tree, and why (#216, #220). The endpoint counts it against the node's room until the node's answer shows the job, so a burst of jobs is spread rather than sent to one node; a placement whose job already ended frees its seat. The local node takes none."
     identity:
       name: placement_id
       type: Uuid
@@ -238,10 +261,13 @@ entities:
         type: slot.cluster.WorktreeId
       - name: repository
         type: slot.cluster.RepositoryKey
+      - name: why
+        type: Optional<String>
+        summary: "Why the endpoint chose the node (`placement::Why`), passed to the job as `SLOT_PLACED_WHY` (#220)."
     relations:
-      # Read from § 3.2: rule 3 (the repository is not opted in) is applied before rule 4 (the
-      # worktree has a placement), so a placement outlives the opt-in it was made under; its jobs
-      # then run on the local node.
+      # Read from § 3.2: rule 3 (the repository is not opted in) is applied before a placement is
+      # used, so a placement outlives the opt-in it was made under; its job then runs on the local
+      # node.
       - name: opt_in
         kind: references
         target: slot.cluster.Repository
@@ -250,7 +276,7 @@ entities:
     lifecycle:
       initial: Placed
       states:
-        - {name: Placed, summary: "Jobs of the worktree run on the node."}
+        - {name: Placed, summary: "The job holds a seat on the node until the node's answer shows it."}
       terminal: [Placed]
 
   - name: slot.cluster.Repository
@@ -304,6 +330,12 @@ entities:
       - name: cache
         type: Optional<slot.cluster.CacheCounts>
         summary: What the compile cache did for the job, from its own sccache clients; only a job in a tree view has it, and only when its node's sccache server was reachable as it started.
+      - name: placement
+        type: Optional<String>
+        summary: "Why the endpoint placed the job on its node, as `slot nodes route` passed it in `SLOT_PLACED_WHY` (`holds the newest build of its tree`, or the threshold the job stayed or left under; see SubmitJob), and after a move why it moved (#220). Absent when the file's route or the caller chose the node."
+      - name: sync_ignored
+        type: Optional<Boolean>
+        summary: "Whether the job's sync to its node sent what git ignores (`SLOT_SYNC_IGNORED`). A node job does by default, so a node builds what this machine builds, generated inputs and local configuration included: the node wrapper `contrib/slot-wrapper` sets `1` (a caller's `0` wins), and a job the endpoint hands to a node takes its caller's value, else the host configuration's `spill_sync_ignored`, true when absent (#222). A checkout nested in the tree that git ignores then reaches the node with its `.git` and without its cargo build directories. Absent for a job of the local node."
     relations:
       # A job is a line of the endpoint's job log and outlives the node it ran on (§ 3.4, § 7.4 stop).
       - name: node
@@ -346,8 +378,6 @@ actors:
       - slot.cluster.RemoveNode
       - slot.cluster.AllowRepository
       - slot.cluster.DisallowRepository
-      - slot.cluster.PlaceWorktree
-      - slot.cluster.UnplaceWorktree
 
   - name: slot.cluster.Endpoint
     naming:
@@ -361,10 +391,12 @@ actors:
       - slot.cluster.DrainNode
       - slot.cluster.MarkNodeGone
       - slot.cluster.PlaceWorktree
+      - slot.cluster.UnplaceWorktree
       - slot.cluster.SubmitJob
       - slot.cluster.StartJob
       - slot.cluster.EndJob
       - slot.cluster.WithdrawJob
+      - slot.cluster.MoveQueuedJob
       - slot.cluster.FallBackJob
 
   - name: slot.cluster.Session
@@ -428,16 +460,16 @@ errors:
     summary: The node is not Ready, so it takes no new placement and no new job.
     fields: []
   - name: slot.cluster.LeaseTooShort
-    summary: The node's deadline is less than the longest run limit (30 minutes) away (§ 3.2 rules 4 and 5).
-    fields: []
-  - name: slot.cluster.WorktreeAlreadyPlaced
-    summary: The worktree has a placement; a worktree is placed on at most one node.
+    summary: The node's deadline is less than the longest run limit (30 minutes) away (§ 3.2 rule 4).
     fields: []
   - name: slot.cluster.NotPlaced
     summary: No placement has that id.
     fields: []
-  - name: slot.cluster.WorktreePlacedElsewhere
-    summary: The worktree is placed on another node; its jobs are not spread across nodes.
+  - name: slot.cluster.NodeAlreadyWaitedOn
+    summary: The job waited on that node before; a job never moves back to a node it waited on, so two nodes do not hand it back and forth (#216).
+    fields: []
+  - name: slot.cluster.JobPinned
+    summary: The job's caller named its node (`SLOT_HOST`, or a `SLOT_NODE` of its own); a pinned job never moves (#216).
     fields: []
   - name: slot.cluster.TokensExceedNode
     summary: The job asks for more slots than the node has.
@@ -558,8 +590,6 @@ commands:
         type: Integer
       - name: disk_gib
         type: Integer
-      - name: max_worktrees
-        type: Integer
       - name: slot_version
         type: String
       - name: deadline
@@ -574,7 +604,7 @@ commands:
         type: Optional<Integer>
     outcomes:
       - name: invalid-capacity
-        when: {any: [cpus <= 0, slots <= 0, memory_gib <= 0, disk_gib <= 0, max_worktrees < 0]}
+        when: {any: [cpus <= 0, slots <= 0, memory_gib <= 0, disk_gib <= 0]}
         error: slot.cluster.InvalidCapacity
       - name: deadline-passed
         when: deadline <= now
@@ -593,7 +623,6 @@ commands:
           slots: input.slots
           memory_gib: input.memory_gib
           disk_gib: input.disk_gib
-          max_worktrees: input.max_worktrees
           slots_in_use: 0
           running_jobs: 0
           queued_jobs: 0
@@ -862,14 +891,12 @@ commands:
         payload:
           slot.cluster.RepositoryDisallowed: {repository: input.repository}
 
-  # LIMIT: § 3.2 rule 5 places a worktree only while the node holds fewer than its
-  # `max_worktrees`. A row-set count compares with a literal, not with a field of the named node,
-  # so the bound is not expressed here; the daemon enforces it and its tests name it.
   - name: slot.cluster.PlaceWorktree
     naming:
       wire: place-worktree
-      display: Place a worktree on a node
-      summary: The worktree's jobs run on this remote node from now on, for the node's life (§ 3.2).
+      display: Place a job of a tree on a node
+      summary: "The endpoint chooses a remote node for one job of a tree, by load with affinity to the node of the tree's newest build (SubmitJob), and holds a seat there for it (#216, #220). The tree's next job is placed again."
+    refs: ["pr:beyond10x/slot#216", "pr:beyond10x/slot#220"]
     input:
       - name: worktree_id
         type: slot.cluster.WorktreeId
@@ -877,6 +904,8 @@ commands:
         type: slot.cluster.RepositoryKey
       - name: node_id
         type: slot.cluster.NodeName
+      - name: why
+        type: Optional<String>
     outcomes:
       - name: no-node
         when_related: {via: input.node_id, exists: false}
@@ -893,9 +922,6 @@ commands:
       - name: lease-too-short
         when_related: {via: input.node_id, predicate: deadline < now + 30m}
         error: slot.cluster.LeaseTooShort
-      - name: already-placed
-        when_related: {entity: slot.cluster.Placement, where: worktree_id == input.worktree_id, exists: true}
-        error: slot.cluster.WorktreeAlreadyPlaced
       - name: placed
         creates: slot.cluster.Placement
         instance: placement_id
@@ -903,6 +929,7 @@ commands:
           node_id: input.node_id
           worktree_id: input.worktree_id
           repository: input.repository
+          why: input.why
         emits: [slot.cluster.WorktreePlaced]
         payload:
           slot.cluster.WorktreePlaced:
@@ -913,8 +940,8 @@ commands:
   - name: slot.cluster.UnplaceWorktree
     naming:
       wire: unplace-worktree
-      display: Unplace a worktree
-      summary: The worktree's next job runs on the local node, or is placed again.
+      display: Free a placement's seat
+      summary: "The node's answer shows the placed job, or the job already ended: the endpoint no longer counts the placement against the node's room (#216)."
     input:
       - name: placement_id
         type: Uuid
@@ -929,12 +956,40 @@ commands:
         payload:
           slot.cluster.WorktreeUnplaced: {placement_id: input.placement_id}
 
-  # Stickiness: a job of a placed worktree is queued only on the node of its placement.
+  # Per-job placement (#216): a new job goes to the routed node with room that has the most free
+  # share (free slots over slots), else to an overflow node with room (the default node, or a
+  # node whose spill is on), else it waits on the routed node with the shortest queue. A job
+  # whose caller named its node (`SLOT_HOST`, or a `SLOT_NODE` of its own) is pinned there.
+  #
+  # Tree affinity, the node the endpoint passes as node_id (#220; `placement.rs`, design § 3.2).
+  # A job's tree is its repository and working tree (`placement::tree_key`: the main working
+  # tree, a linked working tree by name, or the directory outside a checkout). A tree builds into
+  # a target directory of its own on each node, so the node that ran the tree's newest started
+  # job holds its warm build; the endpoint reads that node from the nodes' job records.
+  # - A new job goes to its tree's node while that node has room.
+  # - Without room there, it still waits there unless its expected wait there is longer than the
+  #   extra time of a cold build; then it goes where the rules without affinity send it (the
+  #   routed node with room and the most free share, else an overflow node with room).
+  # - Expected wait: (the jobs queued ahead of it + 1) x the node's median run / its slots, and
+  #   at least as long as the job already waited; a node without a run counts 60 s per run.
+  # - Extra time of a cold build: the median run of the tree's cold jobs less the median of its
+  #   warm ones; the repository's when the tree has no cold run; 300 s without any. A run is cold
+  #   when its node said its target directory held no build of an earlier job of the tree
+  #   (`seeded_from` other than `kept`), else when the tree's run before it was on another node.
+  # - A job queued on another node goes to its tree's node first when that node has room; one
+  #   queued on its tree's node leaves it only past the same threshold (MoveQueuedJob).
+  # - A job the endpoint hands to a node (spill) goes to its tree's node when that has room.
+  # The job records why (`placement`), and `slot status` shows a held job as `waiting: stays on
+  # <node>: holds the newest build of its tree: expected wait N s here, not more than the M s a
+  # cold build on <other> costs over a warm one`.
+  # LIMIT: the medians over the nodes' job records are not expressed as a guard; the endpoint
+  # computes them and `placement::tests` and `remote_sync::node_view::placement` name them.
   - name: slot.cluster.SubmitJob
     naming:
       wire: submit-job
       display: Submit a job
-      summary: The endpoint queues a job on the node it chose; a placed worktree's job goes to its placement's node.
+      summary: "The endpoint queues a job on the node it chose for that job (#216): the node of its tree's newest build while the rule above keeps it there (#220), else by load. A tree's jobs may run on several nodes."
+    refs: ["pr:beyond10x/slot#216", "pr:beyond10x/slot#220", "pr:beyond10x/slot#222"]
     input:
       - name: node_id
         type: slot.cluster.NodeName
@@ -944,6 +999,10 @@ commands:
         type: Integer
       - name: rerun_of
         type: Optional<slot.cluster.JobId>
+      - name: placement
+        type: Optional<String>
+      - name: sync_ignored
+        type: Optional<Boolean>
     outcomes:
       - name: bad-tokens
         when: tokens <= 0
@@ -957,12 +1016,6 @@ commands:
       - name: too-many-tokens
         when_related: {via: input.node_id, predicate: slots < input.tokens}
         error: slot.cluster.TokensExceedNode
-      - name: placed-elsewhere
-        when_related:
-          entity: slot.cluster.Placement
-          where: {all: [worktree_id == input.worktree_id, node_id != input.node_id]}
-          exists: true
-        error: slot.cluster.WorktreePlacedElsewhere
       - name: queued
         creates: slot.cluster.Job
         instance: job_id
@@ -972,6 +1025,8 @@ commands:
           tokens: input.tokens
           fell_back: false
           rerun_of: input.rerun_of
+          placement: input.placement
+          sync_ignored: input.sync_ignored
         emits: [slot.cluster.JobQueued]
         payload:
           slot.cluster.JobQueued:
@@ -1083,8 +1138,69 @@ commands:
         payload:
           slot.cluster.JobStateConflict: {state: {subject: state}}
 
+  # The move of a queued job between remote nodes (#216, #220). While its node has no room, the
+  # job's client asks the endpoint every second where it goes; on an answer it takes the job back
+  # from its node (the node gives it back only while it waits, under its server lock), syncs the
+  # tree to the new node and queues it there. The endpoint answers with its tree's node first
+  # when that has room, and leaves the tree's node only past the threshold of SubmitJob (#220).
+  # CLIENT-HELD: `waited_on` and `pinned` are the client's, sent with each ask: the nodes the job
+  # waited on (`client.rs`, `tried`, starting with the node it was queued on) and whether its
+  # caller named its node (`SLOT_PLACED` empty). The endpoint keeps no record of either; the
+  # refusals below read them from the input only.
+  - name: slot.cluster.MoveQueuedJob
+    naming:
+      wire: move-queued-job
+      display: Move a queued job to another node
+      summary: "A job queued on a remote node without room moves, before it starts, to a node with room it has not waited on (#216); to its tree's node first when that has room (#220). It never moves after it started, never back to a node it waited on, and never when pinned."
+    refs: ["pr:beyond10x/slot#216", "pr:beyond10x/slot#220"]
+    input:
+      - name: job_id
+        type: slot.cluster.JobId
+      - name: to_node_id
+        type: slot.cluster.NodeName
+      - name: waited_on
+        type: List<slot.cluster.NodeName>
+        summary: "Client-held: the nodes the job waited on, the one it is queued on first. The endpoint keeps no record of it."
+      - name: pinned
+        type: Boolean
+        summary: "Client-held: the job's caller named its node (`SLOT_HOST`, or a `SLOT_NODE` of its own)."
+      - name: why
+        type: Optional<String>
+        summary: "Why it moves (`placement::Why`), recorded as the job's `placement`."
+    outcomes:
+      - name: pinned
+        when: pinned == true
+        error: slot.cluster.JobPinned
+      - name: waited-there
+        when: {exists: {in: waited_on, as: w, that: w == to_node_id}}
+        error: slot.cluster.NodeAlreadyWaitedOn
+      - name: unknown
+        unknown_instance: true
+        error: slot.cluster.JobNotFound
+      - name: started
+        when_subject: {predicate: state != Queued}
+        error: slot.cluster.JobStateConflict
+        payload:
+          slot.cluster.JobStateConflict: {state: {subject: state}}
+      - name: no-node
+        when_related: {via: input.to_node_id, exists: false}
+        error: slot.cluster.NodeNotFound
+      - name: not-ready
+        when_related: {via: input.to_node_id, predicate: state != Ready}
+        error: slot.cluster.NodeNotReady
+      - name: moved
+        updates: slot.cluster.Job
+        instance: job_id
+        sets:
+          node_id: input.to_node_id
+          placement: input.why
+        emits: [slot.cluster.JobMoved]
+        payload:
+          slot.cluster.JobMoved: {job_id: input.job_id, node_id: input.to_node_id}
+
   # § 3.1 and § 3.5: a sync that fails, or a job that never starts on its remote node, is queued
-  # on the local node with its first enqueue time. The only move of a job between nodes.
+  # on the local node with its first enqueue time. The move between remote nodes is
+  # MoveQueuedJob (#216, #220).
   - name: slot.cluster.FallBackJob
     naming:
       wire: fall-back-job
@@ -1178,6 +1294,10 @@ events:
     fields:
       - {name: job_id, type: slot.cluster.JobId}
       - {name: how, type: slot.cluster.JobEnd}
+  - name: slot.cluster.JobMoved
+    fields:
+      - {name: job_id, type: slot.cluster.JobId}
+      - {name: node_id, type: slot.cluster.NodeName}
   - name: slot.cluster.JobFellBack
     fields:
       - {name: job_id, type: slot.cluster.JobId}
@@ -1213,7 +1333,6 @@ views:
       - {name: slots_in_use, type: Integer}
       - {name: memory_gib, type: Integer}
       - {name: disk_gib, type: Integer}
-      - {name: max_worktrees, type: Optional<Integer>}
       - {name: running_jobs, type: Integer}
       - {name: queued_jobs, type: Integer}
       - {name: slot_version, type: String}
@@ -1250,6 +1369,7 @@ views:
       - {name: node_id, type: slot.cluster.NodeName}
       - {name: worktree_id, type: slot.cluster.WorktreeId}
       - {name: repository, type: slot.cluster.RepositoryKey}
+      - {name: why, type: Optional<String>}
 
   - name: slot.cluster.PlacementsOnNode
     source: slot.cluster.Placement
@@ -1292,6 +1412,8 @@ views:
       - {name: remote_id, type: Optional<Integer>}
       - {name: view, type: Optional<slot.cluster.TreeView>}
       - {name: cache, type: Optional<slot.cluster.CacheCounts>}
+      - {name: placement, type: Optional<String>}
+      - {name: sync_ignored, type: Optional<Boolean>}
 
   # The node filter of the web UI's job views reads this view.
   - name: slot.cluster.JobsOnNode

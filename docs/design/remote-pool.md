@@ -215,7 +215,8 @@ The local daemon applies these in order; the first that matches decides.
    most 30): the job goes there.
 5. The worktree has no placement and a `ready` host holds fewer than its `max_worktrees` (a
    number per host in `hosts.json`; default half its vCPUs, an estimate to tune in phase 0): the
-   worktree is placed there.
+   worktree is placed there. Dropped (#228): the daemon places per job and never fills
+   `max_worktrees`, so the specification no longer declares this rule.
 6. Otherwise local.
 
 Rejected for phase 1: placing each job by the free slots of both sides, with short jobs kept
