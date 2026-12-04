@@ -25,6 +25,7 @@ components:
         - slot.cluster.StartJob
         - slot.cluster.EndJob
         - slot.cluster.WithdrawJob
+        - slot.cluster.MoveQueuedJob
         - slot.cluster.FallBackJob
         - slot.hostconfig.LoadHostConfig
         - slot.hostconfig.LoadProvider

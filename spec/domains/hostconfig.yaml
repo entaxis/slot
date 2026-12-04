@@ -115,7 +115,6 @@ types:
       - {name: memory_gib, type: Integer}
       - {name: disk_gib, type: Integer}
       - {name: hours, type: Integer}
-      - {name: max_worktrees, type: Integer}
 
   # A machine started by hand that already runs a slot daemon: the endpoint polls it every 5 s
   # with the `state` step of `slot shell` and shows it as a Remote node (§ 3.4). Its CPUs, slots,
@@ -216,7 +215,6 @@ entities:
       - {name: memory_gib, type: Integer}
       - {name: disk_gib, type: Integer}
       - {name: hours, type: Integer}
-      - {name: max_worktrees, type: Integer}
     relations:
       - name: launched_by
         kind: references
@@ -228,7 +226,6 @@ entities:
       - memory_gib > 0
       - disk_gib > 0
       - hours > 0
-      - max_worktrees > 0
     lifecycle:
       initial: Declared
       states:
@@ -383,10 +380,9 @@ commands:
       - {name: memory_gib, type: Integer}
       - {name: disk_gib, type: Integer}
       - {name: hours, type: Integer}
-      - {name: max_worktrees, type: Integer}
     outcomes:
       - name: size-not-positive
-        when: {any: [cpus <= 0, memory_gib <= 0, disk_gib <= 0, hours <= 0, max_worktrees <= 0]}
+        when: {any: [cpus <= 0, memory_gib <= 0, disk_gib <= 0, hours <= 0]}
         error: slot.hostconfig.SizeNotPositive
       - name: no-provider
         when_related: {via: input.provider, exists: false}
@@ -403,7 +399,6 @@ commands:
           memory_gib: input.memory_gib
           disk_gib: input.disk_gib
           hours: input.hours
-          max_worktrees: input.max_worktrees
         emits: [slot.hostconfig.NodeTemplateLoaded]
         payload:
           slot.hostconfig.NodeTemplateLoaded: {name: input.name, provider: input.provider}
@@ -500,5 +495,4 @@ views:
       - {name: memory_gib, type: Integer}
       - {name: disk_gib, type: Integer}
       - {name: hours, type: Integer}
-      - {name: max_worktrees, type: Integer}
       - {name: state, type: slot.hostconfig.NodeTemplate.State}
