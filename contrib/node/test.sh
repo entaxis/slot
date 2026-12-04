@@ -235,6 +235,8 @@ done
 # `ip` and the other tools of /usr/sbin: jobs find them as they do on the workstation.
 grep -q '^Environment=PATH=[^ ]*:/usr/bin:/usr/sbin:' "$R/etc/systemd/system/slot-node.service" && ok "slot-node.service PATH has /usr/sbin" || bad "slot-node.service PATH: $(grep PATH "$R/etc/systemd/system/slot-node.service")"
 grep -qx 'ExecStart=/var/lib/builder/.cargo/bin/sccache' "$R/etc/systemd/system/sccache-node.service" && ok "sccache-node runs the pinned sccache in the store's cargo bin" || bad "sccache ExecStart: $(grep ExecStart "$R/etc/systemd/system/sccache-node.service")"
+v=$(sed -n 's/^pub const MAX_FRAME: &str = "\([0-9]*\)";$/\1/p' "$here/../../crates/slot/src/view.rs")
+[ -n "$v" ] && grep -q "^Environment=.* SCCACHE_MAX_FRAME_LENGTH=$v\$" "$R/etc/systemd/system/sccache-node.service" && ok "sccache-node takes a cache entry of up to $v bytes in one message, the limit a job in the tree view needs (view.rs MAX_FRAME)" || bad "sccache frame limit: want $v: $(grep '^Environment=HOME' "$R/etc/systemd/system/sccache-node.service")"
 [ -e "$R/srv/slot/rootfs" ] && bad "the rootfs directory is made" || ok "no rootfs directory"
 [ -e "$R/etc/slot-node/copies" ] && bad "the copy list file is written" || ok "no copy list file"
 grep -q 'slot-toolchains.sh "" /srv/slot/rustup ' "$R/etc/systemd/system/slot-toolchains-manifest.service" && ok "the manifest runs with prefix \"\" and the store's rustup home" || bad "manifest unit: $(grep ExecStart "$R/etc/systemd/system/slot-toolchains-manifest.service")"

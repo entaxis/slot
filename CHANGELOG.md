@@ -9,6 +9,18 @@
   list or other output derived from git came out old and nothing failed. Such a job now does not
   start on the node: the client exits 3 with the reason, and a job the daemon handed to the
   node goes back to the daemon's queue, as after any other failed sync.
+- A second tree on a build node is served its large crates from the compile cache too (#221).
+  0.54.0's tree view gave every tree of a repository the same paths, and the small units hit,
+  but a crate whose cache entry is over 8 MiB was compiled again in every tree: a job in the view
+  stores each entry through the sccache server in one message, and the server took none over
+  8 MiB. The node's sccache server now starts with `SCCACHE_MAX_FRAME_LENGTH=1073741824` (the
+  node bundle restarts it once no job runs), and a job in the view gets the variable too.
+- A cargo job in the tree view has its own compile cache counts in its record: `cache` (`hits`,
+  `misses`, `not_cacheable`, `writes`, `errors`) and `view` (the two paths it saw). The job runs
+  under `slot __cache-count`, which passes its sccache clients' messages to the server unchanged
+  and adds up what each reports for its compile. `compile_server_cpu_s` stays 0 for such a job:
+  its compiles run in the job, in `cpu_s`. The cluster specification declares the view and the
+  counts (`slot.cluster.TreeView`, `slot.cluster.CacheCounts`).
 
 ## 0.54.0 — 2026-12-04
 

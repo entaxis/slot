@@ -197,6 +197,10 @@ pub struct Config {
     /// its tree and target directory at one path per repository. `None`
     /// runs them at their own paths.
     pub tree_view: Option<crate::view::TreeView>,
+    /// The slot binary, which runs `slot __cache-count` for a job in the
+    /// tree view: the job's record then has the compile cache's counts of
+    /// its own compiles (`crate::cache_count`). `None` counts nothing.
+    pub cache_counter: Option<PathBuf>,
     /// The host configuration file (`cluster.toml`) whose remote nodes the
     /// daemon polls; `None` polls none.
     pub cluster_file: Option<PathBuf>,
@@ -1983,6 +1987,11 @@ impl Server {
         self.cfg.state_dir.join(format!("phases-{id}.json"))
     }
 
+    /// Where `slot __cache-count` leaves the counts of job `id`.
+    fn cache_count_file(&self, id: i64) -> PathBuf {
+        self.cfg.state_dir.join(format!("cache-{id}.json"))
+    }
+
     /// Adds what a client measured after its remote job ended to the job's
     /// record: in the kept jobs and as an [`crate::phases::Amended`] line of
     /// the job log. Only an ended remote job whose record has no back time
@@ -2299,6 +2308,8 @@ impl Server {
                 promoted,
                 cache_env,
                 warnings: warnings.clone(),
+                view: None,
+                cache: None,
                 limit_s: None,
                 timed_out: false,
                 predicted_ms,
@@ -2774,22 +2785,31 @@ impl Server {
         // compile cache serves one tree what another compiled. Inside the
         // memory scope, like the sandbox.
         let mut view_rewrite = Vec::new();
+        let mut job_view = None;
         if let (Some(view), Some(ws)) = (&self.cfg.tree_view, &req.workspace)
             && tc.name() == "rust"
             && let Ok(tree) = self.tree(ws)
         {
             let target = self.job_target(ws);
+            let out = self.cache_count_file(id);
+            let _ = std::fs::remove_file(&out);
             let job = crate::view::Job {
                 repo: &req.repo,
                 tree: &tree,
                 target: &target,
                 cwd: &cwd,
                 client: &ws.client_root,
+                count: self
+                    .cfg
+                    .cache_counter
+                    .as_deref()
+                    .map(|exe| crate::view::Count { exe, out: &out }),
             };
             let w = view.wrap(&job, env, argv);
             argv = w.argv;
             env = w.env;
             view_rewrite = w.rewrite;
+            job_view = Some(w.view);
         }
         if let Some(mem) = &self.cfg.memory_max {
             let mut wrap: Vec<String> = [
@@ -2909,6 +2929,7 @@ impl Server {
                 l.req = None;
                 l.pumps = pumps;
                 l.rewrite = rewrite;
+                l.job.view = job_view;
                 seeded_from.clone_from(&l.job.seeded_from);
             }
             let _ = tx.send(Frame::Start {
@@ -3651,6 +3672,9 @@ impl Server {
                 );
             }
             live.job.cpu_s = live.job.compile_server_cpu_s + end.cpu.unwrap_or(0.0);
+            if live.job.view.is_some() {
+                live.job.cache = crate::cache_count::take(&self.cache_count_file(id));
+            }
             // A job handed to a node: what its client measured, and what
             // the job used there added to what its client used here.
             if !matches!(live.job.node.as_str(), "" | LOCAL_NODE) && !live.job.from_node {

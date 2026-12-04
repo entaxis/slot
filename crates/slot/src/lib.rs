@@ -9,6 +9,7 @@ pub mod admission;
 pub mod allow_origins;
 pub mod artifacts;
 pub mod build_version;
+pub mod cache_count;
 pub mod call;
 pub mod cancel;
 pub mod cargo_fetch;

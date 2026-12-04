@@ -97,6 +97,7 @@ fn config(root: &Path, tokens: usize) -> Config {
         handover: true,
         sandbox: None,
         tree_view: None,
+        cache_counter: None,
         cluster_file: None,
         same_path_roots: Vec::new(),
         devices: crate::devices::Devices::new(),
@@ -1221,6 +1222,7 @@ fn history_survives_restart() {
         handover: true,
         sandbox: None,
         tree_view: None,
+        cache_counter: None,
         cluster_file: None,
         same_path_roots: Vec::new(),
         devices: crate::devices::Devices::new(),
@@ -7198,26 +7200,63 @@ fn sccache_or_skip(test: &str) -> Option<PathBuf> {
 
 /// A crate whose library includes a file its build script writes to
 /// `OUT_DIR`: the two absolute paths sccache keys on, the tree's and the
-/// target directory's.
-fn out_dir_crate(dir: &Path) {
+/// target directory's. With `big` the library also holds 12 MiB its build
+/// script writes there, bytes that do not compress: its cache entry is
+/// larger than the 8 MiB an sccache server takes in one message by default.
+fn out_dir_crate(dir: &Path, big: bool) {
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::write(
         dir.join("Cargo.toml"),
         "[package]\nname = \"viewed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
     )
     .unwrap();
+    let blob = if big {
+        "    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;\n    \
+         let b: Vec<u8> = (0..12 << 20).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; \
+         (x >> 24) as u8 }).collect();\n    \
+         std::fs::write(format!(\"{o}/blob.bin\"), b).unwrap();\n"
+    } else {
+        ""
+    };
     std::fs::write(
         dir.join("build.rs"),
-        "fn main() {\n    let o = std::env::var(\"OUT_DIR\").unwrap();\n    \
-         std::fs::write(format!(\"{o}/gen.rs\"), \"pub const N: u64 = 7;\").unwrap();\n}\n",
+        format!(
+            "fn main() {{\n    let o = std::env::var(\"OUT_DIR\").unwrap();\n    \
+             std::fs::write(format!(\"{{o}}/gen.rs\"), \"pub const N: u64 = 7;\").unwrap();\n\
+             {blob}}}\n"
+        ),
     )
     .unwrap();
+    let include = if big {
+        "pub static BLOB: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/blob.bin\"));\n"
+    } else {
+        ""
+    };
     std::fs::write(
         dir.join("src/lib.rs"),
-        "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n\
-         pub fn dir() -> &'static str { env!(\"CARGO_MANIFEST_DIR\") }\n",
+        format!(
+            "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n\
+             pub fn dir() -> &'static str {{ env!(\"CARGO_MANIFEST_DIR\") }}\n{include}"
+        ),
     )
     .unwrap();
+}
+
+/// The slot binary of this build (`target/<profile>/slot`), which runs
+/// `slot __cache-count`, or `None` with the reason printed: the lib tests
+/// run in the test harness, and `cargo test --workspace` builds the binary
+/// before any test runs.
+fn slot_binary_or_skip(test: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().unwrap();
+    let found = exe
+        .parent()
+        .and_then(Path::parent)
+        .map(|d| d.join("slot"))
+        .filter(|p| p.is_file());
+    if found.is_none() {
+        eprintln!("{test}: skipped: no slot binary beside {}", exe.display());
+    }
+    found
 }
 
 /// Rust hits and misses of the sccache server at `port` since its last
@@ -7244,18 +7283,47 @@ fn rust_counts(sccache: &Path, env: &[(String, String)]) -> (u64, u64) {
     counts
 }
 
+/// How [`second_tree`] builds.
+#[derive(Clone, Copy)]
+struct SecondTree {
+    /// The daemon runs synced cargo jobs in a tree view.
+    view: bool,
+    /// The crate's cache entry is over 8 MiB ([`out_dir_crate`]).
+    big: bool,
+    /// The sccache server starts with the frame limit a node's server has
+    /// ([`crate::view::MAX_FRAME`]).
+    max_frame: bool,
+}
+
+/// What [`second_tree`] saw.
+struct Seen {
+    /// The server's Rust hits and misses of the second build.
+    server: (u64, u64),
+    /// The second job's own counts ([`Job::cache`]), when it was counted.
+    job: Option<crate::cache_count::CacheCounts>,
+    /// Both builds, for a failing assertion.
+    all: String,
+}
+
 /// Two trees of one repository with the same files, built one after the
 /// other as synced cargo jobs through a compile cache of their own (a
-/// private sccache server): the Rust hits and misses of the second build.
-fn second_tree_counts(test: &str, view: bool) -> Option<(u64, u64, String)> {
+/// private sccache server): what the second build got from the cache. In a
+/// view the jobs are counted by the slot binary, when there is one.
+fn second_tree(test: &str, how: SecondTree) -> Option<Seen> {
     let probe = tempfile::tempdir().unwrap();
     tree_view_or_skip(test, probe.path())?;
     let sccache = sccache_or_skip(test)?;
+    let counter = if how.view {
+        Some(slot_binary_or_skip(test)?)
+    } else {
+        None
+    };
     let f = start_cfg(1, |c| {
-        if view {
+        if how.view {
             let dir = c.ws_root.with_file_name("view");
             std::fs::create_dir_all(&dir).unwrap();
             c.tree_view = Some(crate::view::TreeView::find(dir).unwrap());
+            c.cache_counter = counter;
         }
     });
 
@@ -7272,17 +7340,22 @@ fn second_tree_counts(test: &str, view: bool) -> Option<(u64, u64, String)> {
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
     .collect();
-    let started = std::process::Command::new(&sccache)
+    let mut server = std::process::Command::new(&sccache);
+    server
         .arg("--start-server")
         .env_remove("SCCACHE_NO_DAEMON")
-        .envs(cache.iter().cloned())
-        .output()
-        .unwrap();
+        .env_remove(crate::view::MAX_FRAME_ENV)
+        .envs(cache.iter().cloned());
+    if how.max_frame {
+        server.env(crate::view::MAX_FRAME_ENV, crate::view::MAX_FRAME);
+    }
+    let started = server.output().unwrap();
     assert!(started.status.success(), "{started:?}");
     let _ = rust_counts(&sccache, &cache);
     let mut seen = Vec::new();
+    let mut jobs = Vec::new();
     for ws in ["a", "b"] {
-        out_dir_crate(&f.root.join("ws").join(ws));
+        out_dir_crate(&f.root.join("ws").join(ws), how.big);
         // A target directory of its own already: not seeded from the other
         // tree's, so the second build compiles or is served, unit by unit.
         std::fs::create_dir_all(f.root.join("cache/target").join(ws)).unwrap();
@@ -7312,17 +7385,22 @@ fn second_tree_counts(test: &str, view: bool) -> Option<(u64, u64, String)> {
         let r = run(&f, req);
         assert_eq!(r.code, 0, "{ws}: {r:?}");
         seen.push(rust_counts(&sccache, &cache));
+        let job = last_logged(&f);
+        assert_eq!(job.view.is_some(), how.view, "{ws}: {job:?}");
+        jobs.push(job.cache);
     }
     let _ = std::process::Command::new(&sccache)
         .arg("--stop-server")
         .envs(cache.iter().cloned())
         .output();
-    let (hits, misses) = seen[1];
-    Some((
-        hits,
-        misses,
-        format!("first build {:?}, second {:?}", seen[0], seen[1]),
-    ))
+    Some(Seen {
+        server: seen[1],
+        job: jobs[1],
+        all: format!(
+            "first build {:?} {:?}, second {:?} {:?}",
+            seen[0], jobs[0], seen[1], jobs[1]
+        ),
+    })
 }
 
 /// The cause of the second tree's compiles: at its own path, a tree misses
@@ -7330,21 +7408,78 @@ fn second_tree_counts(test: &str, view: bool) -> Option<(u64, u64, String)> {
 #[test]
 fn without_a_tree_view_a_second_tree_misses_the_compile_cache() {
     let test = "without_a_tree_view_a_second_tree_misses_the_compile_cache";
-    let Some((hits, misses, all)) = second_tree_counts(test, false) else {
+    let how = SecondTree {
+        view: false,
+        big: false,
+        max_frame: true,
+    };
+    let Some(s) = second_tree(test, how) else {
         return;
     };
-    assert_eq!(hits, 0, "{all}");
-    assert!(misses > 0, "{all}");
+    assert_eq!(s.server.0, 0, "{}", s.all);
+    assert!(s.server.1 > 0, "{}", s.all);
+    assert_eq!(s.job, None, "{}", s.all);
 }
 
 /// In a tree view the second tree's build is served from the compile cache:
 /// every Rust unit the first tree compiled is a hit, none is compiled again.
+/// The job's own counts say so too.
 #[test]
 fn in_a_tree_view_a_second_tree_is_served_from_the_compile_cache() {
     let test = "in_a_tree_view_a_second_tree_is_served_from_the_compile_cache";
-    let Some((hits, misses, all)) = second_tree_counts(test, true) else {
+    let how = SecondTree {
+        view: true,
+        big: false,
+        max_frame: true,
+    };
+    let Some(s) = second_tree(test, how) else {
         return;
     };
-    assert!(hits > 0, "{all}");
-    assert_eq!(misses, 0, "{all}");
+    assert!(s.server.0 > 0, "{}", s.all);
+    assert_eq!(s.server.1, 0, "{}", s.all);
+    let job = s.job.expect("counted");
+    assert_eq!(
+        (job.hits, job.misses, job.errors),
+        (s.server.0, 0, 0),
+        "{}",
+        s.all
+    );
+}
+
+/// The cause of a large crate's compile in every tree, in a tree view:
+/// sccache's server takes no message over 8 MiB by default, a client in the
+/// view stores each entry in one message, and the server refuses the large
+/// crate's. Its job's counts show the miss and the refused store.
+#[test]
+fn in_a_tree_view_a_server_without_a_frame_limit_stores_no_entry_over_8_mib() {
+    let test = "in_a_tree_view_a_server_without_a_frame_limit_stores_no_entry_over_8_mib";
+    let how = SecondTree {
+        view: true,
+        big: true,
+        max_frame: false,
+    };
+    let Some(s) = second_tree(test, how) else {
+        return;
+    };
+    let job = s.job.expect("counted");
+    assert!(job.misses >= 1, "{}", s.all);
+    assert!(job.errors >= 1, "{}", s.all);
+}
+
+/// With the frame limit a node's server has, the second tree is served the
+/// large crate too: no miss, no error.
+#[test]
+fn in_a_tree_view_a_second_tree_is_served_a_crate_over_8_mib() {
+    let test = "in_a_tree_view_a_second_tree_is_served_a_crate_over_8_mib";
+    let how = SecondTree {
+        view: true,
+        big: true,
+        max_frame: true,
+    };
+    let Some(s) = second_tree(test, how) else {
+        return;
+    };
+    let job = s.job.expect("counted");
+    assert!(job.hits >= 1, "{}", s.all);
+    assert_eq!((job.misses, job.errors), (0, 0), "{}", s.all);
 }

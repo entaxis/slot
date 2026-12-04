@@ -28,6 +28,12 @@ fn main() -> ExitCode {
         Cmd::Exec(args) => Ok(args
             .nofile
             .exec(&args.arg0, &args.command[0], &args.command[1..])),
+        Cmd::CacheCount(args) => Ok(slot::cache_count::run(
+            &args.listen,
+            &args.upstream,
+            &args.out,
+            &args.command,
+        )),
         Cmd::Run(args) if args.warm => {
             let mut s = Settings::from_env();
             s.warm = true;

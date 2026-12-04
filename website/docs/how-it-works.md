@@ -744,7 +744,10 @@ started the job, when the client runs inside a Claude Code session (`CLAUDE_CODE
 
 `compile_server_cpu_s` is CPU time spent for this job inside an sccache server, which runs outside
 the job's process tree. Every job's environment carries `SLOT_JOB=<id>`; sccache passes the
-caller's environment to its compiler processes, so the daemon can attribute them to the job.
+caller's environment to its compiler processes, so the daemon can attribute them to the job. A
+cargo job in a [tree view](remote-builds.md#one-path-for-every-tree-of-a-repository) compiles in
+its own processes: there it is 0, the compiles are in `cpu_s`, and the record's `view` and
+`cache` say where the job saw its tree and what the compile cache did for it.
 
 A rust job's record also has `cache_env`, the variables that decide what the compile cache can
 do, and `warnings` when they switch the cache off or name an sccache server of its own: see

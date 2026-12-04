@@ -28,6 +28,40 @@ ms: number,
  */
 text: string, };
 
+export type JobView = { 
+/**
+ * `<view>/src/<repository>`, where the job's tree was bound.
+ */
+source: string, 
+/**
+ * `<view>/target/<repository>`, where the tree's own target directory
+ * was bound.
+ */
+target: string, };
+
+export type CacheCounts = { 
+/**
+ * Compiles answered from the cache, every language.
+ */
+hits: number, 
+/**
+ * Compiles that ran after a miss, every language.
+ */
+misses: number, 
+/**
+ * Calls sccache cannot cache (its arguments say so, or the compile's
+ * result).
+ */
+not_cacheable: number, 
+/**
+ * Entries stored after a miss.
+ */
+writes: number, 
+/**
+ * Lookups and stores that failed or timed out.
+ */
+errors: number, };
+
 export type Job = { 
 /**
  * Job id, increasing.
@@ -148,6 +182,19 @@ cache_env?: { [key in string]?: string },
  * each (`crate::sccache::cache_warnings`); the job runs unchanged.
  */
 warnings?: Array<string>, 
+/**
+ * A cargo job its daemon ran in its tree view (`slot serve
+ * --tree-view`): where it saw its tree and its target directory.
+ * Absent for every other job.
+ */
+view?: JobView, 
+/**
+ * A job in a tree view: what the compile cache did for its compiles,
+ * summed from what its own sccache clients reported
+ * (`crate::cache_count`). Absent for every other job, and when the
+ * sccache server could not be reached as the job started.
+ */
+cache?: CacheCounts, 
 /**
  * Seconds the job may run from its start before the daemon ends it:
  * its own `--timeout`, else the daemon's limit (`crate::run_limit`).
