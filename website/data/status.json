@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
-  "asOf": "2026-12-03",
-  "source": "CHANGELOG.md 0.1.0 to 0.52.0 and docs/design.md sections 10 to 26",
+  "asOf": "2026-12-04",
+  "source": "CHANGELOG.md 0.1.0 to 0.53.0 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -371,7 +371,7 @@
       "area": "Remote",
       "label": "One registry of build nodes",
       "status": "shipped",
-      "detail": "cluster.toml lists every build node and the repositories each takes; slot nodes route names a job's node, status, the web view and slot usage show every node's jobs, and a node added to or removed from the file is picked up without a restart (0.41.0).",
+      "detail": "cluster.toml lists every build node and the repositories each takes; slot nodes route names a job's node, status, the web view and slot usage show every node's jobs, and a node added to or removed from the file is picked up without a restart (0.41.0). A repository may be listed under several nodes: the route places each job on the one with the most free share, and a queued job moves to a node with room before it starts (0.53.0).",
       "href": "/docs/remote-builds#one-registry-of-build-nodes"
     },
     {

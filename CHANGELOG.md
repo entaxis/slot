@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.53.0 — 2026-12-04
+
 - Two build nodes: a repository's jobs no longer queue on one node while the other is idle
   (#208). A job went to the one node its repository was routed to and waited there, held at
   that node's CPU mark or behind its full slots, while another node ran nothing; a repository
