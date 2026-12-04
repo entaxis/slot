@@ -28,8 +28,9 @@ lib=$HOME/.local/share/slot
 E=$HOME/.config/slot/remote-node.env
 H=$HOME/.config/slot/node-hold
 # Build nodes come from one registry: the daemon's cluster.toml (`slot nodes list`). A job goes to
-# the node `slot nodes route <dir>` names: the entry whose `repositories` lists the job's
-# repository, else `default_node`. There is no default here: a node that is not registered gets
+# the node `slot nodes route <dir>` names: of the entries whose `repositories` list the job's
+# repository (else `default_node`), the one the daemon finds with the most free share. There is
+# no default here: a node that is not registered gets
 # no job, the route fails and the job is refused (exit 3). Every node a job can reach is polled
 # by the daemon, so its jobs show in `slot status`, the web view and `slot usage`.
 #   ~/.config/slot/node-hold.<node>        holds the jobs of that node; node-hold holds every node.
@@ -40,7 +41,8 @@ H=$HOME/.config/slot/node-hold
 # The repository of a job is the name of the directory that holds its checkout's common git
 # directory, without a trailing .git (the `repo` of the job in `slot status`).
 # remote-node.env stays the switch: without it every job runs here. A node that is held, past its
-# end or has another toolchain holds or refuses its own jobs. They never go to another node.
+# end or has another toolchain holds or refuses its own jobs. A job the route placed (SLOT_PLACED)
+# may move, while it waits, to another node with room (the client does it, before the job starts).
 # The names of this part start with sw_: a variable the caller exported under the same name would
 # reach the job with this script's value.
 sw_route=

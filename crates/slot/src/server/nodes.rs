@@ -168,6 +168,8 @@ pub struct Remotes {
     file: Mutex<Option<(std::path::PathBuf, Option<std::time::SystemTime>)>>,
     /// Where the jobs the nodes ran are logged.
     log: Mutex<NodeLog>,
+    /// The file's `default_node`, for placement ([`super::spill`]).
+    pub(super) default_node: Mutex<Option<String>>,
 }
 
 impl Remotes {
@@ -175,18 +177,27 @@ impl Remotes {
     /// path or no file. A file that does not parse is reported and gives
     /// none.
     pub fn load(path: Option<&Path>, cluster: &str) -> Self {
-        let (confs, spill) = match path.map(crate::hostconfig::load_all) {
-            None => Default::default(),
-            Some(Ok(c)) => c,
+        let reg = match path.map(crate::hostconfig::load_registry) {
+            None => crate::hostconfig::Registry::default(),
+            Some(Ok(r)) => r,
             Some(Err(e)) => {
                 eprintln!("slot: cluster config: {e}");
-                Default::default()
+                crate::hostconfig::Registry::default()
             }
         };
-        let mut r = Self::new(confs, cluster);
-        r.spill = spill;
+        let mut r = Self::new(reg.nodes, cluster);
+        r.spill = reg.spill;
+        r.default_node = Mutex::new(reg.default_node);
         r.file = Mutex::new(path.map(|p| (p.to_path_buf(), modified(p))));
         r
+    }
+
+    /// The directory of the cluster file, where the hold files of the
+    /// nodes lie ([`crate::hostconfig::held`]); `None` without a file.
+    pub(super) fn file_dir(&self) -> Option<std::path::PathBuf> {
+        let g = self.file.lock().expect("file lock");
+        g.as_ref()
+            .and_then(|(p, _)| p.parent().map(Path::to_path_buf))
     }
 
     /// Reads the file again when it changed since the last read: takes each
@@ -204,8 +215,11 @@ impl Remotes {
             return;
         }
         *seen = now;
-        let confs = match crate::hostconfig::load_all(path) {
-            Ok((confs, _)) => confs,
+        let confs = match crate::hostconfig::load_registry(path) {
+            Ok(reg) => {
+                *self.default_node.lock().expect("default lock") = reg.default_node;
+                reg.nodes
+            }
             Err(e) => {
                 eprintln!("slot: cluster config: {e}");
                 return;
@@ -319,6 +333,7 @@ impl Remotes {
             spill: crate::hostconfig::SpillConf::default(),
             file: Mutex::new(None),
             log: Mutex::new(NodeLog::default()),
+            default_node: Mutex::new(None),
         }
     }
 
@@ -489,6 +504,18 @@ impl Remotes {
                     })
                     .cloned()
                     .collect();
+                // A job handed or placed here stops counting against the
+                // node's room once its answer shows a new job: the answer's
+                // free slots count it from then on.
+                let new = active
+                    .iter()
+                    .chain(&done)
+                    .filter(|j| !before.contains_key(&j.id))
+                    .count();
+                if e.seen && new > 0 {
+                    e.handed.sort_unstable();
+                    e.handed.drain(..new.min(e.handed.len()));
+                }
                 e.row = row;
                 e.misses = 0;
                 e.last_answer = took;
@@ -726,7 +753,73 @@ impl Server {
     pub fn state(&self) -> State {
         let mut st = self.local_state();
         self.remotes.merge_jobs(&mut st);
+        self.note_room_elsewhere(&mut st);
         st
+    }
+
+    /// Names, in `wait_reason`, why a job waits on a node while another node
+    /// that takes its repository has room: on the row of a direct client
+    /// here, whether that client moves it or its caller pinned the node; on
+    /// a node's own row that no client here shows, that no client here
+    /// moves it.
+    fn note_room_elsewhere(&self, st: &mut State) {
+        let movable: HashMap<i64, bool> = {
+            let g = self.inner.lock().expect("server lock");
+            g.tracked_clients
+                .iter()
+                .map(|(id, c)| (*id, c.movable))
+                .collect()
+        };
+        if movable.is_empty() && !st.active.iter().any(|j| j.from_node) {
+            return;
+        }
+        let shown: HashSet<(String, Vec<String>)> = st
+            .active
+            .iter()
+            .filter(|j| !j.from_node && movable.contains_key(&j.id))
+            .map(|j| (j.cwd.clone(), j.argv.clone()))
+            .collect();
+        let now = now_ms();
+        for j in st.active.iter_mut().filter(|j| j.state == JobState::Queued) {
+            let client = if j.from_node {
+                if shown.contains(&(j.cwd.clone(), j.argv.clone())) {
+                    continue;
+                }
+                None
+            } else if j.phase.starts_with("queued on") {
+                let Some(&m) = movable.get(&j.id) else {
+                    continue;
+                };
+                Some(m)
+            } else {
+                continue;
+            };
+            let Some(on) = self.remotes.node_of_host(&j.node) else {
+                continue;
+            };
+            let repo = (!j.repo.is_empty()).then_some(j.repo.as_str());
+            let Some(other) = self.remotes.room_elsewhere(repo, &on, now) else {
+                continue;
+            };
+            let why = match client {
+                Some(true) => {
+                    format!("{on} has no room; its client moves it to {other} at its next look")
+                }
+                Some(false) => format!(
+                    "pinned to {on} while {other} has room: its caller named the node \
+                     (SLOT_HOST or SLOT_NODE), or its client predates moving"
+                ),
+                None => format!(
+                    "{other} has room; no client on this host moves this job \
+                     (a nested job runs where its parent runs)"
+                ),
+            };
+            if j.wait_reason.is_empty() {
+                j.wait_reason = why;
+            } else {
+                j.wait_reason = format!("{}; {why}", j.wait_reason);
+            }
+        }
     }
 
     /// The `GET /api/nodes` answer: the local node, then each remote node.
@@ -855,6 +948,41 @@ mod tests {
         r.record("build-1", Ok(answer(vec![], vec![])), 40, "endpoint");
         assert_eq!(r.rows()[0].state, NodeState::Ready);
         assert_eq!(r.rows()[0].gone_reason, None);
+    }
+
+    /// A job handed or placed on a node holds a seat there only until the
+    /// node's answer shows a new job: from then on its free slots count it,
+    /// and a job that already ended leaves its seat free.
+    #[test]
+    fn a_handed_seat_is_freed_by_the_answer_that_shows_the_new_job() {
+        let r = remotes(FILE);
+        r.record(
+            "build-1",
+            Ok(answer(vec![], vec![job(5, JobState::Ok)])),
+            10,
+            "endpoint",
+        );
+        r.nodes.lock().unwrap()[0].handed = vec![100, 200];
+        r.record(
+            "build-1",
+            Ok(answer(
+                vec![],
+                vec![job(5, JobState::Ok), job(6, JobState::Ok)],
+            )),
+            20,
+            "endpoint",
+        );
+        assert_eq!(r.nodes.lock().unwrap()[0].handed, [200]);
+        r.record(
+            "build-1",
+            Ok(answer(
+                vec![],
+                vec![job(5, JobState::Ok), job(6, JobState::Ok)],
+            )),
+            30,
+            "endpoint",
+        );
+        assert_eq!(r.nodes.lock().unwrap()[0].handed, [200]);
     }
 
     /// A rule set on the endpoint reaches the queued jobs of its nodes: a

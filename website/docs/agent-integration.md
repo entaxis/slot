@@ -89,8 +89,11 @@ its helpers `tree-cd.sh`, `env-names.sh` and `refusal-log.sh` in `~/.local/share
 `task node-wrapper` installs all four from a checkout. Node mode is on while
 `~/.config/slot/remote-node.env` exists; without it every call goes to the real `slot` unchanged.
 
-- A job goes to the node `slot nodes route <dir>` names for its repository. There is no default
-  node: a repository the registry routes nowhere is refused with exit 3, and the job did not run.
+- A job goes to the node `slot nodes route <dir>` names for its repository: of the nodes that
+  take it, the one with the most free share. While it waits on a node without room it moves to
+  one with room before it starts ([placement](remote-builds.md#placement-over-several-nodes)).
+  There is no default node: a repository the registry routes nowhere is refused with exit 3,
+  and the job did not run.
 - `~/.config/slot/node-hold.<node>` holds the jobs of that node and `~/.config/slot/node-hold`
   those of every node: they wait (`slot: waiting for <node>: <reason>`, listed at the end of
   `slot status`) and never run here instead; a held node past its lease end refuses them with

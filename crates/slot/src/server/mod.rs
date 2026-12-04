@@ -279,6 +279,10 @@ fn apply_cpu_weight(weight: u16) -> String {
 /// the client's environment on, so the tag attributes that CPU to the job.
 pub const JOB_ENV: &str = "SLOT_JOB";
 
+/// The `cancel_reason` of a job its client took back before it started,
+/// to send it to another node ([`crate::proto::WITHDRAW`]).
+pub const WITHDRAWN: &str = "withdrawn: placed on another node";
+
 /// Process names of compile servers whose children are attributed by tag.
 pub const COMPILE_SERVERS: &[&str] = &["sccache"];
 
@@ -1704,13 +1708,35 @@ impl Server {
         let (gone_tx, gone_rx) = watch::channel(false);
         let gone_tx = Arc::new(gone_tx);
         let reader_gone = Arc::clone(&gone_tx);
+        let (tx, rx) = mpsc::unbounded_channel::<Frame>();
+        let reader_tx = tx.clone();
+        let s = Arc::clone(self);
         tokio::spawn(async move {
             let mut rd = rd;
             let mut sink = [0u8; 256];
-            while rd.read(&mut sink).await.unwrap_or(0) > 0 {}
+            // What the client writes after its request: a `withdraw` line
+            // takes its job back while it waits. Longer lines are cut.
+            let mut line = Vec::new();
+            loop {
+                let n = rd.read(&mut sink).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                for &b in &sink[..n] {
+                    if b != b'\n' {
+                        if line.len() < 64 {
+                            line.push(b);
+                        }
+                        continue;
+                    }
+                    if line.trim_ascii() == crate::proto::WITHDRAW.as_bytes() {
+                        s.withdraw(id, &reader_tx, &reader_gone);
+                    }
+                    line.clear();
+                }
+            }
             reader_gone.send_replace(true);
         });
-        let (tx, rx) = mpsc::unbounded_channel::<Frame>();
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
         let writer = tokio::spawn(client_writer(wr, rx, ctl_rx, pending));
         self.conns.lock().expect("conns lock").insert(
@@ -1729,6 +1755,29 @@ impl Server {
             gone_rx,
             writer,
         }
+    }
+
+    /// The client of connection `conn` wrote [`crate::proto::WITHDRAW`]:
+    /// its job leaves the queue when it waits and has not claimed its start,
+    /// with [`Frame::Withdrawn`] to the client before the job ends as
+    /// cancelled. Under the server lock, as a claim is: a job that claimed
+    /// its start runs, and the line does nothing.
+    fn withdraw(&self, conn: u64, tx: &mpsc::UnboundedSender<Frame>, gone: &watch::Sender<bool>) {
+        let mut g = self.inner.lock().expect("server lock");
+        if g.handing_over {
+            return;
+        }
+        let Some(l) = g.active.values_mut().find(|l| l.conn == Some(conn)) else {
+            return;
+        };
+        if l.job.state != JobState::Queued || l.started() {
+            return;
+        }
+        l.job.cancel_reason = WITHDRAWN.into();
+        let _ = tx.send(Frame::Withdrawn {
+            msg: format!("slot: job {} withdrawn before it started", l.job.id),
+        });
+        gone.send_replace(true);
     }
 
     /// Starts one pump thread per open pipe.
@@ -1791,6 +1840,19 @@ impl Server {
         if req.track.is_some() {
             drop(wr);
             return self.track(req, rd, cred.and_then(|c| c.pid()), uid).await;
+        }
+        if let Some(ask) = &req.place {
+            let placed = self.remotes.place(ask, now_ms());
+            let mut out = Vec::new();
+            for f in [Frame::Placed(placed), Frame::Exit { code: 0 }] {
+                if let Ok(b) = serde_json::to_vec(&f) {
+                    out.extend(b);
+                    out.push(b'\n');
+                }
+            }
+            let _ = wr.write_all(&out).await;
+            let _ = wr.shutdown().await;
+            return;
         }
         let short = match (req.cancel, req.amend) {
             (Some(id), _) => Some(self.cancel(id, uid).await),
@@ -2557,7 +2619,17 @@ impl Server {
                 // holding the unit once it claimed under this lock.
                 let device_held = !req.needs.is_empty()
                     && device_wait(&g.active, &self.cfg.devices, id, &req.needs).is_some();
-                if *self.upgrading.borrow() || g.handing_over || taken || cpu_held || device_held {
+                // A client that went away, or took its job back
+                // ([`Self::withdraw`]), under this lock: the job never
+                // starts.
+                let left = *gone.borrow();
+                if *self.upgrading.borrow()
+                    || g.handing_over
+                    || taken
+                    || cpu_held
+                    || device_held
+                    || left
+                {
                     if let Some(l) = g.active.get_mut(&id) {
                         l.waiter = None;
                     }

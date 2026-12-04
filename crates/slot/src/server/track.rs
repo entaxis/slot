@@ -43,6 +43,9 @@ pub(super) struct Client {
     pub pid: Option<i32>,
     /// Its user id; `None` when unknown.
     pub uid: Option<u32>,
+    /// It moves its job to another node with room while the job waits
+    /// ([`Track::movable`]).
+    pub movable: bool,
 }
 
 /// The row of a tracked job of `req` with id `id`, queued at `now`.
@@ -147,6 +150,10 @@ fn apply(j: &mut Job, holding: &mut Option<Holding>, u: &TrackUpdate, now: i64) 
     if !u.phase.is_empty() {
         j.phase = crate::server::spill::first_line(&u.phase);
     }
+    // The client moved its job to another build server.
+    if !u.host.is_empty() {
+        j.node = crate::server::spill::first_line(&u.host);
+    }
     j.read_bytes = u.read_bytes;
     false
 }
@@ -179,7 +186,14 @@ impl Server {
             g.next_id += 1;
             let id = g.next_id;
             g.tracked.insert(id, row(id, &req, &t, now_ms()));
-            g.tracked_clients.insert(id, Client { pid: peer, uid });
+            g.tracked_clients.insert(
+                id,
+                Client {
+                    pid: peer,
+                    uid,
+                    movable: t.movable,
+                },
+            );
             id
         };
         self.publish_tracked(id, t.job.is_some());
@@ -388,6 +402,7 @@ mod tests {
             argv: vec!["cargo".into(), "test".into()],
             host: "build-1".into(),
             job: None,
+            movable: false,
             phase: crate::track::SYNCING.into(),
         };
         let mut j = row(4, &req, &t, 100);
@@ -435,6 +450,7 @@ mod tests {
             argv: vec!["cargo".into(), "test".into()],
             host: "build-1".into(),
             job: None,
+            movable: false,
             phase: queued.clone(),
         };
         let mut j = row(4, &req, &t, 100);

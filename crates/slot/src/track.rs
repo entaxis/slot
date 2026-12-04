@@ -70,6 +70,19 @@ impl Tracker {
     /// at `socket`, with the phase [`SYNCING`]; `job` is the id of a job the
     /// daemon handed to a node, when this is its client.
     pub fn start(socket: &Path, req: &Request, cwd: &Path, host: &str, job: Option<i64>) -> Self {
+        Self::start_movable(socket, req, cwd, host, job, false)
+    }
+
+    /// [`Tracker::start`] of a job whose client moves it to another node
+    /// with room while it waits (`movable`, [`Track::movable`]).
+    pub fn start_movable(
+        socket: &Path,
+        req: &Request,
+        cwd: &Path,
+        host: &str,
+        job: Option<i64>,
+        movable: bool,
+    ) -> Self {
         let first = Request {
             argv: Vec::new(),
             cwd: cwd.to_string_lossy().into_owned(),
@@ -84,6 +97,7 @@ impl Tracker {
                 host: host.to_string(),
                 job,
                 phase: SYNCING.into(),
+                movable,
             }),
             ..Request::default()
         };
@@ -109,6 +123,15 @@ impl Tracker {
     pub fn phase(&self, phase: &str) {
         self.send(TrackUpdate {
             phase: phase.to_string(),
+            ..TrackUpdate::default()
+        });
+    }
+
+    /// The job moved to the build server `host`, where it is synced again.
+    pub fn moved(&self, host: &str) {
+        self.send(TrackUpdate {
+            phase: SYNCING.into(),
+            host: host.to_string(),
             ..TrackUpdate::default()
         });
     }
@@ -189,6 +212,12 @@ fn keep(conn: UnixStream, socket: &Path, mut first: Request, rx: &mpsc::Receiver
         }
         if let (Some(t), false) = (first.track.as_mut(), u.phase.is_empty()) {
             t.phase.clone_from(&u.phase);
+        }
+        if let (Some(t), false) = (first.track.as_mut(), u.host.is_empty()) {
+            t.host.clone_from(&u.host);
+        }
+        if u.phase == SYNCING {
+            syncing = true;
         }
         if u.started {
             // The rest of the job is its run there: a new row would show

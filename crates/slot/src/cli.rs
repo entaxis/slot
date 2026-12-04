@@ -965,14 +965,24 @@ pub enum NodesCmd {
     List(NodeListArgs),
     /// Print the node a job in DIR goes to, as shell assignments of
     /// `SLOT_NODE` (the entry's name), `SLOT_HOST`, `SLOT_SSH`,
-    /// `SLOT_REMOTE` and `SLOT_NODE_END` (the node's deadline, Unix
-    /// seconds; empty without one, so an earlier value is cleared) and an
-    /// `export` line of all five, for `eval "$(slot nodes route)"`.
+    /// `SLOT_REMOTE`, `SLOT_NODE_END` (the node's deadline, Unix seconds;
+    /// empty without one, so an earlier value is cleared) and
+    /// `SLOT_PLACED` (the node's name when the route placed the job, empty
+    /// for a pinned node) and an `export` line of all six, for
+    /// `eval "$(slot nodes route)"`.
     ///
-    /// The node is the entry whose `repositories` lists the repository of
-    /// DIR (the name `slot status` shows), else `default_node`. Reads only
-    /// the file: no daemon and no network. Exits 3 with one line naming
-    /// the file when no entry matches or the matched name has no entry.
+    /// The nodes of a repository are the entries whose `repositories` list
+    /// it (the name `slot status` shows), else `default_node`. The daemon
+    /// places the job on the one with the most free share by the nodes'
+    /// last answers; when none of them has room, on the default node or a
+    /// node without `spill = false` that has. A job marked placed moves to
+    /// another such node with room while it waits on one without. Without
+    /// an answer from the daemon the node is the first entry that lists the
+    /// repository, else `default_node`. A `SLOT_NODE` of the caller that
+    /// is not the node of an earlier route pins the job there: it is
+    /// printed as it is, not marked placed, and never moves. Exits 3 with
+    /// one line naming the file when no entry matches or the matched name
+    /// has no entry.
     Route(NodeRouteArgs),
     /// Register a node: write its `[remote.<name>]` entry. A repository
     /// listed under another node moves to this one. The rest of the file
@@ -1024,6 +1034,9 @@ pub struct NodeRouteArgs {
     /// The host configuration file.
     #[arg(long, env = "SLOT_CLUSTER_FILE", default_value_os_t = crate::hostconfig::default_path())]
     pub cluster_file: PathBuf,
+    /// The daemon's socket, asked where the job goes.
+    #[arg(long, env = "SLOT_SOCKET", default_value_os_t = paths::default_socket())]
+    pub socket: PathBuf,
 }
 
 /// `slot nodes add` arguments.
