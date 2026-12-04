@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.55.0 — 2026-12-04
+
 - A same-path node job no longer runs on a stale git directory (#226). When the sync of its git
   directory failed, or its wait for another sync of that directory (a first sync of a large
   `.git` under the upload cap) ran past `SLOT_SYNC_LIMIT`, the job printed `git directory … not

@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
   "asOf": "2026-12-04",
-  "source": "CHANGELOG.md 0.1.0 to 0.54.0 and docs/design.md sections 10 to 26",
+  "source": "CHANGELOG.md 0.1.0 to 0.55.0 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -399,7 +399,7 @@
       "area": "Remote",
       "label": "One path for every tree of a repository",
       "status": "shipped",
-      "detail": "slot serve --tree-view runs each cargo job of a synced tree with its tree and target directory at one fixed path per repository, so a second tree of a repository on a node is served from the compile cache; the build node's provisioning sets it (0.54.0).",
+      "detail": "slot serve --tree-view runs each cargo job of a synced tree with its tree and target directory at one fixed path per repository, so a second tree of a repository on a node is served from the compile cache; the build node's provisioning sets it (0.54.0). Crates whose cache entry is over 8 MiB are served too, and each such job records its own cache hits and misses (0.55.0).",
       "href": "/docs/remote-builds#one-path-for-every-tree-of-a-repository"
     },
     {
