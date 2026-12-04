@@ -165,3 +165,60 @@ fn a_nested_checkout_tells_the_trees_git_state_from_its_own() {
         "{err}"
     );
 }
+
+/// A same-path job whose git directory another sync on this machine still
+/// holds (a first sync of a large `.git` under the upload cap) never runs
+/// on the node's older copy of it (#226): when its wait for that sync ends
+/// first, the job does not start on the node and says why; a job the
+/// daemon handed there goes back to its queue. The test holds the git
+/// directory's sync lock, as the other sync would.
+#[test]
+fn a_job_does_not_run_on_a_git_directory_another_sync_still_holds() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (a, b) = repository(&root);
+    let run = root.join("run");
+    std::fs::create_dir(&run).unwrap();
+    let d = Daemon::start_with(&["--same-path-root".as_ref(), root.as_os_str()]);
+    let ssh = forced_ssh_with(
+        &root,
+        &d,
+        "",
+        &format!("--same-path-root {}", root.display()),
+    );
+    let run_env = [SAME_PATH, &[("XDG_RUNTIME_DIR", run.to_str().unwrap())]].concat();
+    let first = remote_call_env(&d, &ssh, &b, &["true"], &run_env);
+    let err = String::from_utf8_lossy(&first.stderr);
+    assert_eq!(first.status.code(), Some(0), "{err}");
+    let lock = std::fs::read_dir(&run)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.extension().is_some_and(|x| x == "lock")
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("slot-sync-git"))
+        })
+        .unwrap_or_else(|| panic!("no lock of the git directory's sync: {err}"));
+    let held = std::fs::File::options().write(true).open(&lock).unwrap();
+    held.lock().unwrap();
+
+    // The tree moves on while the other sync of its git directory runs.
+    std::fs::write(b.join("note.txt"), "one\n").unwrap();
+    git(&b, &["add", "note.txt"]);
+    git(&b, &["commit", "-qm", "note"]);
+    let env = [&run_env[..], &[("SLOT_SYNC_LIMIT", "3s")]].concat();
+    let out = remote_call_env(&d, &ssh, &b, &["sh", "-c", "echo ran"], &env);
+    let err = String::from_utf8_lossy(&out.stderr);
+    held.unlock().unwrap();
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "it ran: {err}");
+    let why = format!(
+        "git directory {} not synced: another sync",
+        a.join(".git").display()
+    );
+    assert!(err.contains(&why), "{err}");
+    assert!(err.contains("ran longer than 3 s"), "{err}");
+    assert!(err.contains("the job did not run"), "{err}");
+}

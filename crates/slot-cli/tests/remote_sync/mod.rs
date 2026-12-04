@@ -154,6 +154,9 @@ fn remote_command(
         // The host's upload slots are not a test's; a test may set its own.
         .env("SLOT_UPLOAD_SLOTS", "0")
         .env("SLOT_UPLOAD_BWLIMIT", "0")
+        // The sync bounds of a test; a test may set its own.
+        .env("SLOT_SYNC_STALL", "2s")
+        .env("SLOT_SYNC_LIMIT", "30s")
         .envs(env.iter().copied())
         .current_dir(cwd)
         .env("SLOT_HOST", "node")
@@ -161,8 +164,6 @@ fn remote_command(
         .env("SLOT_WSROOT", d.dir.path().join("state/ws"))
         .env("SLOT_REMOTE", SLOT)
         .env("SLOT_SOCKET", d.socket())
-        .env("SLOT_SYNC_STALL", "2s")
-        .env("SLOT_SYNC_LIMIT", "30s")
         .env_remove("SLOT_JOB")
         .stdin(Stdio::null());
     c

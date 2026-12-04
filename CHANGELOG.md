@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- A same-path node job no longer runs on a stale git directory (#226). When the sync of its git
+  directory failed, or its wait for another sync of that directory (a first sync of a large
+  `.git` under the upload cap) ran past `SLOT_SYNC_LIMIT`, the job printed `git directory … not
+  synced` and ran anyway, so git in it read the node's older refs: a build id, a `git ls-files`
+  list or other output derived from git came out old and nothing failed. Such a job now does not
+  start on the node: the client exits 3 with the reason, and a job the daemon handed to the
+  node goes back to the daemon's queue, as after any other failed sync.
+
 ## 0.54.0 — 2026-12-04
 
 - Placement keeps a tree on the node that holds its newest build (#218). Since 0.53.0 each new

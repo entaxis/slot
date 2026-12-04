@@ -137,8 +137,9 @@ combined with it).
 A same-path job runs as on a CI runner (`same_path.rs`). The tree sync keeps a linked worktree's
 `.git` file (`--exclude=/.git/`); the git directories (`--git-common-dir`, and `--git-dir` when
 outside it) follow in syncs of their own at their paths, `*.lock` excluded, one at a time per
-directory and host; a failed one is reported and the job runs on the directory the server held
-before, if any. A mirror's sync leaves `.git` out by a rule of the sender only
+directory and host. A failed one, a wait for another sync of the directory past the sync limit
+included, fails the job's start like a failed tree sync: git in the job would read the server's
+older copy (#226). A mirror's sync leaves `.git` out by a rule of the sender only
 (`--filter=-s /.git`), so `--delete` removes a `.git` the mirror holds. The tree's git state does
 not depend on either: the client sends `SLOT_GIT_HEAD`, `SLOT_GIT_DIRTY` and `SLOT_GIT_BRANCH` of
 its tree with every remote job (`git_state.rs`), and a server drops its own values of them. The
