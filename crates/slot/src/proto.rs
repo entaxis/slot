@@ -148,6 +148,18 @@ pub struct PlaceAsk {
     /// Nodes the job waited on before: never an answer.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tried: Vec<String>,
+    /// The job's checkout: with `repo`, its tree, whose newest build one
+    /// node holds ([`crate::placement::Affinity`]). A daemon that predates
+    /// it ignores it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<crate::types::Checkout>,
+    /// The job's directory: its tree outside a checkout.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cwd: String,
+    /// With `from`: how long the job has waited since its client started,
+    /// ms. A job expects to wait at least as long again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waited_ms: Option<u64>,
 }
 
 /// The node a job goes to ([`Frame::Placed`]); an empty `node` is none.
@@ -190,6 +202,10 @@ pub struct Track {
     /// with room while it waits; `false` for a node its caller pinned.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub movable: bool,
+    /// Why the route placed the job on its node (`SLOT_PLACED_WHY`); the
+    /// row's `placement`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub placement: String,
 }
 
 /// A line a tracking client sends after its [`Track`] request.
@@ -211,6 +227,16 @@ pub struct TrackUpdate {
     /// The job moved to the build server with this ssh host.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub host: String,
+    /// With `host`: why it moved there; the row's `placement`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub placement: String,
+    /// With `exit`: the CPU time the job used on its server, ms
+    /// ([`Frame::Used`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_ms: Option<u64>,
+    /// With `exit`: the job's peak resident memory there, bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_rss: Option<u64>,
 }
 
 /// What a client adds to the record of a remote job after it ended
@@ -431,6 +457,15 @@ pub enum Frame {
     },
     /// The answer to [`Request::place`].
     Placed(Placed),
+    /// What a job synced from another host used here, sent before its
+    /// [`Frame::Exit`]: its client adds it to the record of the job on its
+    /// own machine. A client that predates it skips the line.
+    Used {
+        /// CPU time of the job's tree plus compile-server work, ms.
+        cpu_ms: u64,
+        /// Highest sampled resident memory, bytes.
+        peak_rss: u64,
+    },
     /// The job left the queue on the client's [`WITHDRAW`] line before it
     /// started; the client sends it to another node.
     Withdrawn {

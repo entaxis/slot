@@ -88,6 +88,7 @@ fn row(id: i64, req: &Request, t: &Track, now: i64) -> Job {
         lent_s: 0.0,
         admission: crate::shares::Mode::Slots,
         local_reason: String::new(),
+        placement: crate::server::spill::first_line(&t.placement),
         node: t.host.clone(),
         from_node: false,
         sync_ms: None,
@@ -131,6 +132,13 @@ fn apply(j: &mut Job, holding: &mut Option<Holding>, u: &TrackUpdate, now: i64) 
             j.started_ms = now;
         }
         j.exit = code;
+        // What the job used on its server, as that server measured it.
+        if let Some(ms) = u.cpu_ms {
+            j.cpu_s = ms as f64 / 1000.0;
+        }
+        if let Some(rss) = u.peak_rss {
+            j.peak_rss = rss;
+        }
         j.state = if code == 0 {
             JobState::Ok
         } else {
@@ -153,6 +161,7 @@ fn apply(j: &mut Job, holding: &mut Option<Holding>, u: &TrackUpdate, now: i64) 
     // The client moved its job to another build server.
     if !u.host.is_empty() {
         j.node = crate::server::spill::first_line(&u.host);
+        j.placement = crate::server::spill::first_line(&u.placement);
     }
     j.read_bytes = u.read_bytes;
     false
@@ -402,7 +411,8 @@ mod tests {
             argv: vec!["cargo".into(), "test".into()],
             host: "build-1".into(),
             job: None,
-            movable: false,
+            movable: true,
+            placement: "holds the newest build of its tree".into(),
             phase: crate::track::SYNCING.into(),
         };
         let mut j = row(4, &req, &t, 100);
@@ -411,6 +421,7 @@ mod tests {
             (JobState::Queued, "syncing", true)
         );
         assert_eq!(j.node, "build-1");
+        assert_eq!(j.placement, "holds the newest build of its tree");
         let syncing = TrackUpdate {
             phase: crate::track::SYNCING.into(),
             read_bytes: Some(4096),
@@ -418,6 +429,20 @@ mod tests {
         };
         assert!(!apply(&mut j, &mut None, &syncing, 150));
         assert_eq!(j.read_bytes, Some(4096));
+        let moved = TrackUpdate {
+            phase: crate::track::SYNCING.into(),
+            host: "build-2".into(),
+            placement: "build-1 holds the newest build of its tree, but …".into(),
+            ..TrackUpdate::default()
+        };
+        assert!(!apply(&mut j, &mut None, &moved, 160));
+        assert_eq!(
+            (j.node.as_str(), j.placement.as_str()),
+            (
+                "build-2",
+                "build-1 holds the newest build of its tree, but …"
+            )
+        );
         let started = TrackUpdate {
             started: true,
             ..TrackUpdate::default()
@@ -429,10 +454,15 @@ mod tests {
         );
         let exit = TrackUpdate {
             exit: Some(101),
+            cpu_ms: Some(12_340),
+            peak_rss: Some(1 << 28),
             ..TrackUpdate::default()
         };
         assert!(apply(&mut j, &mut None, &exit, 300));
         assert_eq!((j.state, j.exit, j.ended_ms), (JobState::Failed, 101, 300));
+        // What the job used on its node, as the node measured it.
+        assert!((j.cpu_s - 12.34).abs() < 1e-9, "{}", j.cpu_s);
+        assert_eq!(j.peak_rss, 1 << 28);
     }
 
     /// A job whose node drains waits for it: its wait reason says so while
@@ -451,6 +481,7 @@ mod tests {
             host: "build-1".into(),
             job: None,
             movable: false,
+            placement: String::new(),
             phase: queued.clone(),
         };
         let mut j = row(4, &req, &t, 100);

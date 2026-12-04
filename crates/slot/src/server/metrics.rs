@@ -299,6 +299,7 @@ mod tests {
             wait_reason: String::new(),
             waits: Vec::new(),
             local_reason: String::new(),
+            placement: String::new(),
             target_dir: String::new(),
             priority: crate::types::Priority::Normal,
             promoted: false,

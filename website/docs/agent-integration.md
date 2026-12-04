@@ -90,8 +90,10 @@ its helpers `tree-cd.sh`, `env-names.sh` and `refusal-log.sh` in `~/.local/share
 `~/.config/slot/remote-node.env` exists; without it every call goes to the real `slot` unchanged.
 
 - A job goes to the node `slot nodes route <dir>` names for its repository: of the nodes that
-  take it, the one with the most free share. While it waits on a node without room it moves to
-  one with room before it starts ([placement](remote-builds.md#placement-over-several-nodes)).
+  take it, the one that holds the newest build of its tree, else the one with the most free
+  share. While it waits on a node without room it moves to one with room before it starts,
+  unless it waits on its tree's node and its expected wait there is shorter than a cold build
+  ([placement](remote-builds.md#placement-over-several-nodes)).
   There is no default node: a repository the registry routes nowhere is refused with exit 3,
   and the job did not run.
 - `~/.config/slot/node-hold.<node>` holds the jobs of that node and `~/.config/slot/node-hold`

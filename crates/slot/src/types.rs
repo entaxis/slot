@@ -213,6 +213,12 @@ pub struct Job {
     /// went to a node and without nodes.
     #[serde(default)]
     pub local_reason: String,
+    /// A job the route placed on a build node: why it went to that node,
+    /// as placement said (`crate::placement::Why`), such as `holds the
+    /// newest build of its tree`; after a move, why it moved. Empty for
+    /// any other job and from an older daemon or client.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub placement: String,
     /// Id of the node the job runs or ran on ([`Node::node_id`]): `local`
     /// for every job of a daemon without remote nodes. Empty in a job-log
     /// line written before nodes; the API shows such a job as `local`.

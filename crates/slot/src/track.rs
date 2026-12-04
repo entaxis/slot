@@ -70,18 +70,19 @@ impl Tracker {
     /// at `socket`, with the phase [`SYNCING`]; `job` is the id of a job the
     /// daemon handed to a node, when this is its client.
     pub fn start(socket: &Path, req: &Request, cwd: &Path, host: &str, job: Option<i64>) -> Self {
-        Self::start_movable(socket, req, cwd, host, job, false)
+        Self::start_movable(socket, req, cwd, host, job, None)
     }
 
     /// [`Tracker::start`] of a job whose client moves it to another node
-    /// with room while it waits (`movable`, [`Track::movable`]).
+    /// with room while it waits (`placed`, [`Track::movable`]), placed on
+    /// `host` for the reason `placed` names ([`Track::placement`]).
     pub fn start_movable(
         socket: &Path,
         req: &Request,
         cwd: &Path,
         host: &str,
         job: Option<i64>,
-        movable: bool,
+        placed: Option<&str>,
     ) -> Self {
         let first = Request {
             argv: Vec::new(),
@@ -97,7 +98,8 @@ impl Tracker {
                 host: host.to_string(),
                 job,
                 phase: SYNCING.into(),
-                movable,
+                movable: placed.is_some(),
+                placement: placed.unwrap_or_default().to_string(),
             }),
             ..Request::default()
         };
@@ -127,11 +129,13 @@ impl Tracker {
         });
     }
 
-    /// The job moved to the build server `host`, where it is synced again.
-    pub fn moved(&self, host: &str) {
+    /// The job moved to the build server `host`, for the reason `why`,
+    /// where it is synced again.
+    pub fn moved(&self, host: &str, why: &str) {
         self.send(TrackUpdate {
             phase: SYNCING.into(),
             host: host.to_string(),
+            placement: why.to_string(),
             ..TrackUpdate::default()
         });
     }
@@ -145,9 +149,18 @@ impl Tracker {
     }
 
     /// The job ended with `code`; the row ends.
-    pub fn ended(mut self, code: i32) {
+    pub fn ended(self, code: i32) {
+        self.ended_with(code, None);
+    }
+
+    /// The job ended with `code` after it used `used` on its server
+    /// (CPU ms and peak resident bytes, [`crate::proto::Frame::Used`]);
+    /// the row ends with them.
+    pub fn ended_with(mut self, code: i32, used: Option<(u64, u64)>) {
         self.send(TrackUpdate {
             exit: Some(code),
+            cpu_ms: used.map(|u| u.0),
+            peak_rss: used.map(|u| u.1),
             ..TrackUpdate::default()
         });
         self.stop();
@@ -215,6 +228,7 @@ fn keep(conn: UnixStream, socket: &Path, mut first: Request, rx: &mpsc::Receiver
         }
         if let (Some(t), false) = (first.track.as_mut(), u.host.is_empty()) {
             t.host.clone_from(&u.host);
+            t.placement.clone_from(&u.placement);
         }
         if u.phase == SYNCING {
             syncing = true;

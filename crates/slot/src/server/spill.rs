@@ -332,12 +332,22 @@ impl Server {
     }
 
     /// A node for job `id`, which needs the devices `needs`, when it is due
-    /// and one that has them has room.
+    /// and one that has them has room: the node of the newest build of the
+    /// job's tree when that one has room.
     pub(super) fn spill_pick(&self, id: i64, needs: &[String]) -> Option<Target> {
         if !self.spill_due(id) {
             return None;
         }
-        self.remotes.take(now_ms(), needs)
+        let tree = {
+            let g = self.inner.lock().expect("server lock");
+            g.active.get(&id).map(|l| crate::proto::PlaceAsk {
+                repo: (!l.job.repo.is_empty()).then(|| l.job.repo.clone()),
+                checkout: l.job.checkout.clone(),
+                cwd: l.job.cwd.clone(),
+                ..crate::proto::PlaceAsk::default()
+            })
+        };
+        self.remotes.take_for(now_ms(), needs, tree.as_ref())
     }
 
     /// Runs queued job `id` on node `t` as a remote-mode client of this
@@ -492,7 +502,22 @@ impl Remotes {
     /// Takes a place for one job that needs the devices `needs` on the node
     /// with the most room that has them, and counts it handed.
     pub fn take(&self, now: i64, needs: &[String]) -> Option<Target> {
+        self.take_for(now, needs, None)
+    }
+
+    /// [`Self::take`] for a job of the tree `tree` names (its repository,
+    /// checkout and directory): the node of the tree's newest build when
+    /// that one has room, else the one with the most room.
+    pub fn take_for(
+        &self,
+        now: i64,
+        needs: &[String],
+        tree: Option<&crate::proto::PlaceAsk>,
+    ) -> Option<Target> {
         let mut g = self.nodes.lock().expect("nodes lock");
+        let home = tree
+            .and_then(|t| tree_affinity(&runs(&g), t))
+            .map(|a| a.node);
         let best = g
             .iter_mut()
             .filter(|e| e.conf.table.spill != Some(false))
@@ -502,7 +527,7 @@ impl Remotes {
                 let n = room(&e.row, &e.handed, now);
                 (n > 0).then_some((n, e))
             })
-            .max_by_key(|(n, _)| *n)?
+            .max_by_key(|(n, e)| (home.as_deref() == Some(e.conf.name.as_str()), *n))?
             .1;
         let t = Target::of(&best.conf)?;
         best.handed.push(now);
@@ -520,17 +545,26 @@ impl Remotes {
     }
 
     /// Where a job of `ask.repo` goes now ([`crate::placement`]): for a new
-    /// job the node with the most free share, for one queued on
-    /// `ask.from` another node with room while that one has none, or none
+    /// job the node of its tree's newest build, else the node with the most
+    /// free share; for one queued on `ask.from` another node with room while
+    /// that one has none and the job's tree does not keep it there, or none
     /// (an empty `node`) while it stays. A node it goes to with room counts
     /// the job handed, so a burst of jobs does not all see the same room.
     pub fn place(&self, ask: &crate::proto::PlaceAsk, now: i64) -> crate::proto::Placed {
         let out = self.outside();
         let mut g = self.nodes.lock().expect("nodes lock");
-        let seats = seats(&mut g, &out, ask.repo.as_deref(), now);
+        let runs = runs(&g);
+        let aff = tree_affinity(&runs, ask);
+        let seats = seats(&mut g, &out, ask.repo.as_deref(), now, &runs);
         let pick = match ask.from.as_deref() {
-            None => crate::placement::for_new(&seats),
-            Some(from) => crate::placement::for_queued(&seats, from, &ask.tried),
+            None => crate::placement::for_new(&seats, aff.as_ref()),
+            Some(from) => crate::placement::for_queued(
+                &seats,
+                from,
+                &ask.tried,
+                aff.as_ref(),
+                ask.waited_ms.unwrap_or(0),
+            ),
         };
         let Some((seat, why)) = pick else {
             return crate::proto::Placed::default();
@@ -549,7 +583,7 @@ impl Remotes {
             host: t.host,
             ssh: t.ssh,
             slot_path: t.slot_path,
-            why: why.text().to_string(),
+            why: why.text(),
         }
     }
 
@@ -558,8 +592,36 @@ impl Remotes {
     pub fn room_elsewhere(&self, repo: Option<&str>, on: &str, now: i64) -> Option<String> {
         let out = self.outside();
         let mut g = self.nodes.lock().expect("nodes lock");
-        let seats = seats(&mut g, &out, repo, now);
-        crate::placement::for_queued(&seats, on, &[]).map(|(s, _)| s.name.clone())
+        let runs = runs(&g);
+        let seats = seats(&mut g, &out, repo, now, &runs);
+        crate::placement::for_queued(&seats, on, &[], None, 0).map(|(s, _)| s.name.clone())
+    }
+
+    /// For job `job`, queued on node `on` by a client that moves it: the
+    /// node it moves to at its client's next look, or why it stays on `on`
+    /// while another node has room (`on` holds the newest build of its
+    /// tree, [`crate::placement::stays`]); `None` when no other node has
+    /// room.
+    pub fn moves_or_stays(&self, job: &crate::types::Job, on: &str, now: i64) -> Option<Elsewhere> {
+        let out = self.outside();
+        let mut g = self.nodes.lock().expect("nodes lock");
+        let runs = runs(&g);
+        let ask = crate::proto::PlaceAsk {
+            repo: (!job.repo.is_empty()).then(|| job.repo.clone()),
+            checkout: job.checkout.clone(),
+            cwd: job.cwd.clone(),
+            ..crate::proto::PlaceAsk::default()
+        };
+        let aff = tree_affinity(&runs, &ask);
+        let seats = seats(&mut g, &out, ask.repo.as_deref(), now, &runs);
+        let tried = [on.to_string()];
+        let waited = u64::try_from(now - job.enqueued_ms).unwrap_or(0);
+        if let Some((s, _)) = crate::placement::for_queued(&seats, on, &tried, aff.as_ref(), waited)
+        {
+            return Some(Elsewhere::Moves(s.name.clone()));
+        }
+        crate::placement::stays(&seats, on, &tried, aff.as_ref(), waited)
+            .map(|w| Elsewhere::Stays(w.text()))
     }
 
     /// The name of the node whose ssh host is `host`, or whose name it is.
@@ -575,6 +637,42 @@ impl Remotes {
     }
 }
 
+/// A queued job's other node ([`Remotes::moves_or_stays`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Elsewhere {
+    /// Its client moves it to this node at its next look.
+    Moves(String),
+    /// It stays where it waits, for this reason.
+    Stays(String),
+}
+
+/// Every job the nodes ran or run, as their last answers show them.
+fn runs(g: &[super::nodes::Entry]) -> Vec<crate::placement::Run> {
+    g.iter()
+        .flat_map(|e| {
+            e.active
+                .iter()
+                .chain(&e.done)
+                .filter_map(|j| crate::placement::Run::of(j, &e.conf.name))
+        })
+        .collect()
+}
+
+/// The node of the newest build of the tree of a job `ask` names (its
+/// repository, checkout and directory), in `runs`; `None` without a
+/// repository or a tree, or when no job of the tree ran on a node.
+fn tree_affinity(
+    runs: &[crate::placement::Run],
+    ask: &crate::proto::PlaceAsk,
+) -> Option<crate::placement::Affinity> {
+    let repo = ask.repo.as_deref().filter(|r| !r.is_empty())?;
+    if ask.checkout.is_none() && ask.cwd.is_empty() {
+        return None;
+    }
+    let tree = crate::placement::tree_key(ask.checkout.as_ref(), &ask.cwd);
+    crate::placement::affinity(runs, repo, &tree)
+}
+
 /// What placement reads from outside the nodes lock ([`Remotes::outside`]).
 struct Outside {
     /// The directory of the cluster file, where the hold files lie.
@@ -584,10 +682,16 @@ struct Outside {
 }
 
 /// The candidates of repository `repo` as their last answers show them at
-/// `now` ([`crate::placement::Seat`]), routed ones first; a node is open
-/// while Ready, before its deadline, reachable and not held by a hold file
-/// beside the cluster file.
-fn seats(g: &mut [super::nodes::Entry], out: &Outside, repo: Option<&str>, now: i64) -> Vec<Seat> {
+/// `now` ([`crate::placement::Seat`]), routed ones first, each with the
+/// median run of its jobs in `runs`; a node is open while Ready, before its
+/// deadline, reachable and not held by a hold file beside the cluster file.
+fn seats(
+    g: &mut [super::nodes::Entry],
+    out: &Outside,
+    repo: Option<&str>,
+    now: i64,
+    runs: &[crate::placement::Run],
+) -> Vec<Seat> {
     let reg = crate::hostconfig::Registry {
         nodes: g.iter().map(|e| e.conf.clone()).collect(),
         spill: crate::hostconfig::SpillConf::default(),
@@ -621,6 +725,8 @@ fn seats(g: &mut [super::nodes::Entry], out: &Outside, repo: Option<&str>, now: 
                 },
                 slots: e.row.slots,
                 load: e.row.slots_in_use.saturating_add(e.row.queued_jobs),
+                queued: e.row.queued_jobs,
+                run_ms: crate::placement::median_run_ms(runs, &n.name),
             });
         }
     }
@@ -859,6 +965,7 @@ mod tests {
             repo: Some("r".into()),
             from: from.map(str::to_string),
             tried: from.map(str::to_string).into_iter().collect(),
+            ..crate::proto::PlaceAsk::default()
         };
         let new = r.place(&ask(None), 1_000);
         assert_eq!(new.node, "b", "{new:?}");
@@ -883,6 +990,114 @@ mod tests {
             "b"
         );
         assert_eq!(r.node_of_host("b").as_deref(), Some("b"));
+    }
+
+    /// A record of a node's job of tree `wt` of repository `r` that ran
+    /// from `started_ms` to `ended_ms`.
+    fn ran(started_ms: i64, ended_ms: i64) -> crate::types::Job {
+        serde_json::from_value(serde_json::json!({
+            "id": 7, "argv": ["cargo", "test"], "cwd": "/w/wt", "repo": "r",
+            "checkout": {"kind": "worktree", "name": "wt"},
+            "toolchain": "rust", "remote": true, "tokens": 1, "state": "ok",
+            "enqueued_ms": started_ms, "started_ms": started_ms, "ended_ms": ended_ms,
+            "exit": 0, "cpu_s": 1.0, "compile_server_cpu_s": 0.0, "peak_rss": 0
+        }))
+        .unwrap()
+    }
+
+    /// Two nodes take repository `r`, and tree `wt` last built on B. A new
+    /// job of the tree goes to B although A has more free share; with B
+    /// full it still goes to B while B's expected wait is short, and a job
+    /// queued there stays and says why; once B's wait passes the extra time
+    /// of a cold build (300 s without cold runs), it goes to A.
+    #[test]
+    fn a_job_goes_to_the_node_that_holds_its_trees_newest_build() {
+        let file = "[remote.a]\nssh = \"ssh a\"\nrepositories = [\"r\"]\n\
+            [remote.b]\nssh = \"ssh b\"\nrepositories = [\"r\"]\n";
+        let (nodes, _) = crate::hostconfig::parse_all(file).unwrap();
+        let r = Remotes::new(nodes, "endpoint");
+        ready(&r, 0, 32, 0);
+        ready(&r, 1, 4, 0);
+        r.nodes.lock().unwrap()[1].done = vec![ran(10, 2_010)];
+        let ask = crate::proto::PlaceAsk {
+            repo: Some("r".into()),
+            checkout: Some(crate::types::Checkout::Worktree { name: "wt".into() }),
+            cwd: "/w/wt".into(),
+            ..crate::proto::PlaceAsk::default()
+        };
+        let new = r.place(&ask, 1_000);
+        assert_eq!(new.node, "b", "{new:?}");
+        assert!(new.why.contains("newest build"), "{new:?}");
+        let other = crate::proto::PlaceAsk {
+            checkout: Some(crate::types::Checkout::Worktree { name: "x".into() }),
+            ..ask.clone()
+        };
+        assert_eq!(
+            r.place(&other, 1_000).node,
+            "a",
+            "another tree: the most free share"
+        );
+
+        // B is full: one run of 2 s over 4 slots, 0.5 s of wait.
+        let later = 1_000 + HANDED_MS;
+        ready(&r, 1, 4, 4);
+        let full = r.place(&ask, later);
+        assert_eq!(full.node, "b", "{full:?}");
+        assert!(full.why.contains("expected wait 1 s"), "{full:?}");
+        let mut queued = ran(0, 0);
+        queued.state = crate::types::JobState::Queued;
+        queued.started_ms = 0;
+        queued.enqueued_ms = later - 10_000;
+        match r.moves_or_stays(&queued, "b", later) {
+            Some(Elsewhere::Stays(why)) => assert!(why.contains("newest build"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        let from_b = crate::proto::PlaceAsk {
+            from: Some("b".into()),
+            tried: vec!["b".into()],
+            waited_ms: Some(10_000),
+            ..ask.clone()
+        };
+        assert_eq!(r.place(&from_b, later).node, "", "it stays on b");
+
+        // 999 queued on B: 1,000 runs of 2 s over 4 slots is 500 s.
+        r.nodes.lock().unwrap()[1].row.queued_jobs = 999;
+        let moved = r.place(&ask, later);
+        assert_eq!(moved.node, "a", "{moved:?}");
+        assert!(
+            moved.why.starts_with("b holds the newest build"),
+            "{moved:?}"
+        );
+        assert_eq!(r.place(&from_b, later).node, "a", "it moves past 300 s");
+        assert_eq!(
+            r.moves_or_stays(&queued, "b", later),
+            Some(Elsewhere::Moves("a".into()))
+        );
+    }
+
+    /// A job this machine hands to a node goes to its tree's node when that
+    /// one has room, also when another has more.
+    #[test]
+    fn a_handed_job_goes_to_its_trees_node_when_that_has_room() {
+        let file = "[remote.a]\nssh = \"ssh a\"\n[remote.b]\nssh = \"ssh b\"\n";
+        let (nodes, _) = crate::hostconfig::parse_all(file).unwrap();
+        let r = Remotes::new(nodes, "endpoint");
+        ready(&r, 0, 32, 0);
+        ready(&r, 1, 4, 3);
+        r.nodes.lock().unwrap()[1].done = vec![ran(10, 2_010)];
+        let tree = crate::proto::PlaceAsk {
+            repo: Some("r".into()),
+            checkout: Some(crate::types::Checkout::Worktree { name: "wt".into() }),
+            cwd: "/w/wt".into(),
+            ..crate::proto::PlaceAsk::default()
+        };
+        assert_eq!(r.take_for(1_000, &[], Some(&tree)).unwrap().name, "b");
+        assert_eq!(
+            r.take_for(1_000, &[], Some(&tree)).unwrap().name,
+            "a",
+            "b's one free slot is taken"
+        );
+        assert_eq!(r.take(1_000, &[]).unwrap().name, "a");
     }
 
     /// A node held by a hold file beside the cluster file, past its

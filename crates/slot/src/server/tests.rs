@@ -135,7 +135,7 @@ fn collect(c: UnixStream) -> Res {
             Frame::Info { msg } | Frame::Fallback { msg } | Frame::Withdrawn { msg } => {
                 r.info += &msg;
             }
-            Frame::Placed(_) => {}
+            Frame::Placed(_) | Frame::Used { .. } => {}
             Frame::Start { .. } => r.started = true,
             Frame::Exit { code } => {
                 r.code = code;
@@ -2075,7 +2075,8 @@ fn a_rust_job_logs_its_cache_environment_and_is_warned_when_the_cache_is_off() {
             | Frame::Err { .. }
             | Frame::Fallback { .. }
             | Frame::Withdrawn { .. }
-            | Frame::Placed(_) => {}
+            | Frame::Placed(_)
+            | Frame::Used { .. } => {}
             Frame::Out { b } => {
                 assert!(!before_start.is_empty(), "output before the warnings");
                 out += &b;
@@ -6708,7 +6709,7 @@ fn run_seeded(f: &Fixture, req: Request) -> (Res, Option<String>) {
             Frame::Info { msg } | Frame::Fallback { msg } | Frame::Withdrawn { msg } => {
                 r.info += &msg;
             }
-            Frame::Placed(_) => {}
+            Frame::Placed(_) | Frame::Used { .. } => {}
             Frame::Start { seeded_from, .. } => {
                 r.started = true;
                 seeded = seeded_from;

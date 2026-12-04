@@ -2282,6 +2282,7 @@ impl Server {
                 wait_reason: String::new(),
                 waits,
                 local_reason,
+                placement: String::new(),
                 target_dir: target_dir
                     .as_ref()
                     .map(|t| t.to_string_lossy().into_owned())
@@ -3610,7 +3611,9 @@ impl Server {
                     live.job.ended_ms,
                 );
             }
-            // A job handed to a node: what its client measured.
+            live.job.cpu_s = live.job.compile_server_cpu_s + end.cpu.unwrap_or(0.0);
+            // A job handed to a node: what its client measured, and what
+            // the job used there added to what its client used here.
             if !matches!(live.job.node.as_str(), "" | LOCAL_NODE) && !live.job.from_node {
                 let path = self.phases_file(id);
                 if let Some(r) = crate::phases::Report::read(&path) {
@@ -3618,7 +3621,6 @@ impl Server {
                 }
                 let _ = std::fs::remove_file(&path);
             }
-            live.job.cpu_s = live.job.compile_server_cpu_s + end.cpu.unwrap_or(0.0);
             let ran_ms = live.job.ended_ms - live.job.started_ms;
             if live.job.share.is_some() && live.job.started_ms > 0 && ran_ms > 0 {
                 live.job.share_used = Some(round2(live.job.cpu_s * 1000.0 / ran_ms as f64));
@@ -3675,6 +3677,14 @@ impl Server {
             });
             if let Some(msg) = msg {
                 let _ = tx.send(Frame::Info { msg });
+            }
+            // A job synced from another host: its client records there
+            // what it used here.
+            if job.remote {
+                let _ = tx.send(Frame::Used {
+                    cpu_ms: (job.cpu_s * 1000.0).round() as u64,
+                    peak_rss: job.peak_rss,
+                });
             }
             let _ = tx.send(Frame::Exit {
                 code: end.client_code,

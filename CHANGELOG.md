@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Placement keeps a tree on the node that holds its newest build (#218). Since 0.53.0 each new
+  job went to the node with the most free share and a queued job moved to any node with room,
+  so the jobs of one tree alternated between two nodes and, because the target directory is
+  per tree per node, built in a stale or empty target on each switch: a library build of 137 to
+  251 s against 0.2 s warm. The daemon now reads from the nodes' job records which node ran the
+  tree's (repository and working tree) newest job, and a new job goes there while it has room.
+  Without room it waits there unless its expected wait (the jobs queued ahead and itself, each a
+  median run of that node over its slots, at least as long as it already waited) is longer than
+  what a cold build costs over a warm one: the median of the tree's cold runs less the median
+  of its warm ones, the repository's without a cold run of the tree, 300 s without any. A job
+  queued on another node goes to its tree's node first when that has room. 0.53.0's rules
+  still hold: a queued job moves before it starts, never after, never back; a pinned job never
+  moves. A job a node takes from this machine's queue goes to its tree's node when that has
+  room. `slot status` says why a job stays (`waiting: stays on <node>: holds the newest build
+  of its tree: expected wait …`) and why a placed job went where it runs (`placed on <node>:
+  …`, from the route's new `SLOT_PLACED_WHY`, or the reason of its move).
+- A job that ran on a node has the CPU seconds and peak memory the node measured in this
+  machine's record (#218); it showed `cpu_s` 0. The node sends them in a `used` frame before
+  the exit; a job this machine handed to a node adds them to its client's own.
+
 ## 0.53.0 — 2026-12-04
 
 - Two build nodes: a repository's jobs no longer queue on one node while the other is idle

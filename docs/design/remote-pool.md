@@ -225,6 +225,14 @@ run time (`admission.rs:131-136`) comes from runs against a warm target director
 other side does not have. The cost: a placed worktree queues on the host even while the
 workstation idles. Phase 3 may move a worktree by measured load.
 
+Between build nodes the same reason holds. Placement by free share alone (#216) sent the jobs
+of one tree to two nodes in turn: over 2 hours one repository ran 209 jobs on one node and 70 on
+the other, single trees split 18/12 and 27/5, and a switch costs a library build of 137 to
+251 s against 0.2 s warm (#218). So a job goes to the node of its tree's newest job, read from
+the nodes' job records, and leaves it only when its expected wait there is longer than the
+extra time of a cold build, measured from the same records (`placement.rs`; the rule in
+`website/docs/remote-builds.md` § Placement over several nodes).
+
 ### 3.3 Slots per host
 
 A jobserver FIFO cannot span machines, so each host keeps its own `slot serve` and its own pool,

@@ -151,6 +151,14 @@ pub struct Report {
     /// The record's `seeded_from`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seeded_from: Option<String>,
+    /// CPU time the job used on the node, ms: added to the record's
+    /// `cpu_s`, which holds its client's here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_ms: Option<u64>,
+    /// The job's peak resident memory on the node, bytes: the record's
+    /// `peak_rss` when higher than its client's here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_rss: Option<u64>,
 }
 
 impl Report {
@@ -184,6 +192,12 @@ impl Report {
         }
         if self.seeded_from.is_some() {
             job.seeded_from.clone_from(&self.seeded_from);
+        }
+        if let Some(ms) = self.cpu_ms {
+            job.cpu_s += ms as f64 / 1000.0;
+        }
+        if let Some(rss) = self.peak_rss {
+            job.peak_rss = job.peak_rss.max(rss);
         }
     }
 }
@@ -308,6 +322,8 @@ mod tests {
             back_ms: Some(300),
             node_target_dir: Some("/srv/acct/target".into()),
             seeded_from: Some(SEED_KEPT.into()),
+            cpu_ms: Some(2_500),
+            peak_rss: Some(1 << 30),
         };
         r.write(&path).unwrap();
         let read = Report::read(&path).unwrap();
@@ -320,6 +336,9 @@ mod tests {
         assert_eq!(job.node_target_dir.as_deref(), Some("/srv/acct/target"));
         assert_eq!(job.seeded_from.as_deref(), Some("kept"));
         assert_eq!(job.extra_trees, ["/srv/acct/specs"]);
+        // What the job used on the node, added to its client's here.
+        assert!((job.cpu_s - 2.5).abs() < 1e-9, "{}", job.cpu_s);
+        assert_eq!(job.peak_rss, 1 << 30);
 
         let a: Amended = serde_json::from_str(r#"{"amend":4,"back_ms":900}"#).unwrap();
         assert_eq!(
