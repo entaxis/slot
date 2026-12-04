@@ -40,6 +40,18 @@
   skill now say so, and that a nested checkout git ignores reaches the node with its `.git` but
   without its cargo build directory. A test in `slot-docs` holds the design to the wrapper's
   default.
+- A second tree of a repository on a build node is served from the compile cache (#221). sccache
+  keys a Rust compile on the working directory and on `CARGO_MANIFEST_DIR`, `CARGO_TARGET_DIR`
+  and `OUT_DIR`, so two trees of one commit at two paths shared no entry: on a node, the second
+  tree's `cargo build -p b10x-slot-cli` had 99 Rust misses and no hit (25.8 s). sccache's base
+  directories apply to C and C++ only, and `--remap-path-prefix` names the tree in the hashed
+  command line; neither changed the key. New `slot serve --tree-view <dir>`: each cargo job of a
+  synced tree runs in a mount namespace of its own (bubblewrap) with its tree at
+  `<dir>/src/<repository>` and its target directory at `<dir>/target/<repository>`, with
+  `SCCACHE_CLIENT_SIDE=1`; the output names the real paths. Each job sees only its own tree
+  there. The second tree then had 98 hits and no miss (15.7 s; compiling the binary crate and
+  linking alone take 12.3 s). The node's provisioning sets `--tree-view /srv/slot/view`. Jobs
+  that are not cargo run at their own paths as before.
 
 ## 0.53.0 — 2026-12-04
 

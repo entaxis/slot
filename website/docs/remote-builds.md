@@ -509,6 +509,41 @@ next to a record `<workspace-id>.json` of its repository, last use and size.
   and what the last pass deleted. `--cache-budget 0` and `--cache-idle off` (the defaults) leave
   only the disk floor; the build node's provisioning sets 300 GB and `24h`.
 
+## One path for every tree of a repository
+
+sccache keys a Rust compile on its working directory, on every `CARGO_*` variable
+(`CARGO_MANIFEST_DIR` names the tree, `CARGO_TARGET_DIR` the target directory) and on every
+variable rustc records, such as `OUT_DIR`. A second tree of a repository at another path
+therefore compiles again what the first compiled, on the same node with the same cache.
+sccache's `SCCACHE_BASEDIRS` applies to C and C++ only, and `--remap-path-prefix` names the tree
+in the command line, which is part of the key as well.
+
+`slot serve --tree-view <dir>` runs every cargo job of a synced tree in a mount namespace of its
+own (bubblewrap, as the daemon's user). There the job's tree is at `<dir>/src/<repository>`
+and its target directory at `<dir>/target/<repository>`, whatever their paths on the host, so
+every tree of a repository builds at the same two paths and is served what another tree
+compiled. Each tree keeps its own files and target directory. `<dir>` is a tmpfs in that
+namespace alone: two jobs of one repository that run at once each see their own tree there.
+
+- The job's sccache clients compile themselves (`SCCACHE_CLIENT_SIDE=1`) and use the cache
+  server, which runs outside the namespace, only as the store. That costs about 0.1 s for each
+  rustc call through the cache.
+- The job's output names the real paths: the client's tree and the target directory on the
+  node.
+- A job whose command is not cargo (`slot task check`, `slot sh -c …`) runs at its own paths,
+  as before: a container it starts would get the view's paths, which the container daemon
+  outside the namespace does not have.
+- A binary built in the view holds the view's paths where it reads `env!("CARGO_MANIFEST_DIR")`,
+  `env!("OUT_DIR")` or `CARGO_TARGET_TMPDIR`: run on the node in a cargo job it finds them, run
+  elsewhere (fetched to the workstation) it does not.
+- bubblewrap sets `no_new_privs`: a set-user-id program (`sudo`) does not gain privileges in a
+  cargo job.
+
+Measured on a build node (sccache 0.18.0), `cargo build -p b10x-slot-cli` of this repository in
+two trees of one commit: the second tree 25.8 s with 99 Rust misses and no hit at its own path,
+15.7 s with 98 hits and no miss in the view, against 12.3 s for compiling the binary crate and
+linking alone. The build node's provisioning sets `--tree-view /srv/slot/view`.
+
 ## Warm the node after a merge
 
 `slot warm [DIR]` tells the daemon that `main` of a repository moved. Run it in the checkout of

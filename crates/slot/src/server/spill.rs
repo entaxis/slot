@@ -398,7 +398,7 @@ impl Server {
         ];
         // The process is reaped by pid, like a local job's.
         drop(child);
-        let pumps = self.start_pumps(pipes, tx, out, &(String::new(), String::new()));
+        let pumps = self.start_pumps(pipes, tx, out, &[]);
         let limit_s = {
             let limits = self.run_limit.lock().expect("run limit lock");
             run_limit::job_limit(req.timeout_s, limits.run_limit_s, limits.max_s())

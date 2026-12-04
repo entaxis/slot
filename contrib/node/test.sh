@@ -254,6 +254,7 @@ grep -q '^changed: ' "$W/out" && bad "a second apply changed: $(grep '^changed: 
 # 3. Slot count follows the CPUs found.
 grep -q -- '--tokens 64 ' "$R/etc/systemd/system/slot-node.service" && ok "64 CPUs: --tokens 64" || bad "64 CPUs: $(grep ExecStart "$R/etc/systemd/system/slot-node.service")"
 grep -q -- ' --cache-budget 300 --cache-idle 24h ' "$R/etc/systemd/system/slot-node.service" && ok "the node deletes synced workspaces over 300 GB or idle for 24h" || bad "workspace budget and idle age: $(grep ExecStart "$R/etc/systemd/system/slot-node.service")"
+grep -q -- ' --same-path-root /var/lib/builder --tree-view /srv/slot/view$' "$R/etc/systemd/system/slot-node.service" && [ -d "$R/srv/slot/view" ] && ok "cargo jobs see their tree at one path per repository: --tree-view over the store's view directory, which apply made" || bad "tree view: $(grep ExecStart "$R/etc/systemd/system/slot-node.service") $(ls -ld "$R/srv/slot/view" 2>&1)"
 echo 32 >"$R/.state-nproc"
 run "$R" check
 grep -q '^drift: unit:slot-node.service' "$W/out" && ok "32 CPUs: slot-node.service drifts" || bad "32 CPUs: $(cat "$W/out")"

@@ -96,6 +96,7 @@ fn config(root: &Path, tokens: usize) -> Config {
         exec_shim: None,
         handover: true,
         sandbox: None,
+        tree_view: None,
         cluster_file: None,
         same_path_roots: Vec::new(),
         devices: crate::devices::Devices::new(),
@@ -1219,6 +1220,7 @@ fn history_survives_restart() {
         exec_shim: None,
         handover: true,
         sandbox: None,
+        tree_view: None,
         cluster_file: None,
         same_path_roots: Vec::new(),
         devices: crate::devices::Devices::new(),
@@ -7069,4 +7071,280 @@ fn a_job_in_a_slow_scan_is_listed_as_syncing() {
     drop(gone);
     let j = wait_for_job(&f, &argv, |j| j.state == JobState::Cancelled).expect("not cancelled");
     assert_eq!(j.cancel_reason, "its client ended while syncing");
+}
+
+/// The daemon's tree view over `<root>/view`, or `None` with the reason
+/// printed where `bwrap` is missing or cannot make a mount namespace here.
+fn tree_view_or_skip(test: &str, root: &Path) -> Option<crate::view::TreeView> {
+    let dir = root.join("view");
+    std::fs::create_dir_all(&dir).unwrap();
+    match crate::view::TreeView::find(dir) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            eprintln!("{test}: skipped: {e:#}");
+            None
+        }
+    }
+}
+
+/// A synced job of repository `r`, workspace `ws`, whose client has the
+/// tree at `/client/<ws>`; `argv0` is its program.
+fn synced(f: &Fixture, ws: &str, argv0: &str, script: &str) -> Request {
+    std::fs::create_dir_all(f.root.join("ws").join(ws).join("sub")).unwrap();
+    Request {
+        argv: vec![argv0.into(), "-c".into(), script.into()],
+        env: vec!["PATH=/usr/bin:/bin".into()],
+        repo: "r".into(),
+        workspace: Some(Workspace {
+            id: ws.into(),
+            rel_cwd: "sub".into(),
+            client_root: format!("/client/{ws}"),
+            ..Workspace::default()
+        }),
+        ..Request::default()
+    }
+}
+
+/// In a tree view two cargo jobs of one repository, running at the same
+/// time from two trees, both start at `<view>/src/r/sub` with the target
+/// directory `<view>/target/r` and `SCCACHE_CLIENT_SIDE=1`; each reads only
+/// its own tree there and writes its own target directory on the host. The
+/// paths they print come back as the client's tree and the real target
+/// directory. A job that is not cargo, and a cargo job of this machine,
+/// keep their own paths.
+#[test]
+fn in_a_tree_view_each_tree_of_a_repository_is_at_one_path_and_sees_only_itself() {
+    let probe = tempfile::tempdir().unwrap();
+    let test = "in_a_tree_view_each_tree_of_a_repository_is_at_one_path_and_sees_only_itself";
+    let Some(_) = tree_view_or_skip(test, probe.path()) else {
+        return;
+    };
+    let f = start_cfg(2, |c| {
+        let dir = c.ws_root.with_file_name("view");
+        std::fs::create_dir_all(&dir).unwrap();
+        c.tree_view = Some(crate::view::TreeView::find(dir).unwrap());
+    });
+    let view = f.root.join("view");
+    let cargo = f.root.join("cargo-test");
+    std::os::unix::fs::symlink("/bin/sh", &cargo).unwrap();
+    let cargo = cargo.to_string_lossy().into_owned();
+    let mut conns = Vec::new();
+    for (ws, other) in [("a", "b"), ("b", "a")] {
+        let script = format!(
+            "echo {ws} > which; touch {root}/started-{ws}
+             while [ ! -e {root}/started-{other} ]; do sleep 0.02; done
+             echo \"pwd=$(pwd | tr / :)\"
+             echo \"target=$(echo \"$CARGO_TARGET_DIR\" | tr / :)\"
+             echo \"client_side=$SCCACHE_CLIENT_SIDE\"
+             echo \"mine=$(cat which) trees=$(ls {view}/src | tr '\\n' ,)\"
+             echo built > \"$CARGO_TARGET_DIR/built-{ws}\"
+             echo \"at $PWD/lib.rs and $CARGO_TARGET_DIR/debug/x\"",
+            root = f.root.display(),
+            view = view.display(),
+        );
+        conns.push(submit(&f, synced(&f, ws, &cargo, &script)).0);
+    }
+    for (ws, c) in ["a", "b"].into_iter().zip(conns) {
+        let r = collect(c);
+        assert_eq!(r.code, 0, "{ws}: {r:?}");
+        let v = view.to_string_lossy().replace('/', ":");
+        for want in [
+            format!("pwd={v}:src:r:sub"),
+            format!("target={v}:target:r"),
+            "client_side=1".to_string(),
+            format!("mine={ws} trees=r,"),
+            format!(
+                "at /client/{ws}/sub/lib.rs and {}/debug/x",
+                f.root.join("cache/target").join(ws).display()
+            ),
+        ] {
+            assert!(r.out.lines().any(|l| l == want), "{ws}: {want} in {r:?}");
+        }
+        assert!(
+            f.root
+                .join("cache/target")
+                .join(ws)
+                .join(format!("built-{ws}"))
+                .is_file(),
+            "{ws}: {r:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.root.join("ws").join(ws).join("sub/which")).unwrap(),
+            format!("{ws}\n")
+        );
+    }
+    assert_eq!(
+        std::fs::read_dir(&view).unwrap().count(),
+        0,
+        "nothing on the host"
+    );
+    let plain = run(&f, synced(&f, "a", "sh", "pwd"));
+    assert_eq!(plain.out.trim(), "/client/a/sub", "{plain:?}");
+    let local = run(&f, sh(&f.root, "pwd"));
+    assert_eq!(local.out.trim(), f.root.display().to_string(), "{local:?}");
+}
+
+/// `sccache` from `PATH`, or `None` with the reason printed.
+fn sccache_or_skip(test: &str) -> Option<PathBuf> {
+    let path = std::env::var("PATH").unwrap_or_default();
+    let found = std::env::split_paths(&path)
+        .map(|d| d.join("sccache"))
+        .find(|p| p.is_file());
+    if found.is_none() {
+        eprintln!("{test}: skipped: no sccache on PATH");
+    }
+    found
+}
+
+/// A crate whose library includes a file its build script writes to
+/// `OUT_DIR`: the two absolute paths sccache keys on, the tree's and the
+/// target directory's.
+fn out_dir_crate(dir: &Path) {
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"viewed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("build.rs"),
+        "fn main() {\n    let o = std::env::var(\"OUT_DIR\").unwrap();\n    \
+         std::fs::write(format!(\"{o}/gen.rs\"), \"pub const N: u64 = 7;\").unwrap();\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n\
+         pub fn dir() -> &'static str { env!(\"CARGO_MANIFEST_DIR\") }\n",
+    )
+    .unwrap();
+}
+
+/// Rust hits and misses of the sccache server at `port` since its last
+/// zeroing, then zeroes them.
+fn rust_counts(sccache: &Path, env: &[(String, String)]) -> (u64, u64) {
+    let out = std::process::Command::new(sccache)
+        .arg("--show-stats")
+        .envs(env.iter().cloned())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let n = |what: &str| {
+        text.lines()
+            .find(|l| l.starts_with(what))
+            .and_then(|l| l.split_whitespace().last())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    };
+    let counts = (n("Cache hits (Rust)"), n("Cache misses (Rust)"));
+    let _ = std::process::Command::new(sccache)
+        .arg("--zero-stats")
+        .envs(env.iter().cloned())
+        .output();
+    counts
+}
+
+/// Two trees of one repository with the same files, built one after the
+/// other as synced cargo jobs through a compile cache of their own (a
+/// private sccache server): the Rust hits and misses of the second build.
+fn second_tree_counts(test: &str, view: bool) -> Option<(u64, u64, String)> {
+    let probe = tempfile::tempdir().unwrap();
+    tree_view_or_skip(test, probe.path())?;
+    let sccache = sccache_or_skip(test)?;
+    let f = start_cfg(1, |c| {
+        if view {
+            let dir = c.ws_root.with_file_name("view");
+            std::fs::create_dir_all(&dir).unwrap();
+            c.tree_view = Some(crate::view::TreeView::find(dir).unwrap());
+        }
+    });
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let cache: Vec<(String, String)> = [
+        ("SCCACHE_DIR", f.root.join("sccache").display().to_string()),
+        ("SCCACHE_SERVER_PORT", port.to_string()),
+        ("SCCACHE_IDLE_TIMEOUT", "120".into()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let started = std::process::Command::new(&sccache)
+        .arg("--start-server")
+        .env_remove("SCCACHE_NO_DAEMON")
+        .envs(cache.iter().cloned())
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let _ = rust_counts(&sccache, &cache);
+    let mut seen = Vec::new();
+    for ws in ["a", "b"] {
+        out_dir_crate(&f.root.join("ws").join(ws));
+        // A target directory of its own already: not seeded from the other
+        // tree's, so the second build compiles or is served, unit by unit.
+        std::fs::create_dir_all(f.root.join("cache/target").join(ws)).unwrap();
+        let mut env: Vec<String> = cargo_env(&f.root, &f.root.join("unused"))
+            .into_iter()
+            .filter(|e| !e.starts_with("SCCACHE_") && !e.contains("RUSTC_WRAPPER="))
+            .collect();
+        env.push(format!("RUSTC_WRAPPER={}", sccache.display()));
+        env.extend(cache.iter().map(|(k, v)| format!("{k}={v}")));
+        let req = Request {
+            argv: vec![
+                "cargo".into(),
+                "build".into(),
+                "--quiet".into(),
+                "--offline".into(),
+            ],
+            env,
+            repo: "r".into(),
+            workspace: Some(Workspace {
+                id: ws.into(),
+                rel_cwd: ".".into(),
+                client_root: format!("/client/{ws}"),
+                ..Workspace::default()
+            }),
+            ..Request::default()
+        };
+        let r = run(&f, req);
+        assert_eq!(r.code, 0, "{ws}: {r:?}");
+        seen.push(rust_counts(&sccache, &cache));
+    }
+    let _ = std::process::Command::new(&sccache)
+        .arg("--stop-server")
+        .envs(cache.iter().cloned())
+        .output();
+    let (hits, misses) = seen[1];
+    Some((
+        hits,
+        misses,
+        format!("first build {:?}, second {:?}", seen[0], seen[1]),
+    ))
+}
+
+/// The cause of the second tree's compiles: at its own path, a tree misses
+/// every entry the first tree's build wrote, though the files are the same.
+#[test]
+fn without_a_tree_view_a_second_tree_misses_the_compile_cache() {
+    let test = "without_a_tree_view_a_second_tree_misses_the_compile_cache";
+    let Some((hits, misses, all)) = second_tree_counts(test, false) else {
+        return;
+    };
+    assert_eq!(hits, 0, "{all}");
+    assert!(misses > 0, "{all}");
+}
+
+/// In a tree view the second tree's build is served from the compile cache:
+/// every Rust unit the first tree compiled is a hit, none is compiled again.
+#[test]
+fn in_a_tree_view_a_second_tree_is_served_from_the_compile_cache() {
+    let test = "in_a_tree_view_a_second_tree_is_served_from_the_compile_cache";
+    let Some((hits, misses, all)) = second_tree_counts(test, true) else {
+        return;
+    };
+    assert!(hits > 0, "{all}");
+    assert_eq!(misses, 0, "{all}");
 }

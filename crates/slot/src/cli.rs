@@ -373,6 +373,21 @@ pub struct ServeArgs {
     /// cache server outside the sandbox cannot read sources at those paths.
     #[arg(long, requires = "sandbox")]
     pub sandbox_fixed_paths: bool,
+    /// Run each cargo job of a synced tree in a mount namespace of its own
+    /// (bubblewrap) where its tree is at `<DIR>/src/<repository>` and its
+    /// target directory at `<DIR>/target/<repository>`: every tree of a
+    /// repository builds at the same paths, so the compile cache serves one
+    /// tree what another compiled. Each job sees only its own tree there.
+    /// The job's sccache clients compile themselves (`SCCACHE_CLIENT_SIDE=1`);
+    /// its output names the real paths. `DIR` must exist; it is hidden from
+    /// the jobs. Without a working `bwrap` the daemon does not start.
+    #[arg(
+        long,
+        value_name = "DIR",
+        env = "SLOT_TREE_VIEW",
+        conflicts_with = "sandbox"
+    )]
+    pub tree_view: Option<PathBuf>,
     /// A directory under which a remote client may mirror its tree at the
     /// tree's own absolute path (`SLOT_REMOTE_SAME_PATH=1` on the client), so
     /// absolute paths into the tree work on this server. Repeat for more;
@@ -1178,6 +1193,10 @@ impl ServeArgs {
                 )?)
             } else {
                 None
+            },
+            tree_view: match &self.tree_view {
+                Some(dir) => Some(crate::view::TreeView::find(dir.clone())?),
+                None => None,
             },
             cluster_file: (self.cluster_file.as_os_str() != "off")
                 .then(|| self.cluster_file.clone()),

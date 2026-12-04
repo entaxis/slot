@@ -193,6 +193,10 @@ pub struct Config {
     /// Run every job in this sandbox (`slot serve --sandbox`); `None` runs
     /// jobs as the daemon's user with its whole filesystem.
     pub sandbox: Option<crate::sandbox::Sandbox>,
+    /// Run each synced cargo job in this tree view (`slot serve --tree-view`):
+    /// its tree and target directory at one path per repository. `None`
+    /// runs them at their own paths.
+    pub tree_view: Option<crate::view::TreeView>,
     /// The host configuration file (`cluster.toml`) whose remote nodes the
     /// daemon polls; `None` polls none.
     pub cluster_file: Option<PathBuf>,
@@ -346,8 +350,9 @@ struct Live {
     waiter: Option<WaiterHandle>,
     /// Output pump threads of the running job.
     pumps: Vec<std::thread::JoinHandle<PumpEnd>>,
-    /// Path rewrite of a remote job: from, to.
-    rewrite: (String, String),
+    /// Path rewrites of a remote job, `(from, to)`: the server workspace
+    /// path, and in a tree view the view's paths first.
+    rewrite: Vec<(String, String)>,
     /// Exit code and CPU seconds once reaped.
     exited: Option<handover::Exited>,
     /// The client connection.
@@ -1442,7 +1447,8 @@ impl Server {
                         held: l.held,
                         stdout: None,
                         stderr: None,
-                        rewrite: l.rewrite.clone(),
+                        rewrite: l.rewrite.last().cloned().unwrap_or_default(),
+                        rewrite_view: l.rewrite[..l.rewrite.len().saturating_sub(1)].to_vec(),
                         output: Vec::new(),
                         exited: l.exited,
                         conn: None,
@@ -1562,7 +1568,7 @@ impl Server {
     /// whose client is gone, the signal's sender to keep alive.
     fn adopt_running(
         &self,
-        r: handover::Running,
+        mut r: handover::Running,
         out: Option<OwnedFd>,
         err: Option<OwnedFd>,
         conn: Option<&Attached>,
@@ -1592,7 +1598,9 @@ impl Server {
         if let Some(at) = r.tests_at {
             ring.mark_tests(at);
         }
-        let pumps = self.start_pumps([out, err], &tx, &ring, &r.rewrite);
+        let mut rewrite = std::mem::take(&mut r.rewrite_view);
+        rewrite.push(std::mem::take(&mut r.rewrite));
+        let pumps = self.start_pumps([out, err], &tx, &ring, &rewrite);
         {
             let mut g = self.inner.lock().expect("server lock");
             let expect_rss = g
@@ -1629,7 +1637,7 @@ impl Server {
                     req: None,
                     waiter: None,
                     pumps,
-                    rewrite: r.rewrite,
+                    rewrite,
                     exited: r.exited,
                     conn: conn.map(|a| a.id),
                     target_wait: false,
@@ -1786,7 +1794,7 @@ impl Server {
         fds: [Option<OwnedFd>; 2],
         tx: &mpsc::UnboundedSender<Frame>,
         out: &Arc<Ring>,
-        rewrite: &(String, String),
+        rewrite: &[(String, String)],
     ) -> Vec<std::thread::JoinHandle<PumpEnd>> {
         fds.into_iter()
             .zip(["out", "err"])
@@ -1794,9 +1802,9 @@ impl Server {
             .map(|(fd, t)| {
                 let tx = tx.clone();
                 let out = Arc::clone(out);
-                let (from, to) = rewrite.clone();
+                let rewrite = rewrite.to_vec();
                 let pause = Arc::clone(&self.pause_pumps);
-                std::thread::spawn(move || pump(fd, t, &from, &to, &tx, &out, &pause))
+                std::thread::spawn(move || pump(fd, t, &rewrite, &tx, &out, &pause))
             })
             .collect()
     }
@@ -2347,7 +2355,7 @@ impl Server {
                     req: Some(req.clone()),
                     waiter: None,
                     pumps: Vec::new(),
-                    rewrite: (from.clone(), to.clone()),
+                    rewrite: vec![(from.clone(), to.clone())],
                     exited: None,
                     conn,
                     target_wait: false,
@@ -2761,6 +2769,28 @@ impl Server {
             sandbox.prepare(&job);
             argv = sandbox.wrap(&job, argv);
         }
+        // A synced cargo job in a tree view (`--tree-view`, `crate::view`):
+        // every tree of its repository builds at the same two paths, so the
+        // compile cache serves one tree what another compiled. Inside the
+        // memory scope, like the sandbox.
+        let mut view_rewrite = Vec::new();
+        if let (Some(view), Some(ws)) = (&self.cfg.tree_view, &req.workspace)
+            && tc.name() == "rust"
+            && let Ok(tree) = self.tree(ws)
+        {
+            let target = self.job_target(ws);
+            let job = crate::view::Job {
+                repo: &req.repo,
+                tree: &tree,
+                target: &target,
+                cwd: &cwd,
+                client: &ws.client_root,
+            };
+            let w = view.wrap(&job, env, argv);
+            argv = w.argv;
+            env = w.env;
+            view_rewrite = w.rewrite;
+        }
         if let Some(mem) = &self.cfg.memory_max {
             let mut wrap: Vec<String> = [
                 "systemd-run",
@@ -2858,7 +2888,9 @@ impl Server {
             }
             _ => from,
         };
-        let pumps = self.start_pumps(pipes, &tx, &out, &(from, to));
+        let mut rewrite = view_rewrite;
+        rewrite.push((from, to));
+        let pumps = self.start_pumps(pipes, &tx, &out, &rewrite);
         // The limit in force at the start is the job's: a later `slot
         // run-limit` changes the jobs that start after it.
         let limit_s = {
@@ -2876,6 +2908,7 @@ impl Server {
                 l.tracker.sample(&Snapshot::scan(), pid, &[], 0.0);
                 l.req = None;
                 l.pumps = pumps;
+                l.rewrite = rewrite;
                 seeded_from.clone_from(&l.job.seeded_from);
             }
             let _ = tx.send(Frame::Start {
@@ -5901,14 +5934,13 @@ const PUMP_POLL_MS: u16 = 100;
 fn pump(
     fd: OwnedFd,
     t: &'static str,
-    from: &str,
-    to: &str,
+    rewrite: &[(String, String)],
     tx: &mpsc::UnboundedSender<Frame>,
     out: &Ring,
     pause: &AtomicBool,
 ) -> PumpEnd {
     let mut p = File::from(fd);
-    let mut rw = Rewriter::new(from, to);
+    let mut rw = Rewriter::pairs(rewrite);
     let mut buf = vec![0u8; 32 << 10];
     let emit = |b: Vec<u8>| {
         if b.is_empty() {
