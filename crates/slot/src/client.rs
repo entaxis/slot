@@ -1663,10 +1663,11 @@ fn watch_room(
 
 /// Syncs what a same-path job needs beside the roots of its workspace,
 /// whose first is the tree at `top` and the rest `others`: the git
-/// directories of every root (a failed sync is reported, and the job runs
-/// without them), and the working directory when the tree's sync left it
-/// out (a failed sync is the caller's error: the job could not start
-/// there).
+/// directories of every root, and the working directory when the tree's
+/// sync left it out. A failed sync of either is the caller's error: the job
+/// does not start on the node. With a git directory not synced, git in the
+/// job would read the node's older copy, or one half written (#226); that
+/// includes a wait for another sync of it that ends first.
 fn same_path_extras(
     top: &Path,
     cwd: &Path,
@@ -1689,16 +1690,8 @@ fn same_path_extras(
             path,
             kind: Kind::Git,
         };
-        if let Err(err) = sync::sync_extra(&e, r, &s.sync, sync::Delete::All) {
-            eprintln!(
-                "slot: git directory {} not synced: {err:#}; git in the job reads what {} held \
-                 before, if anything ({} and {} are this tree's)",
-                e.path.display(),
-                r.host,
-                crate::git_state::HEAD_ENV,
-                crate::git_state::DIRTY_ENV,
-            );
-        }
+        sync::sync_extra(&e, r, &s.sync, sync::Delete::All)
+            .with_context(|| format!("git directory {} not synced", e.path.display()))?;
     }
     let jobs = sync::tree_jobs_dir();
     sync::sync_cwd(top, cwd, excludes, r, &s.sync, jobs.as_deref())

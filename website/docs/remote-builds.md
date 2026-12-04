@@ -210,11 +210,13 @@ where git finds no checkout.
 Read git in the job itself only for what these do not carry. A mirror below the workspace root
 has no `.git`: the sync sends none, and deletes one the mirror holds from an earlier sync or
 mechanism, so git there finds no repository on any node. A tree
-[mirrored at the same path](#mirror-at-the-same-path) has its git directory, as of the last sync
-of that directory that ended well: when that sync fails the job still runs, and the client
-prints `slot: git directory … not synced: …; git in the job reads what <host> held before, if
-anything`. A node that synced the directory before then answers with that older commit, and a
-node that never did with none. Before this release a mirror kept a `.git` that an earlier sync
+[mirrored at the same path](#mirror-at-the-same-path) has its git directory, synced before every
+job. When that sync fails, the job does not start on the node: the client prints `slot: remote
+build on <host> did not start (git directory … not synced: …)` and exits 3, and a job the daemon
+handed to the node goes back to its queue. This includes a wait for another sync of the same git
+directory (a first sync of a large `.git` under the upload cap) that runs longer than
+`SLOT_SYNC_LIMIT`. Up to 0.54.0 such a job ran, and git in it read the node's older copy of the
+directory. Before 0.51.0 a mirror kept a `.git` that an earlier sync
 had left, so git there answered with an old commit on one node and with none on another.
 
 ## Trees that never leave this machine
@@ -821,10 +823,9 @@ The job then runs as on a CI runner, with everything at the workstation's paths:
 - The tree, with uncommitted and untracked files that git does not ignore.
 - The git directory, synced at its own path, so `git` works in the job. For a linked worktree
   that is the repository's common git directory, which holds the worktree's own; it is shared by
-  every worktree, so after the first sync only changes move. `*.lock` files stay behind. A
-  failed sync of it does not stop the job, which then reads the git directory the server held
-  before, if any; `SLOT_GIT_*` carry this tree's state either way
-  ([Git state of the job](#git-state-of-the-job)).
+  every worktree, so after the first sync only changes move. `*.lock` files stay behind. When
+  its sync fails, or another sync of it runs longer than `SLOT_SYNC_LIMIT`, the job does not
+  start on the node ([Git state of the job](#git-state-of-the-job)).
 - The target directory: `CARGO_TARGET_DIR` when it is set here, else the one `cargo metadata`
   names for the command's manifest (`--manifest-path driver/Cargo.toml` builds into
   `driver/target`). The paths cargo prints, and `CARGO_BIN_EXE_*` in tests, are valid on both
