@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.54.0 — 2026-12-04
+
 - Placement keeps a tree on the node that holds its newest build (#218). Since 0.53.0 each new
   job went to the node with the most free share and a queued job moved to any node with room,
   so the jobs of one tree alternated between two nodes and, because the target directory is

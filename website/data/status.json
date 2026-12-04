@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
   "asOf": "2026-12-04",
-  "source": "CHANGELOG.md 0.1.0 to 0.53.0 and docs/design.md sections 10 to 26",
+  "source": "CHANGELOG.md 0.1.0 to 0.54.0 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -371,7 +371,7 @@
       "area": "Remote",
       "label": "One registry of build nodes",
       "status": "shipped",
-      "detail": "cluster.toml lists every build node and the repositories each takes; slot nodes route names a job's node, status, the web view and slot usage show every node's jobs, and a node added to or removed from the file is picked up without a restart (0.41.0). A repository may be listed under several nodes: the route places each job on the one with the most free share, and a queued job moves to a node with room before it starts (0.53.0).",
+      "detail": "cluster.toml lists every build node and the repositories each takes; slot nodes route names a job's node, status, the web view and slot usage show every node's jobs, and a node added to or removed from the file is picked up without a restart (0.41.0). A repository may be listed under several nodes: the route places each job on the one with the most free share, and a queued job moves to a node with room before it starts (0.53.0); a tree stays on the node that holds its newest build unless its wait there costs more than a cold build (0.54.0).",
       "href": "/docs/remote-builds#one-registry-of-build-nodes"
     },
     {
@@ -392,8 +392,15 @@
       "area": "Remote",
       "label": "Git state of the job",
       "status": "shipped",
-      "detail": "Every remote job gets SLOT_GIT_HEAD, SLOT_GIT_DIRTY and SLOT_GIT_BRANCH read from the caller's tree, the same on every node, and a mirror's sync deletes the .git it held (0.51.0).",
+      "detail": "Every remote job gets SLOT_GIT_HEAD, SLOT_GIT_DIRTY and SLOT_GIT_BRANCH read from the caller's tree, the same on every node, and a mirror's sync deletes the .git it held (0.51.0); SLOT_GIT_TOPLEVEL names the tree they describe, so a nested checkout can tell its own (0.54.0).",
       "href": "/docs/remote-builds#git-state-of-the-job"
+    },
+    {
+      "area": "Remote",
+      "label": "One path for every tree of a repository",
+      "status": "shipped",
+      "detail": "slot serve --tree-view runs each cargo job of a synced tree with its tree and target directory at one fixed path per repository, so a second tree of a repository on a node is served from the compile cache; the build node's provisioning sets it (0.54.0).",
+      "href": "/docs/remote-builds#one-path-for-every-tree-of-a-repository"
     },
     {
       "area": "Remote",
