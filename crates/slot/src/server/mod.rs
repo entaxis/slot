@@ -2701,6 +2701,12 @@ impl Server {
                 .unwrap_or_default(),
         };
         let mut env = tc.env(&ctx, base);
+        // The git state the client sent is its tree's, which runs here at
+        // `from`: a checkout nested in it tells its own state from that one
+        // by this directory.
+        if req.workspace.is_some() {
+            crate::git_state::set_toplevel(&mut env, Path::new(&from));
+        }
         // A same-path job builds where the client would, so the paths cargo
         // prints hold on both machines. Where cargo resolves that directory
         // by itself (`target_default`) the job is not told: a compile cache

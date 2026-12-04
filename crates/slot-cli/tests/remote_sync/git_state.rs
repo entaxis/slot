@@ -10,10 +10,22 @@ use super::{
     Daemon, SAME_PATH, forced_ssh, forced_ssh_with, git, remote_call, remote_call_env, repository,
 };
 
-/// What a build script reads: the variables, and git in the checkout.
+/// What a build script reads: the variables, and git in the checkout. The
+/// job runs at the tree's root, so `SLOT_GIT_TOPLEVEL` is its directory.
 const PRINT: &str = "echo \"head=$SLOT_GIT_HEAD dirty=$SLOT_GIT_DIRTY \
                      branch=${SLOT_GIT_BRANCH-unset}\"; \
-                     echo \"git=$(git rev-parse HEAD 2>/dev/null || echo none)\"";
+                     echo \"git=$(git rev-parse HEAD 2>/dev/null || echo none)\"; \
+                     if [ \"${SLOT_GIT_TOPLEVEL-unset}\" = \"$(pwd -P)\" ]; then echo top=root; \
+                     else echo \"top=${SLOT_GIT_TOPLEVEL-unset} pwd=$(pwd -P)\"; fi";
+
+/// The consumer rule of the docs (remote-builds.md, git state of the job):
+/// the variables are a checkout's only when git names no toplevel (a
+/// mirror has no `.git`) or names `SLOT_GIT_TOPLEVEL`.
+const CONSUMER: &str = "own=$(git rev-parse --show-toplevel 2>/dev/null); \
+                        if [ -n \"${SLOT_GIT_HEAD:-}\" ] && \
+                        { [ -z \"$own\" ] || [ \"$own\" = \"${SLOT_GIT_TOPLEVEL:-}\" ]; }; \
+                        then head=$SLOT_GIT_HEAD; else head=$(git rev-parse HEAD); fi; \
+                        echo \"head=$head\"";
 
 fn out_of(dir: &Path, args: &[&str]) -> String {
     let o = Command::new("git")
@@ -75,6 +87,10 @@ fn two_nodes_give_a_job_the_same_git_state_of_the_callers_tree() {
             stdout.starts_with(&format!("head={head} dirty=1 branch={branch}\n")),
             "{name} node: {stdout}{err}"
         );
+        assert!(
+            stdout.ends_with("\ntop=root\n"),
+            "{name} node: SLOT_GIT_TOPLEVEL is not the mirror's root: {stdout}{err}"
+        );
         seen.push(stdout);
     }
     assert_eq!(seen[0], seen[1], "the two nodes answered differently");
@@ -104,7 +120,48 @@ fn a_same_path_job_gets_the_git_state_of_a_clean_detached_worktree() {
     assert_eq!(out.status.code(), Some(0), "{err}");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        format!("head={head} dirty=0 branch=unset\ngit={head}\n"),
+        format!("head={head} dirty=0 branch=unset\ngit={head}\ntop=root\n"),
+        "{err}"
+    );
+}
+
+/// A nested checkout in the tree (a git-ignored tool checkout, sent with
+/// `SLOT_SYNC_IGNORED=1`) is not the tree the variables describe:
+/// `SLOT_GIT_TOPLEVEL` names the tree's root, and a consumer that follows
+/// the documented rule takes the variables there and its own commit in the
+/// nested checkout.
+#[test]
+fn a_nested_checkout_tells_the_trees_git_state_from_its_own() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (_, b) = repository(&root);
+    let tool = b.join(".tools/tool");
+    std::fs::create_dir_all(&tool).unwrap();
+    git(&tool, &["init", "-q"]);
+    std::fs::write(tool.join("lib.txt"), "tool\n").unwrap();
+    git(&tool, &["add", "lib.txt"]);
+    git(&tool, &["commit", "-qm", "tool"]);
+    std::fs::write(b.join(".gitignore"), ".tools/\n").unwrap();
+    let d = Daemon::start_with(&["--same-path-root".as_ref(), root.as_os_str()]);
+    let ssh = forced_ssh_with(
+        &root,
+        &d,
+        "",
+        &format!("--same-path-root {}", root.display()),
+    );
+    let outer = out_of(&b, &["rev-parse", "HEAD"]);
+    let inner = out_of(&tool, &["rev-parse", "HEAD"]);
+    assert_ne!(outer, inner);
+    let script = format!(
+        "echo \"top=${{SLOT_GIT_TOPLEVEL-unset}}\"; {CONSUMER}; cd .tools/tool && {CONSUMER}"
+    );
+    let env = [SAME_PATH, &[("SLOT_SYNC_IGNORED", "1")]].concat();
+    let out = remote_call_env(&d, &ssh, &b, &["sh", "-c", &script], &env);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("top={}\nhead={outer}\nhead={inner}\n", b.display()),
         "{err}"
     );
 }

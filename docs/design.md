@@ -76,8 +76,16 @@ A single static binary on `PATH` (Go; see §10).
 - `slot [--local] [--] <command…>`; `--fetch` is not implemented yet.
 - Workspace id: `sha256(hostname + git toplevel path)[:16]`. A worktree under `trees/` gets its own
   id, so parallel worktrees never share a source mirror.
-- Sync: `rsync -a --delete --filter=':- .gitignore' --exclude=/target/` over a persistent ssh
-  `ControlMaster` socket. Uncommitted changes are included; that is the agent's working state.
+- Sync: `rsync -a --delete --exclude=/target/` over a persistent ssh `ControlMaster` socket,
+  without `.git` and cargo build directories. The client's own default applies every
+  `.gitignore` (`--filter=':- .gitignore'`); `SLOT_SYNC_IGNORED=1` sends what git ignores too. A
+  node job gets the second: the node wrapper `contrib/slot-wrapper` sets `SLOT_SYNC_IGNORED=1` (a
+  caller's `0` wins), and a job the daemon hands to a node gets it too (`spill_sync_ignored`).
+  The node builds what this host builds, generated inputs and local configuration included: a
+  node job without them once read a git-ignored generated input from before its rebuild. A
+  nested checkout git ignores is then sent with its `.git` and without its cargo build
+  directories, so a binary built in it here is not on the node. Uncommitted changes are
+  included; that is the agent's working state.
   Reruns are frequent (in the logs behind §1: 26,443 same-session reruns, median gap 108 s), so
   the delta per sync is a few changed files.
 - Env passthrough: allowlist only — `CARGO_*` except `CARGO_TARGET_DIR` and `CARGO_BUILD_JOBS`,
@@ -133,7 +141,11 @@ directory and host; a failed one is reported and the job runs on the directory t
 before, if any. A mirror's sync leaves `.git` out by a rule of the sender only
 (`--filter=-s /.git`), so `--delete` removes a `.git` the mirror holds. The tree's git state does
 not depend on either: the client sends `SLOT_GIT_HEAD`, `SLOT_GIT_DIRTY` and `SLOT_GIT_BRANCH` of
-its tree with every remote job (`git_state.rs`), and a server drops its own values of them. A
+its tree with every remote job (`git_state.rs`), and a server drops its own values of them. The
+server that runs the job adds `SLOT_GIT_TOPLEVEL`, the tree's root there (resolved, as git
+prints a toplevel): a checkout nested in the tree (a git-ignored tool checkout) would otherwise
+stamp the outer tree's commit, so a consumer takes the three only when git names
+`SLOT_GIT_TOPLEVEL` as its toplevel or names none (a mirror has no `.git`). A
 working directory the tree sync leaves out (under a toolchain exclude or
 `git check-ignore`) is synced on its own with the `.gitignore` filter and `--exclude=/target/`.
 Outside any git checkout the working directory is the tree, unless it is the same-path root or
@@ -143,7 +155,9 @@ the job ends with exit 3 and nothing is synced. A folder of several repositories
 whole, with every git-ignored file in it.
 
 A job's workspace is one root or several (`roots.rs`): the tree above, every `--root` and every
-`.slot.toml` `roots` entry, less a root another one holds. Every root goes through the one tree
+`.slot.toml` `roots` entry, less a root another one holds. Such an inner root goes with the sync
+of the root that holds it, under that root's rules, and the client says so on stderr when it
+syncs the job (`slot: root … is not synced on its own: it lies in root …`). Every root goes through the one tree
 sync (`sync::sync`) under its own workspace id: the same filters, the same per-id lock and sent
 list, the same keep rules while another job of that root runs (a job registers every root it
 runs in), its git directories and lock-file git dependencies, and the return sync. Before, a

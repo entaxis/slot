@@ -3,6 +3,7 @@
 //! The one integration-test binary of this crate: further checks are modules.
 
 mod ci;
+mod sync_default;
 mod ui_pages;
 
 #[test]

@@ -76,7 +76,11 @@ current directory.
    holds `CACHEDIR.TAG` or `.rustc_info.json`. By default every `.gitignore` applies too, so an
    ignored file (`.env`, a local settings file, a nested checkout) stays on the workstation. With
    `SLOT_SYNC_IGNORED=1` what git ignores is sent as well (generated files, `node_modules`) and
-   only the excludes above leave files out. Uncommitted changes are included in both modes.
+   only the excludes above leave files out. A job on a build node gets this mode: the node
+   wrapper sets it (a caller's `0` wins), and so does the daemon for a job it
+   [hands to a node](#hand-queued-jobs-to-a-node). A nested checkout git ignores is then sent
+   with its `.git` but never with its cargo build directory, so a binary built in it here is not
+   on the node: build it in the job. Uncommitted changes are included in both modes.
    While another remote job of the same tree runs on the workstation, the sync deletes on the
    server only the paths the previous sync of this mirror sent that are gone here, and keeps
    everything else, so it removes nothing that job wrote; it prints `slot: sync keeps the
@@ -179,15 +183,29 @@ from, read on the workstation before the job:
 | `SLOT_GIT_HEAD` | the full sha of `HEAD` |
 | `SLOT_GIT_DIRTY` | `1` when `git status --porcelain` lists anything (a change not committed, an untracked file git does not ignore), else `0` |
 | `SLOT_GIT_BRANCH` | the branch `HEAD` is on; not set on a detached head |
+| `SLOT_GIT_TOPLEVEL` | the root of that tree where the job runs, without links (as `git rev-parse --show-toplevel` prints it); set by the node's daemon with `SLOT_GIT_HEAD` |
 
 None is set for a tree that is no git checkout or has no commit. A value the caller forwards in
-`SLOT_ENV`, or one in the server daemon's environment, is replaced. A build script that labels
-its binary with the commit reads these first and git only when they are not set:
+`SLOT_ENV`, or one in the server daemon's environment, is replaced.
+
+The variables describe the tree the job was synced from and nothing in it: a checkout nested in
+the tree (a git-ignored tool checkout, sent with `SLOT_SYNC_IGNORED=1`) gets the outer tree's
+values too. A build script that labels its binary with the commit uses them only when git names
+`SLOT_GIT_TOPLEVEL` as its toplevel, or names none (a mirror has no `.git`), and asks git
+otherwise:
 
 ```sh
-head=${SLOT_GIT_HEAD:-$(git rev-parse HEAD)}
-dirty=${SLOT_GIT_DIRTY:-$(test -z "$(git status --porcelain)" && echo 0 || echo 1)}
+own=$(git rev-parse --show-toplevel 2>/dev/null)
+if [ -n "${SLOT_GIT_HEAD:-}" ] && { [ -z "$own" ] || [ "$own" = "${SLOT_GIT_TOPLEVEL:-}" ]; }; then
+  head=$SLOT_GIT_HEAD dirty=$SLOT_GIT_DIRTY
+else
+  head=$(git rev-parse HEAD)
+  dirty=$(test -z "$(git status --porcelain)" && echo 0 || echo 1)
+fi
 ```
+
+A node older than this rule sets no `SLOT_GIT_TOPLEVEL`: the script then takes the variables only
+where git finds no checkout.
 
 Read git in the job itself only for what these do not carry. A mirror below the workspace root
 has no `.git`: the sync sends none, and deletes one the mirror holds from an earlier sync or
@@ -852,7 +870,11 @@ stall and time bounds, its git directory beside it so that `git` reads work ther
 dependencies of its lock files. A root another job runs in keeps what that job wrote on the
 server, as the job's own tree does, and with the return sync on, what the job changes in any root
 comes back. Each root prints its own `slot: synced to …` line, ending in `(root <path>)` for every
-root after the first. A root that lies in another root is synced once, with that one. The job's
+root after the first. A root that lies in another root is synced once, with that one, under its
+rules: not by its own sync, its git directory or the git dependencies of its lock files. The
+client says so when it syncs the job: `slot: root <path> is not synced on its own: it lies in
+root <path>, …`. A root inside the job's tree that git ignores reaches the node only with
+`SLOT_SYNC_IGNORED=1`. The job's
 record names the roots after the first (`extra_trees`) and `slot status` shows them under the job
 as `roots: …`. A job this machine's daemon hands to a node takes the `--root` paths with it.
 

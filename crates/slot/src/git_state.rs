@@ -4,6 +4,12 @@
 //! has no `.git`, and a same-path tree has the git directory of its last
 //! sync that ended well. The variables are read here, from the tree the job
 //! was synced from, so every node gives a job the same answer.
+//!
+//! They describe that tree only, not a checkout nested in it (a git-ignored
+//! tool checkout sent with the tree). The node's daemon adds
+//! `SLOT_GIT_TOPLEVEL`, the tree's root where the job runs ([`set_toplevel`]):
+//! a consumer takes the three only when git names that directory as its
+//! own toplevel, or names none (a mirror has no `.git`).
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -14,9 +20,12 @@ pub const HEAD_ENV: &str = "SLOT_GIT_HEAD";
 pub const DIRTY_ENV: &str = "SLOT_GIT_DIRTY";
 /// The branch `HEAD` is on; not set on a detached head.
 pub const BRANCH_ENV: &str = "SLOT_GIT_BRANCH";
+/// The root of the tree the three describe, as a path where the job runs;
+/// set by the daemon that runs the job, with [`HEAD_ENV`].
+pub const TOPLEVEL_ENV: &str = "SLOT_GIT_TOPLEVEL";
 
 /// Every name this module sets.
-pub const NAMES: [&str; 3] = [HEAD_ENV, DIRTY_ENV, BRANCH_ENV];
+pub const NAMES: [&str; 4] = [HEAD_ENV, DIRTY_ENV, BRANCH_ENV, TOPLEVEL_ENV];
 
 /// The git state of one tree; `None` where git did not answer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -70,6 +79,19 @@ pub fn is_named(entry: &str) -> bool {
 pub fn set(env: &mut Vec<String>, top: &Path) {
     env.retain(|e| !is_named(e));
     env.extend(GitState::of(top).env());
+}
+
+/// Sets [`TOPLEVEL_ENV`] in a job's environment `env` to `root`, the tree's
+/// root where the job runs, resolved as git prints a toplevel (no link in
+/// it), when `env` carries [`HEAD_ENV`]; any other value goes.
+pub fn set_toplevel(env: &mut Vec<String>, root: &Path) {
+    let key = format!("{TOPLEVEL_ENV}=");
+    env.retain(|e| !e.starts_with(&key));
+    let head = format!("{HEAD_ENV}=");
+    if env.iter().any(|e| e.starts_with(&head)) {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        env.push(format!("{key}{}", root.display()));
+    }
 }
 
 /// The trimmed output of `git -C dir args…`, when it exits 0. Takes no
@@ -157,5 +179,31 @@ mod tests {
         ];
         set(&mut env, t.path());
         assert_eq!(env, ["SLOT_GIT_BRANCHES=x", "TERM=dumb"]);
+        let mut fwd = vec!["SLOT_GIT_TOPLEVEL=/elsewhere".to_string()];
+        set(&mut fwd, t.path());
+        assert!(fwd.is_empty(), "a forwarded toplevel stayed: {fwd:?}");
+    }
+
+    #[test]
+    fn the_toplevel_goes_with_the_head_and_names_the_resolved_root() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().canonicalize().unwrap();
+        std::fs::create_dir(real.join("tree")).unwrap();
+        std::os::unix::fs::symlink(real.join("tree"), real.join("link")).unwrap();
+        let mut env = vec![
+            "SLOT_GIT_HEAD=feed".to_string(),
+            "SLOT_GIT_TOPLEVEL=/elsewhere".into(),
+        ];
+        set_toplevel(&mut env, &real.join("link"));
+        assert_eq!(
+            env,
+            [
+                "SLOT_GIT_HEAD=feed".to_string(),
+                format!("SLOT_GIT_TOPLEVEL={}", real.join("tree").display())
+            ]
+        );
+        let mut none = vec!["SLOT_GIT_TOPLEVEL=/elsewhere".to_string()];
+        set_toplevel(&mut none, &real);
+        assert!(none.is_empty(), "no git state, yet a toplevel: {none:?}");
     }
 }

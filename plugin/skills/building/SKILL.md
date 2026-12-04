@@ -154,7 +154,7 @@ check whether a failure comes from slot itself. Never use it to skip the queue.
 
 When `SLOT_HOST` names a build server, `slot` syncs the repository to it with `rsync` (without
 `.git`, `target` and cargo build directories, and by default without `.gitignore`d files;
-`SLOT_SYNC_IGNORED=1` sends those too; uncommitted changes are included), runs the command
+`SLOT_SYNC_IGNORED=1` sends those too, and the node wrapper sets it; uncommitted changes are included), runs the command
 there through `ssh <host> slot proxy` and rewrites the server's paths in the output to the local
 ones. If the server cannot be reached, the command runs locally and `slot` says so in one line.
 
@@ -191,7 +191,14 @@ slot --root "$OTHER_WORKTREE" task check
 
 A root that is refused (deny list, a remote the allow list does not name) keeps the job on this
 host with that reason; a `--root` that does not exist ends the call with exit 2. Roots keep their
-paths only in same-path mode, which every job handed to a node uses.
+paths only in same-path mode, which every job handed to a node uses. A root inside another root
+(a tool checkout in the repository) is not synced on its own: it goes with the outer root's sync
+and rules, and `slot: root … is not synced on its own` says so.
+
+A node job gets `SLOT_GIT_HEAD`, `SLOT_GIT_DIRTY` and `SLOT_GIT_BRANCH` of the job's tree, and
+`SLOT_GIT_TOPLEVEL`, that tree's root on the node. A checkout nested in the tree gets the same
+values: a build script there uses them only when `git rev-parse --show-toplevel` prints
+`SLOT_GIT_TOPLEVEL` or fails.
 
 Never mirror, copy or symlink one repository into another (a `consumers/<id>/` copy, an rsync
 of a worktree into the tree) to make slot sync it, and never write a wrapper around slot for
