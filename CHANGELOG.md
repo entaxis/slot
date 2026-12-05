@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.55.1 — 2026-12-05
+
 - A cargo job in the tree view sees the other roots of its workspace (#231). Since 0.54.0 the
   view held only the job's tree and its target directory: a root that `.slot.toml` `roots` or
   `--root` names reached the node at its own path but was not in the view, and a path relative
