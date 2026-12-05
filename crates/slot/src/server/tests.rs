@@ -7186,6 +7186,78 @@ fn in_a_tree_view_each_tree_of_a_repository_is_at_one_path_and_sees_only_itself(
     assert_eq!(local.out.trim(), f.root.display().to_string(), "{local:?}");
 }
 
+/// A daemon with a tree view that admits same-path trees under
+/// `<root>/home`, or `None` with the reason printed.
+fn same_path_view_or_skip(test: &str) -> Option<Fixture> {
+    let probe = tempfile::tempdir().unwrap();
+    tree_view_or_skip(test, probe.path())?;
+    Some(start_cfg(1, |c| {
+        c.same_path_roots = vec![c.ws_root.with_file_name("home")];
+        let dir = c.ws_root.with_file_name("view");
+        std::fs::create_dir_all(&dir).unwrap();
+        c.tree_view = Some(crate::view::TreeView::find(dir).unwrap());
+    }))
+}
+
+/// A synced cargo job of repository `core` from the same-path tree `tree`,
+/// whose workspace has the other roots `roots` (`--root`, `.slot.toml`
+/// `roots`: the request's `extra_trees`).
+fn rooted(f: &Fixture, tree: &Path, roots: &[&Path], script: &str) -> Request {
+    let mut req = node_build(f, "wt-a", tree, None, script);
+    req.repo = "core".into();
+    req.extra_trees = roots
+        .iter()
+        .map(|r| r.to_string_lossy().into_owned())
+        .collect();
+    req
+}
+
+/// Issue #231: in a tree view the other roots of the job's workspace are at
+/// the same position relative to its tree as on the caller's machine. The
+/// tree `w/wt-a` of repository `core` is at `<view>/src/core`; its roots
+/// `w/specs` and `w/ui/app` (`../specs`, `../ui/app`) are at
+/// `<view>/src/specs` and `<view>/src/ui/app`, bound read-write from their
+/// copies on the node, and the paths the job prints there come back as the
+/// roots' own. Before, the view held only the tree and its target
+/// directory, and `../specs` led into the empty view.
+#[test]
+fn in_a_tree_view_a_job_reads_the_roots_of_its_workspace_beside_its_tree() {
+    let test = "in_a_tree_view_a_job_reads_the_roots_of_its_workspace_beside_its_tree";
+    let Some(f) = same_path_view_or_skip(test) else {
+        return;
+    };
+    let view = f.root.join("view");
+    let w = f.root.join("home/w");
+    let tree = w.join("wt-a");
+    let specs = w.join("specs");
+    let app = w.join("ui/app");
+    std::fs::create_dir_all(specs.join("docs")).unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(specs.join("docs/spec.txt"), "the spec\n").unwrap();
+    std::fs::write(app.join("page.txt"), "the page\n").unwrap();
+    let script = "set -e
+         echo \"pwd=$(pwd | tr / :)\"
+         cat ../specs/docs/spec.txt ../ui/app/page.txt
+         echo written > ../specs/written
+         echo \"at $(cd ../specs && pwd)/docs/spec.txt\"";
+    let r = run(&f, rooted(&f, &tree, &[&specs, &app], script));
+    assert_eq!(r.code, 0, "{r:?}");
+    let v = view.to_string_lossy().replace('/', ":");
+    for want in [
+        format!("pwd={v}:src:core"),
+        "the spec".to_string(),
+        "the page".to_string(),
+        format!("at {}/docs/spec.txt", specs.display()),
+    ] {
+        assert!(r.out.lines().any(|l| l == want), "{want} in {r:?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(specs.join("written")).unwrap(),
+        "written\n",
+        "the root is bound read-write"
+    );
+}
+
 /// `sccache` from `PATH`, or `None` with the reason printed.
 fn sccache_or_skip(test: &str) -> Option<PathBuf> {
     let path = std::env::var("PATH").unwrap_or_default();
