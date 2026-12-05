@@ -2243,7 +2243,7 @@ impl Server {
         // toolchain adds none of these variables, so `base` has them as the
         // job gets them.
         let cache_env = (tc.name() == "rust").then(|| crate::sccache::cache_env(&base));
-        let warnings = cache_env
+        let mut warnings = cache_env
             .as_ref()
             .map(crate::sccache::cache_warnings)
             .unwrap_or_default();
@@ -2783,33 +2783,48 @@ impl Server {
         // A synced cargo job in a tree view (`--tree-view`, `crate::view`):
         // every tree of its repository builds at the same two paths, so the
         // compile cache serves one tree what another compiled. Inside the
-        // memory scope, like the sandbox.
+        // memory scope, like the sandbox. The other roots of its workspace
+        // are in the view beside the tree, as on the client; a job with a
+        // root the view has no place for runs at its real path, where its
+        // roots are, and is told why.
         let mut view_rewrite = Vec::new();
         let mut job_view = None;
+        let mut view_note = None;
         if let (Some(view), Some(ws)) = (&self.cfg.tree_view, &req.workspace)
             && tc.name() == "rust"
             && let Ok(tree) = self.tree(ws)
         {
-            let target = self.job_target(ws);
-            let out = self.cache_count_file(id);
-            let _ = std::fs::remove_file(&out);
-            let job = crate::view::Job {
-                repo: &req.repo,
-                tree: &tree,
-                target: &target,
-                cwd: &cwd,
-                client: &ws.client_root,
-                count: self
-                    .cfg
-                    .cache_counter
-                    .as_deref()
-                    .map(|exe| crate::view::Count { exe, out: &out }),
-            };
-            let w = view.wrap(&job, env, argv);
-            argv = w.argv;
-            env = w.env;
-            view_rewrite = w.rewrite;
-            job_view = Some(w.view);
+            let others: Vec<PathBuf> = req.extra_trees.iter().map(PathBuf::from).collect();
+            match view.roots(&req.repo, Path::new(&ws.client_root), &others) {
+                Ok(roots) => {
+                    let target = self.job_target(ws);
+                    let out = self.cache_count_file(id);
+                    let _ = std::fs::remove_file(&out);
+                    let job = crate::view::Job {
+                        repo: &req.repo,
+                        tree: &tree,
+                        target: &target,
+                        cwd: &cwd,
+                        client: &ws.client_root,
+                        roots: &roots,
+                        count: self
+                            .cfg
+                            .cache_counter
+                            .as_deref()
+                            .map(|exe| crate::view::Count { exe, out: &out }),
+                    };
+                    let w = view.wrap(&job, env, argv);
+                    argv = w.argv;
+                    env = w.env;
+                    view_rewrite = w.rewrite;
+                    job_view = Some(w.view);
+                }
+                Err(why) => {
+                    let note = format!("tree view not used: {why}; the job runs at its real path");
+                    warnings.push(note.clone());
+                    view_note = Some(note);
+                }
+            }
         }
         if let Some(mem) = &self.cfg.memory_max {
             let mut wrap: Vec<String> = [
@@ -2930,6 +2945,7 @@ impl Server {
                 l.pumps = pumps;
                 l.rewrite = rewrite;
                 l.job.view = job_view;
+                l.job.warnings.extend(view_note);
                 seeded_from.clone_from(&l.job.seeded_from);
             }
             let _ = tx.send(Frame::Start {

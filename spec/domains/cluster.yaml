@@ -79,13 +79,21 @@ types:
   # paths share no entry. A node with a tree view runs each synced cargo job in a mount namespace
   # of its own, with a tmpfs over the view directory: the job's tree and its target directory are
   # bound at two paths named by the repository alone, and no other job's tree is there.
+  # Issue #231: the other roots of the job's workspace (`--root`, `.slot.toml` `roots`) are in the
+  # view too, each at the same position relative to the tree as on the caller's machine, so a path
+  # the job's tests take relative to the tree (`../specs/…`) reaches the root. A root has a place
+  # only when it lies beside the tree there (`../<path>`): a root further up would land outside
+  # `<view>/src`, next to the target directories, and a root at `../<repository>` on the tree's own
+  # place. A job with such a root runs without the view, at its real path, where its roots are as
+  # on the caller's machine; it is told why in one line and its record has no view.
   - name: slot.cluster.TreeView
     kind: struct
     naming:
-      summary: Where a cargo job on a node saw its tree and its target directory. Every tree of one repository is at the same two paths; each job sees only its own tree and its own target directory there.
+      summary: Where a cargo job on a node saw its tree, its target directory and the other roots of its workspace. Every tree of one repository is at the same two paths; each job sees only its own tree, its own target directory and its own roots there.
     fields:
       - {name: source, type: String, summary: "`<view>/src/<repository>`: the job's own tree, bound there in the job's own mount namespace."}
       - {name: target, type: String, summary: "`<view>/target/<repository>`: the tree's own target directory, bound there; the directory stays per tree on the node."}
+      - {name: roots, type: Optional<List<String>>, summary: "Where the view held the other roots of the job's workspace (`--root`, `.slot.toml` `roots`; issue #231): a root `../<path>` of the tree on the caller's machine at `<view>/src/<path>`, bound read-write from the root's synced copy on the node, so the root is at the same position relative to `source` as on the caller's machine. A root that lies in another root is reached through that one and has no entry. Absent when the workspace has no other root."}
 
   # The job's sccache clients compile in the job and report each compile to the server; the node
   # sums those reports per job on their way to the server (`slot __cache-count`).
@@ -326,7 +334,7 @@ entities:
         summary: The job's id in the remote node's own job log, not an id of this log (§ 3.7).
       - name: view
         type: Optional<slot.cluster.TreeView>
-        summary: Where the job saw its tree and target directory, when its node has a tree view and the job is a synced cargo job; absent for every other job.
+        summary: Where the job saw its tree, target directory and other roots, when its node has a tree view and the job is a synced cargo job; absent for every other job, and for a job with a root the view has no place for (one outside `<view>/src` or on the tree's own place, issue #231), which runs at its real path.
       - name: cache
         type: Optional<slot.cluster.CacheCounts>
         summary: What the compile cache did for the job, from its own sccache clients; only a job in a tree view has it, and only when its node's sccache server was reachable as it started.

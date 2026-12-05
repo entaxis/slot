@@ -350,6 +350,12 @@ pub struct JobView {
     /// `<view>/target/<repository>`, where the tree's own target directory
     /// was bound.
     pub target: String,
+    /// Where the other roots of the job's workspace were bound
+    /// (`crate::view::TreeView::roots`): a root `../<path>` of the tree at
+    /// `<view>/src/<path>`, its position relative to the tree as on the
+    /// client. Absent when the workspace has no other root.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roots: Vec<String>,
 }
 
 /// The time a job waited for one kind of reason ([`Job::waits`]).

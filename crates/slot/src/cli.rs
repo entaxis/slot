@@ -382,7 +382,10 @@ pub struct ServeArgs {
     /// (bubblewrap) where its tree is at `<DIR>/src/<repository>` and its
     /// target directory at `<DIR>/target/<repository>`: every tree of a
     /// repository builds at the same paths, so the compile cache serves one
-    /// tree what another compiled. Each job sees only its own tree there.
+    /// tree what another compiled. Each job sees only its own tree there,
+    /// and the other roots of its workspace at the same position relative
+    /// to it as on the client (`../specs` at `<DIR>/src/specs`); a job with
+    /// a root further up runs at its real path.
     /// The job's sccache clients compile themselves (`SCCACHE_CLIENT_SIDE=1`);
     /// its output names the real paths. `DIR` must exist; it is hidden from
     /// the jobs. Without a working `bwrap` the daemon does not start.

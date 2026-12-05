@@ -1971,6 +1971,37 @@ record (`cache`: `hits`, `misses`, `not_cacheable`, `writes`, `errors`) next to 
 paths. The cluster specification declares both (`spec/domains/cluster.yaml`:
 `slot.cluster.TreeView`, `slot.cluster.CacheCounts`, `Job.view`, `Job.cache`).
 
+**Found after 0.55.0: the other roots of the workspace were not in the view (#231).** A
+consumer's tests in a cargo job on a node read a file of a root its `.slot.toml` names (`roots =
+["../specs", …]`) by a path relative to the tree, and failed with `<dir>/src/core/../specs/…: No
+such file or directory`. The roots reached the node at their own paths, but the view held only
+the tree and its target directory, and `..` of the tree led into the tmpfs; a job that is not
+cargo runs at its real path and saw them. Each root `../<rest>` of the tree on the client
+(`Request::extra_trees`, which holds the `.slot.toml` roots and the `--root` ones) is now bound
+at `<dir>/src/<rest>` from its copy on the node (`TreeView::roots`), after the tree and the
+target directory. The output rewrites each place back to the root's path, the longest view path
+first, so `<dir>/src/core` and a root's `<dir>/src/core-ui` or `<dir>/src/co` do not take each
+other's paths; the record's `view.roots` names the places. A root in the tree or in another root
+is reached through that one.
+
+A root with no place in the view is not bound, and the job runs without the view: one further up
+than `../` would land beside `<dir>/target` or above `<dir>`, the directory that holds the tree
+would be `<dir>/src` itself, and `../<repository>`, when the tree's own directory has another
+name, would be on the tree's place. Such a job runs at its real path, where every root is where
+the client has it, with `slot: warning: tree view not used: …` (the root and the place it would
+have had) on its stderr and in its record's `warnings`. Falling back keeps the job's result: the
+view only lets trees share the compile cache, and the job without it builds as it did before
+0.54.0, while a refusal would fail a build that runs at its real path. The cost is the shared
+cache for that job: a tree at a deeper path than its roots (a worktree under a directory of
+worktrees, with roots beside the main checkout) builds at its own path.
+
+The cache key stays stable: a root's place depends only on its position relative to the tree, so
+every tree of a repository with the same layout sees its roots at the same paths, and a crate of a
+root (a path dependency) keys the same in each. The tests:
+`in_a_tree_view_a_job_reads_the_roots_of_its_workspace_beside_its_tree` (before the change, exit
+1 with `cat: ../specs/docs/spec.txt: No such file or directory`) and
+`in_a_tree_view_a_job_with_a_root_the_view_has_no_place_for_runs_at_its_real_path`.
+
 The rest of this section is the measurement and proposal of 2026-11-26. The view below was made by a probe inside its own jobs
 (`contrib/cache-key-probe.sh both`), on one build node: Amazon Linux 2023, kernel 6.18,
 bubblewrap 0.12.0, `unshare` of util-linux 2.37.4, sccache 0.18.0, rustc 1.100.0,
