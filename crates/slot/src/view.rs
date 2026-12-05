@@ -19,6 +19,13 @@
 //! namespace and cannot read the view's paths; the job's sccache clients
 //! compile themselves (`SCCACHE_CLIENT_SIDE=1`) and use the server only as
 //! the store. The job's output names the real paths again ([`Wrapped::rewrite`]).
+//!
+//! The other roots of the job's workspace (`--root`, `.slot.toml` `roots`,
+//! `crate::roots`) are in the view at the same position relative to the
+//! tree as on the caller's machine ([`TreeView::roots`]): a root `../specs`
+//! of the tree is at `<dir>/src/specs`, bound from its synced copy on this
+//! host. A root further up, or one at `../<repository>`, has no place
+//! there: the daemon then runs the job without the view.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -62,10 +69,25 @@ pub struct Wrapped {
     /// The job's environment with the view's target directory and
     /// [`CLIENT_SIDE`].
     pub env: Vec<String>,
-    /// `(view path, real path)` pairs for the job's output.
+    /// `(view path, real path)` pairs for the job's output, the longest
+    /// view path first: at each position the first pair that matches wins,
+    /// so `<dir>/src/core` does not take `<dir>/src/core-ui` and
+    /// `<dir>/src/co` does not take `<dir>/src/core`.
     pub rewrite: Vec<(String, String)>,
-    /// The two paths, for the job's record.
+    /// The paths, for the job's record.
     pub view: crate::types::JobView,
+}
+
+/// A root of a job's workspace other than its tree, and where the view
+/// holds it ([`TreeView::roots`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    /// The root's path on the caller's machine, where its synced copy is on
+    /// this host (same-path mode): bound into the view from there.
+    pub path: PathBuf,
+    /// Where the job sees it: `<dir>/src/<rest>` for a root `../<rest>` of
+    /// the tree.
+    pub view: PathBuf,
 }
 
 impl TreeView {
@@ -141,10 +163,87 @@ impl TreeView {
         )
     }
 
+    /// Where the view holds `roots`, the other roots of the workspace of a
+    /// job of repository `repo` whose tree is at `client` on the caller's
+    /// machine: each at the same position relative to the tree as there. A
+    /// root `../<rest>` of the tree is at `<dir>/src/<rest>`, beside the
+    /// tree's `<dir>/src/<repository>`. A root in the tree or in another
+    /// root is reached through that one and gets no place of its own.
+    ///
+    /// An error names a root the view has no place for, and the job then
+    /// runs without the view: a root further up than `../` would be outside
+    /// `<dir>/src` (beside the target directories, or above the view), a
+    /// root that holds the tree would be `<dir>/src` itself, and a root
+    /// `../<repository>` (when the tree's own directory has another name)
+    /// would be on the tree's place. So is a path that is not absolute
+    /// without `.` or `..`, and a root that is no directory on this host.
+    pub fn roots(&self, repo: &str, client: &Path, roots: &[PathBuf]) -> Result<Vec<Root>, String> {
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let plain = crate::same_path::plain;
+        if !plain(client) || client.parent().is_none() {
+            return Err(format!(
+                "the job's tree {} is not an absolute path below / without . or ..",
+                client.display()
+            ));
+        }
+        if let Some(r) = roots.iter().find(|r| !plain(r)) {
+            return Err(format!(
+                "root {} is not an absolute path without . or ..",
+                r.display()
+            ));
+        }
+        let base = self.dir.join("src");
+        let (src, _) = self.paths(repo);
+        let beside = client.parent().unwrap_or(client);
+        let mut placed = Vec::new();
+        for (i, r) in roots.iter().enumerate() {
+            let held = r.starts_with(client)
+                || roots
+                    .iter()
+                    .enumerate()
+                    .any(|(j, o)| if o == r { j < i } else { r.starts_with(o) });
+            if held {
+                continue;
+            }
+            let view = match r.strip_prefix(beside) {
+                Ok(rest) if !rest.as_os_str().is_empty() => base.join(rest),
+                _ => {
+                    return Err(format!(
+                        "root {} is not beside the job's tree {}: in the view it would be at {}, \
+                         not below {}",
+                        r.display(),
+                        client.display(),
+                        position(&src, client, r).display(),
+                        base.display()
+                    ));
+                }
+            };
+            if view.starts_with(&src) {
+                return Err(format!(
+                    "root {} would be at {} in the view, the place of the job's tree",
+                    r.display(),
+                    view.display()
+                ));
+            }
+            if !r.is_dir() {
+                return Err(format!("root {} is no directory on this host", r.display()));
+            }
+            placed.push(Root {
+                path: r.clone(),
+                view,
+            });
+        }
+        Ok(placed)
+    }
+
     /// `argv` of `job` in its view: its tree at the view's source path, its
     /// target directory (created when missing) at the view's target path,
-    /// started in its working directory's place below the source path. The
-    /// output's source paths go back to the tree's path on the client. With
+    /// its other roots at their places ([`Self::roots`]), started in its
+    /// working directory's place below the source path. The output's view
+    /// paths go back to the tree's path on the client, the real target
+    /// directory and each root's own path. With
     /// [`Job::count`] the command runs under `slot __cache-count`, which
     /// counts the job's sccache clients on their way to the server the
     /// job's environment names.
@@ -176,10 +275,11 @@ impl TreeView {
             "--bind".into(),
             s(job.target),
             s(&target),
-            "--chdir".into(),
-            s(&cwd),
-            "--".into(),
         ];
+        for r in job.roots {
+            a.extend(["--bind".into(), s(&r.path), s(&r.view)]);
+        }
+        a.extend(["--chdir".into(), s(&cwd), "--".into()]);
         if let Some(c) = &job.count {
             a.extend([
                 s(c.exe),
@@ -217,16 +317,37 @@ impl TreeView {
                 }
             }
         }
+        let mut rewrite = vec![(s(&target), s(job.target)), (s(&src), job.client.into())];
+        rewrite.extend(job.roots.iter().map(|r| (s(&r.view), s(&r.path))));
+        rewrite.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
         Wrapped {
             argv: a,
             env,
-            rewrite: vec![(s(&target), s(job.target)), (s(&src), job.client.into())],
+            rewrite,
             view: crate::types::JobView {
                 source: s(&src),
                 target: s(&target),
+                roots: job.roots.iter().map(|r| s(&r.view)).collect(),
             },
         }
     }
+}
+
+/// Where `root` would be in a view whose tree, at `client` on the caller's
+/// machine, is at `src`: the same position relative to `src`, lexically.
+/// Both paths are absolute without `.` or `..`.
+fn position(src: &Path, client: &Path, root: &Path) -> PathBuf {
+    let common = client
+        .components()
+        .zip(root.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut at = src.to_path_buf();
+    for _ in common..client.components().count() {
+        at.pop();
+    }
+    at.extend(root.components().skip(common));
+    at
 }
 
 /// `slot __cache-count` for a job in a view ([`crate::cache_count`]).
@@ -251,6 +372,9 @@ pub struct Job<'a> {
     pub cwd: &'a Path,
     /// The tree's path on the client.
     pub client: &'a str,
+    /// The other roots of the job's workspace and their places in the view
+    /// ([`TreeView::roots`]).
+    pub roots: &'a [Root],
     /// Counts the job's sccache clients when set.
     pub count: Option<Count<'a>>,
 }
@@ -306,6 +430,7 @@ mod tests {
                     target: &target,
                     cwd: &tree.join("crates/x"),
                     client: &format!("/client/{wt}"),
+                    roots: &[],
                     count: None,
                 },
                 vec![
@@ -339,6 +464,7 @@ mod tests {
                 crate::types::JobView {
                     source: "/srv/view/src/slot".into(),
                     target: "/srv/view/target/slot".into(),
+                    roots: Vec::new(),
                 }
             );
             assert_eq!(
@@ -380,6 +506,7 @@ mod tests {
             target: &root.path().join("t"),
             cwd: &tree,
             client: "/client/wt",
+            roots: &[],
             count: None,
         };
         for (given, want) in [
@@ -421,6 +548,7 @@ mod tests {
                 target: &root.path().join("t"),
                 cwd: &tree,
                 client: "/client/wt",
+                roots: &[],
                 count: Some(Count {
                     exe: Path::new("/usr/local/bin/slot"),
                     out,
@@ -446,6 +574,175 @@ mod tests {
                 .contains(&"SCCACHE_MAX_FRAME_LENGTH=99999999".to_string()),
             "{:?}",
             w.env
+        );
+    }
+
+    /// The roots of a workspace in `<tmp>/w` beside the tree `<tmp>/w/wt-a`
+    /// of repository `core`: `specs`, `ui/app` and `ui` (which holds
+    /// `ui/app`), created as directories; the tree, its `inner` directory,
+    /// and the directory of the roots.
+    fn workspace(tmp: &Path) -> (PathBuf, Vec<PathBuf>) {
+        let w = tmp.join("w");
+        for d in ["wt-a/inner", "specs", "ui/app", "core/x"] {
+            std::fs::create_dir_all(w.join(d)).unwrap();
+        }
+        (
+            w.join("wt-a"),
+            ["specs", "ui/app", "ui"].map(|r| w.join(r)).to_vec(),
+        )
+    }
+
+    /// Each root `../<rest>` of the tree is at `<view>/src/<rest>`, in the
+    /// order named; a root in another root, named again, or in the tree is
+    /// reached through that one and gets no place.
+    #[test]
+    fn a_root_beside_the_tree_is_at_the_same_position_in_the_view() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tree, roots) = workspace(tmp.path());
+        let mut named = roots.clone();
+        named.extend([roots[0].clone(), tree.join("inner")]);
+        let placed = view().roots("core", &tree, &named).unwrap();
+        assert_eq!(
+            placed,
+            [
+                Root {
+                    path: roots[0].clone(),
+                    view: "/srv/view/src/specs".into(),
+                },
+                Root {
+                    path: roots[2].clone(),
+                    view: "/srv/view/src/ui".into(),
+                },
+            ]
+        );
+        assert_eq!(view().roots("core", &tree, &[]).unwrap(), []);
+        assert_eq!(
+            view().roots("core", &tree, &roots[1..2]).unwrap(),
+            [Root {
+                path: roots[1].clone(),
+                view: "/srv/view/src/ui/app".into(),
+            }]
+        );
+    }
+
+    /// A root the view has no place for is refused with the place it would
+    /// have had: further up than `../` (outside `<view>/src`), the
+    /// directory that holds the tree (`<view>/src` itself), `../core` and a
+    /// path in it (the tree's own place, its directory being `wt-a`), a path
+    /// with `..` or a relative one, and a root that is not on this host.
+    #[test]
+    fn a_root_without_a_place_in_the_view_is_refused_with_the_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tree, _) = workspace(tmp.path());
+        let w = tree.parent().unwrap();
+        let up = w.parent().unwrap();
+        let cases = [
+            (
+                up.join("specs"),
+                "in the view it would be at /srv/view/specs, not below /srv/view/src",
+            ),
+            (
+                w.to_path_buf(),
+                "in the view it would be at /srv/view/src, not below /srv/view/src",
+            ),
+            (
+                PathBuf::from("/"),
+                "in the view it would be at /, not below /srv/view/src",
+            ),
+            (
+                w.join("core"),
+                "would be at /srv/view/src/core in the view, the place of the job's tree",
+            ),
+            (
+                w.join("core/x"),
+                "would be at /srv/view/src/core/x in the view, the place of the job's tree",
+            ),
+            (
+                w.join("specs/../.."),
+                "is not an absolute path without . or ..",
+            ),
+            (
+                PathBuf::from("specs"),
+                "is not an absolute path without . or ..",
+            ),
+            (w.join("missing"), "is no directory on this host"),
+        ];
+        for (root, want) in cases {
+            let e = view()
+                .roots("core", &tree, &[w.join("specs"), root.clone()])
+                .unwrap_err();
+            assert!(e.starts_with(&format!("root {} ", root.display())), "{e}");
+            assert!(e.ends_with(want), "{root:?}: {e}");
+        }
+        let e = view()
+            .roots("core", Path::new("wt-a"), &[w.join("specs")])
+            .unwrap_err();
+        assert_eq!(
+            e,
+            "the job's tree wt-a is not an absolute path below / without . or .."
+        );
+    }
+
+    /// The roots are bound after the tree and the target directory; the
+    /// record names their places; the output goes back to each root's own
+    /// path, the longest view path first, so neither the tree's
+    /// `<view>/src/core` nor a root's `<view>/src/co` takes the other's
+    /// paths.
+    #[test]
+    fn a_jobs_roots_are_bound_at_their_places_and_its_output_names_their_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tree, _) = workspace(tmp.path());
+        let w = tree.parent().unwrap();
+        for d in ["co", "core-ui"] {
+            std::fs::create_dir_all(w.join(d)).unwrap();
+        }
+        let roots = view()
+            .roots("core", &tree, &[w.join("co"), w.join("core-ui")])
+            .unwrap();
+        let target = tmp.path().join("t");
+        let wrapped = view().wrap(
+            &Job {
+                repo: "core",
+                tree: &tree,
+                target: &target,
+                cwd: &tree,
+                client: &tree.display().to_string(),
+                roots: &roots,
+                count: None,
+            },
+            vec![],
+            vec!["cargo".into(), "test".into()],
+        );
+        let line = wrapped.argv.join(" ");
+        assert!(
+            line.contains(&format!(
+                "--bind {} /srv/view/target/core --bind {} /srv/view/src/co --bind {} \
+                 /srv/view/src/core-ui --chdir /srv/view/src/core -- cargo test",
+                target.display(),
+                w.join("co").display(),
+                w.join("core-ui").display()
+            )),
+            "{line}"
+        );
+        assert_eq!(
+            wrapped.view.roots,
+            ["/srv/view/src/co", "/srv/view/src/core-ui"]
+        );
+        let mut r = crate::rewrite::Rewriter::pairs(&wrapped.rewrite);
+        let mut out = r.push(
+            b"/srv/view/src/core/a /srv/view/src/core-ui/b /srv/view/src/co/c \
+              /srv/view/target/core/d\n",
+        );
+        out.extend(r.finish());
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!(
+                "{}/a {}/b {}/c {}/d\n",
+                tree.display(),
+                w.join("core-ui").display(),
+                w.join("co").display(),
+                target.display()
+            )
         );
     }
 

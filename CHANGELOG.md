@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- A cargo job in the tree view sees the other roots of its workspace (#231). Since 0.54.0 the
+  view held only the job's tree and its target directory: a root that `.slot.toml` `roots` or
+  `--root` names reached the node at its own path but was not in the view, and a path relative
+  to the tree (`../specs/…`) failed with `No such file or directory`. Each root `../<path>` of the
+  tree is now bound at `<view>/src/<path>`, the same position relative to the tree as on the
+  caller's machine, read-write from its copy on the node; the job's output names the root's own
+  path, and the record's `view.roots` names the places. A job with a root that has no such place
+  (one further up than `../`, or `../<repository>` while the tree's own directory has another
+  name) runs without the view, at its real path where its roots are, and says so in one line
+  (`slot: warning: tree view not used: …`, also in the record's `warnings`).
+
 ## 0.55.0 — 2026-12-04
 
 - A same-path node job no longer runs on a stale git directory (#226). When the sync of its git

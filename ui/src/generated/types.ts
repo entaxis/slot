@@ -37,7 +37,14 @@ source: string,
  * `<view>/target/<repository>`, where the tree's own target directory
  * was bound.
  */
-target: string, };
+target: string, 
+/**
+ * Where the other roots of the job's workspace were bound
+ * (`crate::view::TreeView::roots`): a root `../<path>` of the tree at
+ * `<view>/src/<path>`, its position relative to the tree as on the
+ * client. Absent when the workspace has no other root.
+ */
+roots?: Array<string>, };
 
 export type CacheCounts = { 
 /**

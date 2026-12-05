@@ -7256,6 +7256,71 @@ fn in_a_tree_view_a_job_reads_the_roots_of_its_workspace_beside_its_tree() {
         "written\n",
         "the root is bound read-write"
     );
+    let job = last_logged(&f);
+    let at = |p: &str| view.join(p).display().to_string();
+    assert_eq!(
+        job.view.map(|v| v.roots),
+        Some(vec![at("src/specs"), at("src/ui/app")]),
+        "the record names the roots' places"
+    );
+    assert_eq!(
+        std::fs::read_dir(&view).unwrap().count(),
+        0,
+        "nothing on the host"
+    );
+}
+
+/// Issue #231: a job with a root the view has no place for runs without
+/// the view, at its real path, where its roots are as on the caller's
+/// machine. One line says why, and its record has no view and that line
+/// among its warnings. `../../specs` would be outside `<view>/src`; `../core`
+/// would be on the place of the tree of repository `core`, whose own
+/// directory is `wt-a`.
+#[test]
+fn in_a_tree_view_a_job_with_a_root_the_view_has_no_place_for_runs_at_its_real_path() {
+    let test = "in_a_tree_view_a_job_with_a_root_the_view_has_no_place_for_runs_at_its_real_path";
+    let Some(f) = same_path_view_or_skip(test) else {
+        return;
+    };
+    let home = f.root.join("home");
+    let tree = home.join("w/wt-a");
+    for (root, rel) in [
+        (home.join("specs"), "../../specs"),
+        (home.join("w/core"), "../core"),
+    ] {
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("f.txt"), "the file\n").unwrap();
+        let script = format!(
+            "set -e
+             echo \"pwd=$(pwd | tr / :)\"
+             cat {rel}/f.txt"
+        );
+        let r = run(&f, rooted(&f, &tree, &[&root], &script));
+        assert_eq!(r.code, 0, "{rel}: {r:?}");
+        let real = tree.display().to_string().replace('/', ":");
+        assert!(
+            r.out.lines().any(|l| l == format!("pwd={real}")),
+            "{rel}: {r:?}"
+        );
+        assert!(r.out.lines().any(|l| l == "the file"), "{rel}: {r:?}");
+        let why = format!(
+            "slot: warning: tree view not used: root {} ",
+            root.display()
+        );
+        assert!(r.info.contains(&why), "{rel}: {r:?}");
+        assert!(
+            r.info.contains("; the job runs at its real path"),
+            "{rel}: {r:?}"
+        );
+        let job = last_logged(&f);
+        assert_eq!(job.view, None, "{rel}: {job:?}");
+        assert!(
+            job.warnings
+                .iter()
+                .any(|w| w.starts_with(&format!("tree view not used: root {} ", root.display()))),
+            "{rel}: {job:?}"
+        );
+    }
 }
 
 /// `sccache` from `PATH`, or `None` with the reason printed.

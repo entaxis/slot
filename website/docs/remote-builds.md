@@ -535,6 +535,14 @@ namespace alone: two jobs of one repository that run at once each see their own 
 - A job whose command is not cargo (`slot task check`, `slot sh -c …`) runs at its own paths,
   as before: a container it starts would get the view's paths, which the container daemon
   outside the namespace does not have.
+- The other roots of the job's workspace (`.slot.toml` `roots`, `--root`) are in the view at the
+  same position relative to the tree as on your machine: a root `../specs` of the tree at
+  `<dir>/src/core` is at `<dir>/src/specs`, bound read-write from its copy on the node, and the
+  record's `view.roots` lists the places. Only a root beside the tree (`../<path>`) has a place.
+  A job with a root further up (`../../specs`), or with a root `../<repository>` while the tree's
+  own directory has another name, runs without the view, at its real path where its roots are,
+  and prints `slot: warning: tree view not used: …` with the root and the place it would have
+  had.
 - A binary built in the view holds the view's paths where it reads `env!("CARGO_MANIFEST_DIR")`,
   `env!("OUT_DIR")` or `CARGO_TARGET_TMPDIR`: run on the node in a cargo job it finds them, run
   elsewhere (fetched to the workstation) it does not.
