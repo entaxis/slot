@@ -79,7 +79,7 @@ current directory.
    `.gitignore` re-includes what git re-includes (below `.run/*` a `!.run/revisions/` does,
    below an excluded `.run/` nothing does), and a file git tracks is always sent, whatever a
    `.gitignore` names. A repository nested in the tree that git does not ignore applies its own
-   `.gitignore`. A root that is no git work tree gets rsync's reading of each `.gitignore`. With
+   `.gitignore`. A root that is no git work tree gets rsync's reading of each `.gitignore`. On the node, the copy of each `.gitignore` keeps what a job wrote below a path it names (build output) from the sync's `--delete`. With
    `SLOT_SYNC_IGNORED=1` what git ignores is sent as well (generated files, `node_modules`) and
    only the excludes above leave files out. A job on a build node gets this mode: the node
    wrapper sets it (a caller's `0` wins), and so does the daemon for a job it

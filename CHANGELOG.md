@@ -9,7 +9,8 @@
   files there, got none of them on the node. The sync now reads `git ls-files --others
   --ignored --exclude-standard --directory` in each root and leaves out each path it lists
   (`.git/info/exclude` and `core.excludesFile` included); a repository nested in the root that
-  git does not ignore adds its own list. A root that is no git work tree keeps rsync's reading.
+  git does not ignore adds its own list. A root that is no git work tree keeps rsync's reading. On the node the
+  copy of each `.gitignore` still keeps what a job wrote below a path it names from `--delete`.
   No default changed: a node job still sends what git ignores (`SLOT_SYNC_IGNORED=1` from the
   node wrapper, `spill_sync_ignored` for a handed job); `SLOT_SYNC_IGNORED=0` is now a safe way
   to keep large ignored directories off the node.

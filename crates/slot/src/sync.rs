@@ -170,6 +170,12 @@ impl Default for Bounds {
 pub const SYNC_IGNORED_ENV: &str = "SLOT_SYNC_IGNORED";
 /// The filter that applies every `.gitignore` of a tree.
 pub const GITIGNORE_FILTER: &str = "--filter=:- .gitignore";
+/// The receiver's half of [`GITIGNORE_FILTER`] (`r`): beside git's own list
+/// of what stays here ([`git_ignored_rules`]), which names only what exists
+/// here, the node's copy of each `.gitignore` keeps from `--delete` what a
+/// job wrote there below a path it names (build output). It decides nothing
+/// about what is sent.
+pub const GITIGNORE_KEEP_FILTER: &str = "--filter=:-r .gitignore";
 /// The `.git` rule of a sync to a mirror (not same-path): this tree's
 /// `.git` is not sent, and, the rule being the sender's only (`-s`), it
 /// does not keep the server's from `--delete`. A `.git` an earlier sync or
@@ -634,8 +640,9 @@ fn ignored_in(dir: &Path, prefix: &[u8], rules: &mut Vec<String>) -> Option<()> 
 /// The filter of what git ignores in a tree under `b` ([`git_ignored_rules`]),
 /// read with one `--filter=merge` of a file of its own that lives as long as
 /// this value, so the number of rules is not bounded by the argument list of
-/// one process. None with [`Bounds::send_ignored`]; rsync's reading of
-/// `.gitignore` ([`GITIGNORE_FILTER`]) where git gives no list.
+/// one process, and [`GITIGNORE_KEEP_FILTER`] for the node's side. None with
+/// [`Bounds::send_ignored`]; rsync's reading of `.gitignore`
+/// ([`GITIGNORE_FILTER`]) where git gives no list.
 struct Ignored {
     args: Vec<String>,
     file: Option<std::path::PathBuf>,
@@ -644,12 +651,11 @@ struct Ignored {
 impl Ignored {
     fn of(top: &Path, b: &Bounds) -> Result<Self> {
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let none = || Self {
-            args: Vec::new(),
-            file: None,
-        };
         if b.send_ignored {
-            return Ok(none());
+            return Ok(Self {
+                args: Vec::new(),
+                file: None,
+            });
         }
         let Some(rules) = git_ignored_rules(top) else {
             return Ok(Self {
@@ -657,8 +663,12 @@ impl Ignored {
                 file: None,
             });
         };
+        let keep = GITIGNORE_KEEP_FILTER.to_string();
         if rules.is_empty() {
-            return Ok(none());
+            return Ok(Self {
+                args: vec![keep],
+                file: None,
+            });
         }
         let dir = crate::paths::runtime_dir().unwrap_or_else(std::env::temp_dir);
         let file = dir.join(format!(
@@ -670,7 +680,7 @@ impl Ignored {
         body.push('\n');
         std::fs::write(&file, body).with_context(|| format!("{}", file.display()))?;
         Ok(Self {
-            args: vec![format!("--filter=merge {}", file.display())],
+            args: vec![format!("--filter=merge {}", file.display()), keep],
             file: Some(file),
         })
     }
