@@ -25,8 +25,13 @@
 //! the link (a wrapper on `PATH` that adds `--copy-unsafe-links`), the sync is
 //! refused and the job runs on this machine.
 //!
-//! Every `.gitignore` applies by default. With `SLOT_SYNC_IGNORED=1` what
-//! git ignores is sent too (generated files, `node_modules`). In both modes
+//! What git ignores stays here by default, by git's own list (`git
+//! ls-files --others --ignored --exclude-standard --directory`, so every `!`
+//! line of a `.gitignore` applies as git applies it, and a file git tracks
+//! is always sent; [`git_ignored_rules`]). A tree that is no git work tree
+//! gets rsync's reading of each `.gitignore` ([`GITIGNORE_FILTER`]). With
+//! `SLOT_SYNC_IGNORED=1` what git ignores is sent too (generated files,
+//! `node_modules`). In both modes
 //! cargo's build directories stay here: `<dir>/target` beside each
 //! `Cargo.toml` and any `target` holding `CACHEDIR.TAG` or
 //! `.rustc_info.json` ([`build_dirs`]). While another remote job of the
@@ -165,6 +170,12 @@ impl Default for Bounds {
 pub const SYNC_IGNORED_ENV: &str = "SLOT_SYNC_IGNORED";
 /// The filter that applies every `.gitignore` of a tree.
 pub const GITIGNORE_FILTER: &str = "--filter=:- .gitignore";
+/// The receiver's half of [`GITIGNORE_FILTER`] (`r`): beside git's own list
+/// of what stays here ([`git_ignored_rules`]), which names only what exists
+/// here, the node's copy of each `.gitignore` keeps from `--delete` what a
+/// job wrote there below a path it names (build output). It decides nothing
+/// about what is sent.
+pub const GITIGNORE_KEEP_FILTER: &str = "--filter=:-r .gitignore";
 /// The `.git` rule of a sync to a mirror (not same-path): this tree's
 /// `.git` is not sent, and, the rule being the sender's only (`-s`), it
 /// does not keep the server's from `--delete`. A `.git` an earlier sync or
@@ -505,27 +516,372 @@ pub fn tree_filters(top: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The filters of a tree at `top` under `b`: every `.gitignore` unless
-/// [`Bounds::send_ignored`], and the cargo build directories in both modes.
-fn tree_mode_filters(top: &Path, b: &Bounds) -> Vec<String> {
-    let mut f = Vec::new();
-    if !b.send_ignored {
-        f.push(GITIGNORE_FILTER.to_string());
-    }
-    f.extend(tree_filters(top));
-    f
+/// The output of `git ls-files -z <args>` in `dir`, one entry per path;
+/// `None` when git fails there (no work tree, no git). A caller's
+/// `GIT_DIR` (a job started from a git hook) does not steer it to another
+/// repository.
+fn ls_files(dir: &Path, args: &[&str]) -> Option<Vec<Vec<u8>>> {
+    let out = Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .arg("-C")
+        .arg(dir)
+        .args(["--no-optional-locks", "ls-files", "-z"])
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    Some(
+        out.stdout
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect(),
+    )
 }
 
-/// rsync filters of the extra path `e` of a same-path job under `b`.
-fn extra_filters(e: &same_path::Extra, b: &Bounds) -> Vec<String> {
+/// The path `p` (bytes, as git prints it) as an rsync pattern that matches
+/// it: literal when it holds no wildcard (rsync then compares it as text,
+/// a backslash included); else every wildcard character and backslash
+/// escaped, a line break (which a filter file cannot hold) as `?` and bytes
+/// that are no UTF-8 as `*`, so the pattern still matches it.
+fn git_path_pattern(p: &[u8]) -> String {
+    let plain = std::str::from_utf8(p)
+        .ok()
+        .filter(|s| !s.contains(['*', '?', '[', '\n', '\r']));
+    if let Some(s) = plain {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(p.len() + 4);
+    for chunk in p.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\n' | '\r' => out.push('?'),
+                '*' | '?' | '[' | ']' | '\\' => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                _ => out.push(c),
+            }
+        }
+        if !chunk.invalid().is_empty() {
+            out.push('*');
+        }
+    }
+    out
+}
+
+/// What git ignores in the tree at `top` (#236), as rsync rules anchored at
+/// `top`. `- /<path>` leaves a path out (a directory ends in `/`): git's own
+/// list, `git ls-files --others --ignored --exclude-standard --directory`, so
+/// every `!` line applies as git applies it (nothing is re-included below a
+/// directory a pattern excludes) and a file git tracks is never on it.
+/// `R /<path>` (receiver only) names a file git tracks that a pattern names
+/// (`git ls-files --cached --ignored --exclude-standard`): it came from here,
+/// so the node's `.gitignore` ([`GITIGNORE_KEEP_FILTER`]) does not keep it
+/// from `--delete`.
+///
+/// A repository nested in the tree that git does not ignore (an untracked
+/// checkout, a submodule) adds its own list. git does not carry a
+/// repository's `.gitignore` into one nested in it, rsync's reading did: a
+/// file the nested repository does not track is also left out when a
+/// repository that holds it ignores that path (`git check-ignore
+/// --no-index`); one it tracks is sent.
+///
+/// `None` when `top` is no git work tree, the repository that holds it
+/// ignores it whole, or any git call fails, in `top` or in a nested
+/// repository: rsync's reading of `.gitignore` applies to the whole tree
+/// then ([`GITIGNORE_FILTER`]), never a list that lacks a repository's rules.
+pub fn git_ignored_rules(top: &Path) -> Option<Vec<String>> {
+    let mut rules = Vec::new();
+    ignored_in(top, b"", &[], &mut rules)?;
+    Some(rules)
+}
+
+/// [`git_ignored_rules`] of the repository at `dir`, whose path in the tree
+/// is `prefix` (empty, or ending in `/`), appended to `rules`. `outer`: each
+/// repository that holds `dir`, with the path of `dir` in it (ending in
+/// `/`), whose ignore rules also apply to what `dir` does not track.
+fn ignored_in(
+    dir: &Path,
+    prefix: &[u8],
+    outer: &[(std::path::PathBuf, Vec<u8>)],
+    rules: &mut Vec<String>,
+) -> Option<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let at = |p: &[u8]| git_path_pattern(&[prefix, p].concat());
+    let ignored = ls_files(
+        dir,
+        &["--others", "--ignored", "--exclude-standard", "--directory"],
+    )?;
+    if ignored.iter().any(|p| p == b"./") {
+        // The repository that holds `dir` ignores it whole.
+        return None;
+    }
+    for p in &ignored {
+        rules.push(format!("- /{}", at(p)));
+    }
+    for p in ls_files(dir, &["--cached", "--ignored", "--exclude-standard"])? {
+        rules.push(format!("R /{}", at(&p)));
+    }
+    // What `dir` does not track and does not ignore; a nested repository
+    // is listed as `<path>/`.
+    let mut untracked = ls_files(dir, &["--others", "--exclude-standard"])?;
+    // What `dir` tracks: (mode, path); mode 160000 is a submodule.
+    let stage: Vec<(Vec<u8>, Vec<u8>)> = ls_files(dir, &["--stage"])?
+        .into_iter()
+        .filter_map(|l| {
+            let sp = l.iter().position(|b| *b == b' ')?;
+            let tab = l.iter().position(|b| *b == b'\t')?;
+            Some((l[..sp].to_vec(), l[tab + 1..].to_vec()))
+        })
+        .collect();
+    if !outer.is_empty() {
+        // Each untracked path and each directory above one, so an outer
+        // `build/` leaves the directory out, not only the files in it.
+        let mut asked = std::collections::BTreeSet::new();
+        for p in &untracked {
+            let bare = p.strip_suffix(b"/").unwrap_or(p);
+            asked.insert(bare.to_vec());
+            let mut up = bare;
+            while let Some(i) = up.iter().rposition(|b| *b == b'/') {
+                up = &up[..i];
+                asked.insert(up.to_vec());
+            }
+        }
+        // A directory that holds a file `dir` tracks is never left out
+        // whole: the tracked file is sent, the others are asked one by one.
+        let mut holds_tracked = std::collections::BTreeSet::new();
+        for (_, p) in &stage {
+            let mut up = p.as_slice();
+            while let Some(i) = up.iter().rposition(|b| *b == b'/') {
+                up = &up[..i];
+                holds_tracked.insert(up.to_vec());
+            }
+        }
+        asked.retain(|p| !holds_tracked.contains(p));
+        let mut hit = std::collections::BTreeSet::new();
+        for (repo, rel) in outer {
+            let paths: Vec<Vec<u8>> = asked.iter().map(|p| [rel.as_slice(), p].concat()).collect();
+            for h in check_ignore(repo, &paths)? {
+                if let Some(p) = h.strip_prefix(rel.as_slice()) {
+                    hit.insert(p.to_vec());
+                }
+            }
+        }
+        // A path below one left out needs no rule of its own.
+        let under = |p: &[u8]| {
+            let mut up = p;
+            while let Some(i) = up.iter().rposition(|b| *b == b'/') {
+                up = &up[..i];
+                if hit.contains(up) {
+                    return true;
+                }
+            }
+            false
+        };
+        // Without a trailing `/` the rule takes a file and a directory.
+        for p in hit.iter().filter(|p| !under(p)) {
+            rules.push(format!("- /{}", at(p)));
+        }
+        untracked.retain(|p| {
+            let bare = p.strip_suffix(b"/").unwrap_or(p);
+            !hit.contains(bare) && !under(bare)
+        });
+    }
+    // A nested repository: git lists an untracked one as `<path>/` and a
+    // submodule as a gitlink (mode 160000), and reads neither's ignores.
+    let mut nested: Vec<Vec<u8>> = untracked
+        .into_iter()
+        .filter_map(|p| p.strip_suffix(b"/").map(<[u8]>::to_vec))
+        .collect();
+    nested.extend(
+        stage
+            .iter()
+            .filter(|(mode, _)| mode.as_slice() == b"160000")
+            .map(|(_, p)| p.clone()),
+    );
+    for n in nested {
+        let sub = dir.join(std::ffi::OsStr::from_bytes(&n));
+        if sub.join(".git").symlink_metadata().is_err() {
+            continue;
+        }
+        let rel = [n.as_slice(), b"/"].concat();
+        let mut holders: Vec<(std::path::PathBuf, Vec<u8>)> = outer
+            .iter()
+            .map(|(r, p)| (r.clone(), [p.as_slice(), &rel].concat()))
+            .collect();
+        holders.push((dir.to_path_buf(), rel.clone()));
+        ignored_in(&sub, &[prefix, &rel].concat(), &holders, rules)?;
+    }
+    Some(())
+}
+
+/// The paths of `paths` (relative to the repository at `repo`) that its
+/// ignore rules name, by `git check-ignore --no-index`; `None` when git
+/// fails.
+fn check_ignore(repo: &Path, paths: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
+    use std::io::Write as _;
+    if paths.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut child = Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "--no-optional-locks",
+            "check-ignore",
+            "-z",
+            "--stdin",
+            "--no-index",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut input = Vec::new();
+    for p in paths {
+        input.extend_from_slice(p);
+        input.push(0);
+    }
+    let mut stdin = child.stdin.take()?;
+    // Written on a thread of its own: git answers while it reads, and a
+    // full output pipe would otherwise stop both.
+    let writer = std::thread::spawn(move || stdin.write_all(&input).is_ok());
+    let out = child.wait_with_output().ok()?;
+    let written = writer.join().unwrap_or(false);
+    // 0: some path is ignored, 1: none is; anything else is a failure.
+    if !written || !matches!(out.status.code(), Some(0 | 1)) {
+        return None;
+    }
+    Some(
+        out.stdout
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect(),
+    )
+}
+
+/// The filter of what git ignores in a tree under `b` ([`git_ignored_rules`]),
+/// read with one `--filter=merge` of a file of its own that lives as long as
+/// this value, so the number of rules is not bounded by the argument list of
+/// one process, and [`GITIGNORE_KEEP_FILTER`] for the node's side. None with
+/// [`Bounds::send_ignored`]; rsync's reading of `.gitignore`
+/// ([`GITIGNORE_FILTER`]) where git gives no list or there is no runtime
+/// directory for the file.
+struct Ignored {
+    args: Vec<String>,
+    file: Option<std::path::PathBuf>,
+}
+
+impl Ignored {
+    fn of(top: &Path, b: &Bounds) -> Result<Self> {
+        Self::in_dir(top, b, crate::paths::runtime_dir())
+    }
+
+    /// Whether the node's `.gitignore` keeps ignored paths from `--delete`
+    /// ([`GITIGNORE_KEEP_FILTER`], or the old filter, whose receiver half
+    /// does the same).
+    fn keeps(&self) -> bool {
+        self.args
+            .iter()
+            .any(|a| a == GITIGNORE_KEEP_FILTER || a == GITIGNORE_FILTER)
+    }
+
+    /// [`Ignored::of`] with its rule file in `dir` (the runtime directory),
+    /// made new and readable by its owner only.
+    fn in_dir(top: &Path, b: &Bounds, dir: Option<std::path::PathBuf>) -> Result<Self> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if b.send_ignored {
+            return Ok(Self {
+                args: Vec::new(),
+                file: None,
+            });
+        }
+        let old = || Self {
+            args: vec![GITIGNORE_FILTER.to_string()],
+            file: None,
+        };
+        let Some(dir) = dir else {
+            return Ok(old());
+        };
+        let Some(rules) = git_ignored_rules(top) else {
+            return Ok(old());
+        };
+        let keep = GITIGNORE_KEEP_FILTER.to_string();
+        if rules.is_empty() {
+            return Ok(Self {
+                args: vec![keep],
+                file: None,
+            });
+        }
+        let file = dir.join(format!(
+            "slot-ignored-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        // A file of an earlier process with this pid is not ours to read.
+        let _ = std::fs::remove_file(&file);
+        let mut body = rules.join("\n");
+        body.push('\n');
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)
+            .and_then(|mut f| f.write_all(body.as_bytes()))
+            .with_context(|| format!("{}", file.display()))?;
+        Ok(Self {
+            args: vec![format!("--filter=merge {}", file.display()), keep],
+            file: Some(file),
+        })
+    }
+}
+
+impl Drop for Ignored {
+    fn drop(&mut self) {
+        if let Some(f) = &self.file {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
+/// The filters of a tree at `top` under `b`: what git ignores unless
+/// [`Bounds::send_ignored`] ([`Ignored`], which must outlive the rsync that
+/// reads them), and the cargo build directories in both modes.
+fn tree_mode_filters(top: &Path, b: &Bounds) -> Result<(Vec<String>, Ignored)> {
+    let ignored = Ignored::of(top, b)?;
+    let mut f = ignored.args.clone();
+    f.extend(tree_filters(top));
+    Ok((f, ignored))
+}
+
+/// rsync filters of the extra path `e` of a same-path job under `b`, and
+/// the file of its ignore rules, which must outlive the rsync.
+fn extra_filters(e: &same_path::Extra, b: &Bounds) -> Result<(Vec<String>, Option<Ignored>)> {
     let mut f: Vec<String> = same_path::filters(e.kind)
         .iter()
         .map(|f| (*f).to_string())
         .collect();
+    let mut kept = None;
     if e.kind == same_path::Kind::Tree {
-        f.extend(tree_mode_filters(&e.path, b));
+        let (tf, ignored) = tree_mode_filters(&e.path, b)?;
+        f.extend(tf);
+        kept = Some(ignored);
     }
-    f
+    Ok((f, kept))
 }
 
 /// What a sync may delete on the server.
@@ -1012,10 +1368,16 @@ pub fn sync_extra(e: &same_path::Extra, r: &Remote<'_>, b: &Bounds, delete: Dele
         .map(|dir| lock_workspace(&dir, r.host, &id, b.limit))
         .transpose()?;
     let deadline = Instant::now() + b.limit;
-    let filters = extra_filters(e, b);
+    let (filters, ignored) = extra_filters(e, b)?;
     let (_, files) = preflight(&e.path, &filters, b, deadline)?;
     let list = sent_list(&id, r.host);
     let (ahead, after, _) = match delete {
+        // As in [`sync`]: what the last sync sent and is gone here is
+        // deleted there, also below a path the node's `.gitignore` keeps.
+        Delete::All if ignored.as_ref().is_some_and(Ignored::keeps) => {
+            let (ahead, _, n) = keep_rules(&e.path, &read_sent(list.as_deref()));
+            (ahead, Vec::new(), n)
+        }
         Delete::All => (Vec::new(), Vec::new(), 0),
         Delete::OnlyGone => keep_rules(&e.path, &read_sent(list.as_deref())),
     };
@@ -1284,7 +1646,8 @@ pub fn preflight(
 /// as it is and the job would build the old content. The mirror keeps its
 /// own modification times ([`BY_CONTENT`]).
 ///
-/// Every `.gitignore` applies, unless [`Bounds::send_ignored`]: then what
+/// What git ignores stays here, by git's own list ([`git_ignored_rules`]; a
+/// tracked file is always sent), unless [`Bounds::send_ignored`]: then what
 /// git ignores is sent too (generated files, `node_modules`). cargo's build
 /// directories stay here in both modes ([`tree_filters`]). While another
 /// live job of the same tree is named in the tree-job registry `jobs`
@@ -1314,10 +1677,8 @@ pub fn sync(
     } else {
         MIRROR_GIT_FILTER
     };
-    let mut filters = Vec::new();
-    if !b.send_ignored {
-        filters.push(GITIGNORE_FILTER.to_string());
-    }
+    let ignored = Ignored::of(top, b)?;
+    let mut filters = ignored.args.clone();
     filters.push(git.to_string());
     filters.extend(excludes.iter().map(|x| format!("--exclude={x}")));
     filters.extend(tree_filters(top));
@@ -1333,6 +1694,13 @@ pub fn sync(
                 if gone == 1 { "" } else { "s" }
             );
             (keep_filter(list.as_deref(), &ahead)?, after)
+        }
+        // The node's `.gitignore` keeps ignored paths from `--delete`
+        // ([`GITIGNORE_KEEP_FILTER`]); a file the last sync sent and that
+        // is gone here came from here and is deleted there all the same.
+        None if ignored.keeps() => {
+            let (ahead, _, _) = keep_rules(top, &read_sent(list.as_deref()));
+            (keep_filter(list.as_deref(), &ahead)?, Vec::new())
         }
         None => (Vec::new(), Vec::new()),
     };
@@ -1462,6 +1830,91 @@ fn dry_run(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_git_path_becomes_a_pattern_that_matches_it() {
+        assert_eq!(git_path_pattern(b".run/records/"), ".run/records/");
+        assert_eq!(git_path_pattern(b"a\\b"), "a\\b");
+        assert_eq!(git_path_pattern(b"a\\b*"), "a\\\\b\\*");
+        assert_eq!(git_path_pattern(b"x[1]*?.log"), "x\\[1\\]\\*\\?.log");
+        assert_eq!(git_path_pattern(b"we\nird"), "we?ird");
+        assert_eq!(git_path_pattern(b"bad\xffname/"), "bad*name/");
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args([
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?}");
+    }
+
+    /// Review of #236, H4: no rule file outside the runtime directory (the
+    /// old filter then), and one made there is new and its owner's only.
+    #[test]
+    fn the_rule_file_is_made_only_in_the_runtime_directory_for_its_owner() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let top = root.join("repo");
+        write(&top.join(".gitignore"), "*.log\n");
+        write(&top.join("x.log"), "ignored\n");
+        git_in(&top, &["init", "-q"]);
+        git_in(&top, &["add", ".gitignore"]);
+        git_in(&top, &["commit", "-qm", "a"]);
+        let b = test_bounds();
+        let none = Ignored::in_dir(&top, &b, None).unwrap();
+        assert_eq!(none.args, [GITIGNORE_FILTER]);
+        assert!(none.file.is_none());
+        let run = root.join("run");
+        std::fs::create_dir(&run).unwrap();
+        let i = Ignored::in_dir(&top, &b, Some(run.clone())).unwrap();
+        let f = i.file.clone().unwrap();
+        assert!(f.starts_with(&run), "{}", f.display());
+        let mode = std::fs::metadata(&f).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        drop(i);
+        assert!(!f.exists(), "the rule file outlived its sync");
+    }
+
+    #[test]
+    fn git_gives_the_ignore_rules_of_a_work_tree_only() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        // No work tree: rsync's reading of `.gitignore` applies.
+        let plain = root.join("plain");
+        write(&plain.join(".gitignore"), "x\n");
+        assert_eq!(git_ignored_rules(&plain), None);
+        let top = root.join("repo");
+        write(&top.join(".gitignore"), "/out/\n*.log\n/skip/\n");
+        write(&top.join("out/a"), "a\n");
+        write(&top.join("t.log"), "tracked\n");
+        write(&top.join("u.log"), "untracked\n");
+        write(&top.join("skip/inner/f"), "f\n");
+        git_in(&top, &["init", "-q"]);
+        git_in(&top, &["add", "-f", ".gitignore", "t.log"]);
+        git_in(&top, &["commit", "-qm", "a"]);
+        assert_eq!(
+            git_ignored_rules(&top).unwrap(),
+            ["- /out/", "- /skip/", "- /u.log", "R /t.log"]
+        );
+        // A root inside the repository: its paths are relative to it.
+        write(&top.join("sub/.gitignore"), "*.tmp\n");
+        write(&top.join("sub/a.tmp"), "a\n");
+        assert_eq!(git_ignored_rules(&top.join("sub")).unwrap(), ["- /a.tmp"]);
+        // A root the repository ignores whole: no list from git.
+        assert_eq!(git_ignored_rules(&top.join("skip/inner")), None);
+    }
 
     /// A node reached through a fake ssh that runs the server's command in
     /// `<root>/node` (its home) and writes that command line to
@@ -2259,18 +2712,21 @@ mod tests {
             send_ignored: true,
             ..test_bounds()
         };
-        let f = extra_filters(&e, &ignored);
+        let f = extra_filters(&e, &ignored).unwrap().0;
         assert!(f.contains(&"--exclude=/c/target".to_string()), "{f:?}");
         assert!(f.contains(&"--exclude=/target".to_string()), "{f:?}");
         assert!(!f.iter().any(|x| x.contains(".gitignore")), "{f:?}");
-        let f = extra_filters(&e, &test_bounds());
+        let f = extra_filters(&e, &test_bounds()).unwrap().0;
         assert!(f.contains(&"--exclude=/c/target".to_string()), "{f:?}");
         assert!(f.contains(&GITIGNORE_FILTER.to_string()), "{f:?}");
         let g = same_path::Extra {
             path: top.to_path_buf(),
             kind: same_path::Kind::Git,
         };
-        assert_eq!(extra_filters(&g, &test_bounds()), ["--exclude=*.lock"]);
+        assert_eq!(
+            extra_filters(&g, &test_bounds()).unwrap().0,
+            ["--exclude=*.lock"]
+        );
     }
 
     #[test]

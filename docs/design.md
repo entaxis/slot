@@ -77,8 +77,21 @@ A single static binary on `PATH` (Go; see §10).
 - Workspace id: `sha256(hostname + git toplevel path)[:16]`. A worktree under `trees/` gets its own
   id, so parallel worktrees never share a source mirror.
 - Sync: `rsync -a --delete --exclude=/target/` over a persistent ssh `ControlMaster` socket,
-  without `.git` and cargo build directories. The client's own default applies every
-  `.gitignore` (`--filter=':- .gitignore'`); `SLOT_SYNC_IGNORED=1` sends what git ignores too. A
+  without `.git` and cargo build directories. The client's own default leaves out what git
+  ignores, by git's own list (`git ls-files --others --ignored --exclude-standard --directory`,
+  one anchored `- /<path>` rule each, read from a merge filter file; a nested repository git does
+  not ignore adds its own list): `!` lines apply as git applies them and a tracked file is always
+  sent (#236). Before, `--filter=':- .gitignore'` applied no `!` line and dropped tracked files a
+  pattern named; it stays for a root that is no git work tree, when any git call fails in the
+  root or a nested repository, and without a runtime directory for the rule file. In a nested
+  repository an untracked file an outer `.gitignore` names stays here too (`git check-ignore
+  --no-index` in each repository that holds it). The receiver keeps its half,
+  `--filter=:-r .gitignore`: the node's copy of each `.gitignore` keeps what a job wrote below a
+  path it names from `--delete`, since git lists only what exists here. `R` rules ahead of it
+  let `--delete` take what came from here: tracked files a pattern names (`git ls-files
+  --cached --ignored --exclude-standard`) and files the last sync sent that are gone here. A
+  nested repository's `.git` is still sent (#239).
+  `SLOT_SYNC_IGNORED=1` sends what git ignores too. A
   node job gets the second: the node wrapper `contrib/slot-wrapper` sets `SLOT_SYNC_IGNORED=1` (a
   caller's `0` wins), and a job the daemon hands to a node gets it too (`spill_sync_ignored`).
   The node builds what this host builds, generated inputs and local configuration included: a
@@ -148,7 +161,7 @@ prints a toplevel): a checkout nested in the tree (a git-ignored tool checkout) 
 stamp the outer tree's commit, so a consumer takes the three only when git names
 `SLOT_GIT_TOPLEVEL` as its toplevel or names none (a mirror has no `.git`). A
 working directory the tree sync leaves out (under a toolchain exclude or
-`git check-ignore`) is synced on its own with the `.gitignore` filter and `--exclude=/target/`.
+`git check-ignore`) is synced on its own with the `.gitignore` filter (git ignores it whole, so it has no list of git's) and `--exclude=/target/`.
 Outside any git checkout the working directory is the tree, unless it is the same-path root or
 above it, lies directly under it, or holds a repository within two levels
 (`same_path::tree_refusal`, checked before any sync; a folder that cannot be read is refused):

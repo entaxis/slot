@@ -73,8 +73,17 @@ current directory.
    excludes for `.git` (a `.git` the mirror holds is deleted; the job gets the
    [git state](#git-state-of-the-job) in variables), the toolchain's output directories (`/target`) and cargo's build
    directories: `<dir>/target` beside every `Cargo.toml`, and any directory named `target` that
-   holds `CACHEDIR.TAG` or `.rustc_info.json`. By default every `.gitignore` applies too, so an
-   ignored file (`.env`, a local settings file, a nested checkout) stays on the workstation. With
+   holds `CACHEDIR.TAG` or `.rustc_info.json`. By default what git ignores stays on the
+   workstation too (`.env`, a local settings file, a nested checkout). The list is git's own
+   (`git ls-files --others --ignored --exclude-standard --directory`): a `!` line of a
+   `.gitignore` re-includes what git re-includes (below `.run/*` a `!.run/revisions/` does,
+   below an excluded `.run/` nothing does), and a file git tracks is always sent, whatever a
+   `.gitignore` names. A repository nested in the tree that git does not ignore applies its own
+   `.gitignore`, and a file it does not track also stays here when an outer `.gitignore` names
+   it. A root that is no git work tree, or one where a git call fails, gets rsync's reading of
+   each `.gitignore`. On the node, the copy of each `.gitignore` keeps what a job wrote below a
+   path it names (build output) from the sync's `--delete`; a file that came from here (tracked,
+   or sent by the last sync) is deleted there once it is gone here. With
    `SLOT_SYNC_IGNORED=1` what git ignores is sent as well (generated files, `node_modules`) and
    only the excludes above leave files out. A job on a build node gets this mode: the node
    wrapper sets it (a caller's `0` wins), and so does the daemon for a job it
@@ -1241,7 +1250,7 @@ spill = true
 - `spill_sync_ignored` (default `true`): a handed job whose caller set no `SLOT_SYNC_IGNORED`
   gets `SLOT_SYNC_IGNORED=1`, so its sync sends what git ignores, as a job of the node route
   does. Without it, a node would read an ignored file (a generated input) from an earlier sync of
-  its mirror. A caller's `SLOT_SYNC_IGNORED=0` keeps every `.gitignore` applied. The job's record
+  its mirror. A caller's `SLOT_SYNC_IGNORED=0` leaves out what git ignores, as git reads it. The job's record
   names the mode in `sync_ignored`.
 
 A node takes at most its free slots from its last answer, less the jobs handed to it in the last

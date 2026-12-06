@@ -4890,7 +4890,11 @@ fn the_eviction_mark_is_set_at_run_time_saved_and_looked_at_once() {
 
     let v = view(put_evict_below(&f, r#"{"evict_below_gb":50}"#));
     assert_eq!((v.evict_below_gb, v.floor), (Some(50.0), 50 * GB));
-    wait_for_jobs(&f, "the look at the new mark", || !target.exists());
+    // The pass deletes the directory first and records its report after
+    // the whole pass: wait for the report, not for the directory alone.
+    wait_for_jobs(&f, "the look at the new mark", || {
+        !target.exists() && !f.server.state().evict.last.is_empty()
+    });
     let e = f.server.state().evict;
     assert_eq!((e.floor, e.raised_from), (50 * GB, 0), "{e:?}");
     assert_eq!(e.last.len(), 1, "{e:?}");
