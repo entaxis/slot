@@ -252,6 +252,71 @@ fn a_root_named_on_the_command_line_is_synced_like_the_jobs_own_tree() {
     );
 }
 
+/// Issue #234: a root named through a symbolic link reaches the node at
+/// the path the job names it by. `../core` of the tree `w/a` is the link
+/// `w/core -> elsewhere/core`, and `../ws/demos/ui` goes through the link
+/// `w/ws -> ../elsewhere/ws`, a level below the same-path root as on a
+/// workstation. The node is this machine, so its first ssh call
+/// takes both links away, as on a node that never had them; the roots
+/// themselves stay at their resolved paths. The job reads a file through
+/// each link, and each link is back after the job, with the target text
+/// the caller's machine had. Before, only the resolved paths were synced
+/// and the job failed with `No such file or directory`.
+#[test]
+fn a_root_named_through_a_link_is_at_that_path_on_the_node() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let w = root.join("w");
+    std::fs::create_dir(&w).unwrap();
+    let (a, _) = repository(&w);
+    let core = root.join("elsewhere/core");
+    let ui = root.join("elsewhere/ws/demos/ui");
+    for (dir, file) in [(&core, "core.txt"), (&ui, "ui.txt")] {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q"]);
+        std::fs::write(dir.join(file), format!("the {file}\n")).unwrap();
+    }
+    std::os::unix::fs::symlink(&core, w.join("core")).unwrap();
+    std::os::unix::fs::symlink("../elsewhere/ws", w.join("ws")).unwrap();
+    std::fs::write(
+        a.join(".slot.toml"),
+        "roots = [\"../core\", \"../ws/demos/ui\"]\n",
+    )
+    .unwrap();
+    let d = Daemon::start_with(&["--same-path-root".as_ref(), root.as_os_str()]);
+    let away = root.join("away");
+    std::fs::create_dir(&away).unwrap();
+    let before = format!(
+        "[ -e {away}/done ] || {{ mv {w}/core {w}/ws {away}/ && touch {away}/done; }}",
+        away = away.display(),
+        w = w.display(),
+    );
+    let ssh = forced_ssh_with(
+        &root,
+        &d,
+        &before,
+        &format!("--same-path-root {}", root.display()),
+    );
+    let argv = ["cat", "../core/core.txt", "../ws/demos/ui/ui.txt"];
+    let out = remote_call_env(&d, &ssh, &a, &argv, SAME_PATH);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(away.join("done").exists(), "ssh never ran: {err}");
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "the core.txt\nthe ui.txt\n",
+        "{err}"
+    );
+    assert_eq!(std::fs::read_link(w.join("core")).unwrap(), core);
+    assert_eq!(
+        std::fs::read_link(w.join("ws")).unwrap(),
+        Path::new("../elsewhere/ws")
+    );
+    let log = ssh_calls(&root);
+    assert_eq!(synced_to(&log, &core).len(), 1, "core not synced: {log}");
+    assert_eq!(synced_to(&log, &ui).len(), 1, "ui not synced: {log}");
+}
+
 /// A `--root` that does not exist ends the call with exit 2 before
 /// anything is synced or run.
 #[test]
