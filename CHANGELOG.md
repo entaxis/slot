@@ -8,10 +8,14 @@
   names: a repository that ignores `.run/` and re-includes `!.run/revisions/`, with tracked
   files there, got none of them on the node. The sync now reads `git ls-files --others
   --ignored --exclude-standard --directory` in each root and leaves out each path it lists
-  (`.git/info/exclude` and `core.excludesFile` included); a repository nested in the root that
-  git does not ignore adds its own list. A root that is no git work tree keeps rsync's reading. On the node the
-  copy of each `.gitignore` still keeps what a job wrote below a path it names from `--delete`.
-  No default changed: a node job still sends what git ignores (`SLOT_SYNC_IGNORED=1` from the
+  (`.git/info/exclude` and `core.excludesFile` included). A repository nested in the root that
+  git does not ignore adds its own list, and a file it does not track is also left out when an
+  outer `.gitignore` names it (`git check-ignore --no-index`), as rsync's reading did. A root
+  that is no git work tree, a git call that fails anywhere in the root, or a sync with no
+  runtime directory keeps rsync's reading; the rule file is made new, mode 0600, in the
+  runtime directory only. On the node the copy of each `.gitignore` still keeps what a job
+  wrote below a path it names from `--delete`; a tracked file a pattern names and a file the
+  last sync sent are deleted there once they are gone here. No default changed: a node job still sends what git ignores (`SLOT_SYNC_IGNORED=1` from the
   node wrapper, `spill_sync_ignored` for a handed job); `SLOT_SYNC_IGNORED=0` is now a safe way
   to keep large ignored directories off the node.
 - A root of a node job's workspace named through a symbolic link is at that path on the node

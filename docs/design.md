@@ -82,9 +82,15 @@ A single static binary on `PATH` (Go; see §10).
   one anchored `- /<path>` rule each, read from a merge filter file; a nested repository git does
   not ignore adds its own list): `!` lines apply as git applies them and a tracked file is always
   sent (#236). Before, `--filter=':- .gitignore'` applied no `!` line and dropped tracked files a
-  pattern named; it stays only for a root that is no git work tree. The receiver keeps its half,
+  pattern named; it stays for a root that is no git work tree, when any git call fails in the
+  root or a nested repository, and without a runtime directory for the rule file. In a nested
+  repository an untracked file an outer `.gitignore` names stays here too (`git check-ignore
+  --no-index` in each repository that holds it). The receiver keeps its half,
   `--filter=:-r .gitignore`: the node's copy of each `.gitignore` keeps what a job wrote below a
-  path it names from `--delete`, since git lists only what exists here.
+  path it names from `--delete`, since git lists only what exists here. `R` rules ahead of it
+  let `--delete` take what came from here: tracked files a pattern names (`git ls-files
+  --cached --ignored --exclude-standard`) and files the last sync sent that are gone here. A
+  nested repository's `.git` is still sent (#239).
   `SLOT_SYNC_IGNORED=1` sends what git ignores too. A
   node job gets the second: the node wrapper `contrib/slot-wrapper` sets `SLOT_SYNC_IGNORED=1` (a
   caller's `0` wins), and a job the daemon hands to a node gets it too (`spill_sync_ignored`).

@@ -431,8 +431,13 @@ fn an_outer_gitignore_still_keeps_untracked_files_of_a_nested_repository_here() 
         &nested.join("conf/.env"),
         "tracked by the nested repository\n",
     );
+    write(&nested.join("gen/build/keep"), "tracked below build/\n");
+    write(&nested.join("gen/build/o"), "built\n");
     git_init(&nested);
-    git(&nested, &["add", "-f", "code", "conf/.env"]);
+    git(
+        &nested,
+        &["add", "-f", "code", "conf/.env", "gen/build/keep"],
+    );
     git(&nested, &["commit", "-qm", "nested"]);
     let (home, ssh) = fake_node(&root);
     let r = remote(&ssh, false);
@@ -451,6 +456,14 @@ fn an_outer_gitignore_still_keeps_untracked_files_of_a_nested_repository_here() 
     assert!(
         !m.join("vendor/x/build").exists(),
         "vendor/x/build reached the node"
+    );
+    assert!(
+        m.join("vendor/x/gen/build/keep").is_file(),
+        "a tracked file below a directory an outer rule names did not reach the node"
+    );
+    assert!(
+        !m.join("vendor/x/gen/build/o").exists(),
+        "vendor/x/gen/build/o reached the node"
     );
 }
 
