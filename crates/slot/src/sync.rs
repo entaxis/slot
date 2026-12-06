@@ -1682,6 +1682,34 @@ mod tests {
         assert!(st.success(), "git {args:?}");
     }
 
+    /// Review of #236, H4: no rule file outside the runtime directory (the
+    /// old filter then), and one made there is new and its owner's only.
+    #[test]
+    fn the_rule_file_is_made_only_in_the_runtime_directory_for_its_owner() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let top = root.join("repo");
+        write(&top.join(".gitignore"), "*.log\n");
+        write(&top.join("x.log"), "ignored\n");
+        git_in(&top, &["init", "-q"]);
+        git_in(&top, &["add", ".gitignore"]);
+        git_in(&top, &["commit", "-qm", "a"]);
+        let b = test_bounds();
+        let none = Ignored::in_dir(&top, &b, None).unwrap();
+        assert_eq!(none.args, [GITIGNORE_FILTER]);
+        assert!(none.file.is_none());
+        let run = root.join("run");
+        std::fs::create_dir(&run).unwrap();
+        let i = Ignored::in_dir(&top, &b, Some(run.clone())).unwrap();
+        let f = i.file.clone().unwrap();
+        assert!(f.starts_with(&run), "{}", f.display());
+        let mode = std::fs::metadata(&f).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        drop(i);
+        assert!(!f.exists(), "the rule file outlived its sync");
+    }
+
     #[test]
     fn git_gives_the_ignore_rules_of_a_work_tree_only() {
         let t = tempfile::tempdir().unwrap();
