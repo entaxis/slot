@@ -284,6 +284,97 @@ fn ignored_files_are_sent_only_when_asked() {
     assert!(!m.join("target").exists());
 }
 
+/// `git` in `dir` with a test identity and no hooks or signing.
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args([
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Without `SLOT_SYNC_IGNORED` the sync leaves out what git ignores, by
+/// git's own rules (#236): a file git tracks is synced whatever a
+/// `.gitignore` names; a `!` line re-includes what git re-includes, below
+/// `dir/*`, and nothing below a directory a pattern excludes; a repository
+/// nested in the tree applies its own `.gitignore`.
+#[test]
+fn the_sync_leaves_out_what_git_ignores_and_never_a_tracked_file() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let top = root.join("tree");
+    write(
+        &top.join(".gitignore"),
+        ".run/\n!.run/revisions/\n*.log\n.cache/*\n!.cache/keep/\n/gen/\n",
+    );
+    write(&top.join("src.txt"), "src\n");
+    write(&top.join(".run/revisions/r1"), "tracked\n");
+    write(&top.join("keep.log"), "tracked\n");
+    git_init(&top);
+    git(
+        &top,
+        &[
+            "add",
+            "-f",
+            ".gitignore",
+            "src.txt",
+            ".run/revisions/r1",
+            "keep.log",
+        ],
+    );
+    git(&top, &["commit", "-qm", "tree"]);
+    write(&top.join(".run/revisions/r2"), "untracked below .run/\n");
+    write(&top.join(".run/records/big"), "record\n");
+    write(&top.join(".cache/keep/k"), "re-included\n");
+    write(&top.join(".cache/drop/d"), "ignored\n");
+    write(&top.join("gen/out"), "generated\n");
+    write(&top.join("debug.log"), "ignored\n");
+    write(&top.join("new.txt"), "untracked\n");
+    let nested = top.join("vendor/tool");
+    write(&nested.join(".gitignore"), "out/\n");
+    write(&nested.join("s.txt"), "nested\n");
+    write(&nested.join("out/o"), "ignored by the nested repository\n");
+    git_init(&nested);
+    let (home, ssh) = fake_node(&root);
+    let r = remote(&ssh, false);
+    let id = fresh_id();
+    let m = home.join("ws").join(&id);
+    sync::sync(&top, &id, &["/target"], &r, &bounds(), None).unwrap();
+    for f in [
+        "src.txt",
+        "new.txt",
+        ".run/revisions/r1",
+        "keep.log",
+        ".cache/keep/k",
+        "vendor/tool/s.txt",
+    ] {
+        assert!(m.join(f).is_file(), "{f} did not reach the node");
+    }
+    for f in [
+        ".run/revisions/r2",
+        ".run/records",
+        ".cache/drop",
+        "gen",
+        "debug.log",
+        "vendor/tool/out",
+    ] {
+        assert!(!m.join(f).exists(), "{f} reached the node");
+    }
+}
+
 /// The wait for an upload slot is not part of the sync's bound: the bound
 /// counts from when rsync starts.
 #[test]
