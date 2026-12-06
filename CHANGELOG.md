@@ -18,6 +18,9 @@
   last sync sent are deleted there once they are gone here. No default changed: a node job still sends what git ignores (`SLOT_SYNC_IGNORED=1` from the
   node wrapper, `spill_sync_ignored` for a handed job); `SLOT_SYNC_IGNORED=0` is now a safe way
   to keep large ignored directories off the node.
+
+## 0.56.0 — 2026-12-06
+
 - A root of a node job's workspace named through a symbolic link is at that path on the node
   (#234). `.slot.toml` `roots = ["../core"]` with `<dir>/core -> <elsewhere>/core` synced the
   root to `<elsewhere>/core` only; `../core` did not exist on the node, so a cargo job's fetch
