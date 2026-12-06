@@ -322,8 +322,9 @@ fn mirrors(ws: &Path) -> Vec<PathBuf> {
 
 /// `slot nodes forget` removes a mirror and a same-path tree (with the
 /// workspace root's link to it), printing what it removed and the bytes;
-/// it refuses `..`, a link, a root, a path outside the roots and a tree a
-/// running job uses, and removes nothing then.
+/// it refuses `..`, a link above the path, a root, a path outside the
+/// roots and a tree a running job uses, and removes nothing then; a path
+/// that is itself a link loses the link only.
 #[test]
 fn slot_nodes_forget_removes_a_tree_and_refuses_the_rest() {
     let t = tempfile::tempdir().unwrap();
@@ -393,7 +394,6 @@ fn slot_nodes_forget_removes_a_tree_and_refuses_the_rest() {
     std::os::unix::fs::symlink(&kept, root.join("link")).unwrap();
     for (path, why) in [
         (root.join("kept/../kept"), "`..`"),
-        (root.join("link"), "symbolic link"),
         (root.join("link/sub"), "symbolic link"),
         (root.clone(), "root"),
         (ws.clone(), "root"),
@@ -406,4 +406,21 @@ fn slot_nodes_forget_removes_a_tree_and_refuses_the_rest() {
         assert!(err.contains(why), "{}: {err}", path.display());
     }
     assert!(kept.join("sub").is_dir() && root.join("link").is_symlink());
+
+    // Issue #234: a same-path path that is itself a link (a stale one) loses
+    // the link only; what it points to stays.
+    let out = forget(&root, &ssh, &root.join("link"));
+    let so = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(
+        so.contains(&format!(
+            "removed {} (a link to {})",
+            root.join("link").display(),
+            kept.display()
+        )),
+        "{so}"
+    );
+    assert!(!root.join("link").is_symlink(), "{so}");
+    assert!(kept.join("sub").is_dir(), "its target stays");
 }
