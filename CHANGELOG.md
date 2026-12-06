@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.56.1 — 2026-12-06
+
 - A tree's sync without `SLOT_SYNC_IGNORED` (or with `0`) leaves out what git ignores by git's
   own list, and never a file git tracks (#236). It applied rsync's reading of each `.gitignore`
   (`--filter=:- .gitignore`), which takes no `!` line and leaves out a tracked file a pattern
