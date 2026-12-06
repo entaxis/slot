@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
-  "asOf": "2026-12-05",
-  "source": "CHANGELOG.md 0.1.0 to 0.55.1 and docs/design.md sections 10 to 26",
+  "asOf": "2026-12-06",
+  "source": "CHANGELOG.md 0.1.0 to 0.56.0 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -378,7 +378,7 @@
       "area": "Remote",
       "label": "Workspace roots go with a job",
       "status": "shipped",
-      "detail": "A job names more roots than its repository with slot --root or .slot.toml roots (trees before 0.48.0); a remote job syncs each to its own path on the node by the same sync and rules as its own tree (0.41.0, 0.48.0).",
+      "detail": "A job names more roots than its repository with slot --root or .slot.toml roots (trees before 0.48.0); a remote job syncs each to its own path on the node by the same sync and rules as its own tree (0.41.0, 0.48.0); a root named through a symbolic link is also at that path on the node, and slot nodes forget removes a stale link (0.56.0).",
       "href": "/docs/remote-builds#workspace-roots"
     },
     {

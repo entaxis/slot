@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.56.0 — 2026-12-06
+
 - A root of a node job's workspace named through a symbolic link is at that path on the node
   (#234). `.slot.toml` `roots = ["../core"]` with `<dir>/core -> <elsewhere>/core` synced the
   root to `<elsewhere>/core` only; `../core` did not exist on the node, so a cargo job's fetch
