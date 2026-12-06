@@ -1043,6 +1043,54 @@ pub fn sync_extra(e: &same_path::Extra, r: &Remote<'_>, b: &Bounds, delete: Dele
     Ok(())
 }
 
+/// Makes the symbolic link `link` on the server, at its own path, with the
+/// target text read here (issue #234): a root the job names through it then
+/// resolves there as here. The link is sent from a copy in a directory of
+/// its own, so what goes is the text read when the job's roots were read;
+/// rsync `-a` sends it as a link, into its directory, deleting nothing
+/// else. A link at that path takes the new target; a directory with files
+/// there ends the sync with rsync's error.
+pub fn make_link(link: &crate::roots::Link, r: &Remote<'_>, b: &Bounds) -> Result<()> {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let (Some(dir), Some(name)) = (link.path.parent(), link.path.file_name()) else {
+        bail!("link {} has no directory", link.path.display());
+    };
+    let base = crate::paths::runtime_dir().unwrap_or_else(std::env::temp_dir);
+    let stage = base.join(format!(
+        "slot-link-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).with_context(|| format!("create {}", stage.display()))?;
+    let copy = stage.join(name);
+    let done = std::os::unix::fs::symlink(&link.target, &copy)
+        .with_context(|| format!("copy of link {}", link.path.display()))
+        .and_then(|()| {
+            let mut rsync = rsync_command();
+            rsync
+                .args(["-a", "--mkpath"])
+                .args(upload_args(b))
+                .arg("-e")
+                .arg(r.ssh.join(" "))
+                .arg(&copy)
+                .arg(format!("{}:{}/", r.host, dir.display()));
+            // One run: a link is not a tree whose files change while read,
+            // and a directory in its way stays in the way.
+            rsync
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped());
+            let (st, _) = run_once(&mut rsync, b, Instant::now() + b.limit)?;
+            if !st.success() {
+                bail!("rsync exited with {st}");
+            }
+            Ok(())
+        });
+    let _ = std::fs::remove_dir_all(&stage);
+    done
+}
+
 /// Syncs the working directory `cwd` of a same-path job on its own when
 /// the sync of its tree `top` left it out ([`same_path::cwd_ignored`] in
 /// `b`'s mode); whether it did. While another job of `top` is named in the

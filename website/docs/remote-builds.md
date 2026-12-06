@@ -538,7 +538,9 @@ namespace alone: two jobs of one repository that run at once each see their own 
 - The other roots of the job's workspace (`.slot.toml` `roots`, `--root`) are in the view at the
   same position relative to the tree as on your machine: a root `../specs` of the tree at
   `<dir>/src/core` is at `<dir>/src/specs`, bound read-write from its copy on the node, and the
-  record's `view.roots` lists the places. Only a root beside the tree (`../<path>`) has a place.
+  record's `view.roots` lists the places. A root named through a link takes its place from the
+  path the job names it by: `../core` with `<dir>/core` a link is at `<dir>/src/core`. Only a
+  root beside the tree (`../<path>`) has a place.
   A job with a root further up (`../../specs`), or with a root `../<repository>` while the tree's
   own directory has another name, runs without the view, at its real path where its roots are,
   and prints `slot: warning: tree view not used: …` with the root and the place it would have
@@ -943,6 +945,13 @@ root <path>, …`. A root inside the job's tree that git ignores reaches the nod
 record names the roots after the first (`extra_trees`) and `slot status` shows them under the job
 as `roots: …`. A job this machine's daemon hands to a node takes the `--root` paths with it.
 
+- A root named through a symbolic link (`roots = ["../core"]` with `<dir>/core ->
+  <elsewhere>/core`) is synced once, to the path the link resolves to, where its checks apply.
+  The server then gets the links on the path the job names it by, each with the same target text
+  (`slot: link <dir>/core -> <elsewhere>/core made on <host>`), so `../core` resolves there as
+  here. Links above the same-path root, or directly in it, are the server's own and are not
+  made. A directory that is not empty at a link's path on the server ends the job's start
+  (exit 3) with a line naming the link.
 - The server gets each root as it is on this machine, uncommitted files included. It reaches
   none of the root's remotes: a `git fetch` in the job fails there for want of credentials. Fetch
   here before the job, or keep such a gate here with `--here`.

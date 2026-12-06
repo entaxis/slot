@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- A root of a node job's workspace named through a symbolic link is at that path on the node
+  (#234). `.slot.toml` `roots = ["../core"]` with `<dir>/core -> <elsewhere>/core` synced the
+  root to `<elsewhere>/core` only; `../core` did not exist on the node, so a cargo job's fetch
+  failed and the job did not start (exit 3), and any other job reading `../core/…` failed. The
+  root is still synced once, to its resolved path; the client now also makes each link on the
+  path the job names it by below the same-path root, with the same target text, and prints
+  `slot: link <path> -> <target> made on <node>`. The request names each root by that path too
+  (`root_paths`), and the tree view places the root by it: `../core` is at `<view>/src/core`.
+  `--root` paths a daemon passes on when it hands a job to a node keep their links.
+
 ## 0.55.1 — 2026-12-05
 
 - A cargo job in the tree view sees the other roots of its workspace (#231). Since 0.54.0 the
