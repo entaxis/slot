@@ -22,8 +22,10 @@
 //!   node, a workspace mirror `<ws-root>/<id>` or a tree below a
 //!   `--same-path-root`, with the workspace root's records of it, and
 //!   prints what it removed and the bytes freed. Refused: `..`, a root
-//!   itself, any other path, a symbolic link at or below the root, and a
-//!   tree a queued or running job of the daemon (read from `--http`) uses;
+//!   itself, any other path, a symbolic link below the root, and a tree a
+//!   queued or running job of the daemon (read from `--http`) uses. A
+//!   same-path path that is itself a link (a stale one) loses the link
+//!   only, never its target, unless a job uses that target (issue #234);
 //!   `slot nodes forget` runs it;
 //! - `slot priority-rule <pattern> <level|unset>`, read-write: sets or
 //!   removes one priority rule on the node daemon (read from `--http`);
@@ -47,7 +49,12 @@
 //! With `--same-path-root DIR`, a sync, a fetch and the sibling step may
 //! also name an absolute path below DIR: a tree mirrored at the client's own
 //! path (`SLOT_REMOTE_SAME_PATH`). Its sync may then take `--copy-dest` as
-//! `<ws-root>/<id>`, absolute.
+//! `<ws-root>/<id>`, absolute. Such a sync is refused when a symbolic link
+//! lies on its path below DIR, the destination itself included: a link left
+//! there (one a client made for a root it names through a link, issue
+//! #234) would take the files and the `--delete` into its target. Such a
+//! fetch is refused when its path, links resolved, leaves every
+//! same-path root. The cargo git database copy keeps its own rule above.
 //!
 //! Anything else is refused with exit 126. rsync options are checked
 //! against a list that leaves out the ones that name other files or
@@ -339,7 +346,9 @@ pub fn plan(line: &str, home: &Path, roots: &Roots<'_>) -> Result<Plan, String> 
 /// The tree the `forget` step may remove: `path` made absolute against
 /// `home`, either a workspace mirror (`<ws-root>/<id>`) or a path below a
 /// same-path root, written absolute. Refused: `..`, a root itself, any
-/// other path, and a path with a symbolic link at or below its root.
+/// other path, and a path with a symbolic link below its root; a
+/// same-path path that is itself a link (a stale one, issue #234) is
+/// admitted, and [`forget`] removes the link only.
 fn forget_path(home: &Path, path: &str, roots: &Roots<'_>) -> Result<PathBuf, String> {
     let p = absolute(home, path)?;
     let ws = absolute(home, &roots.ws.to_string_lossy())?;
@@ -368,7 +377,11 @@ fn forget_path(home: &Path, path: &str, roots: &Roots<'_>) -> Result<PathBuf, St
         ));
     };
     for a in p.ancestors().take_while(|a| *a != base) {
-        if std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink()) {
+        // A stale link at a same-path path itself is removed, the link
+        // only ([`forget`], issue #234); a link above it is refused.
+        if std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink())
+            && (mirror || a != p)
+        {
             return Err(format!("`{}` is a symbolic link", a.display()));
         }
     }
@@ -428,7 +441,9 @@ pub fn busy_of(state: &str) -> Result<Vec<Busy>, String> {
 /// links to for it, is `path`, lies under it or holds it. For a mirror its
 /// records in the workspace root `ws` go too; for a same-path tree, every
 /// link of the workspace root to it or below it. Returns one line for each
-/// thing removed, the tree's with the bytes freed.
+/// thing removed, the tree's with the bytes freed. A link at `path` is
+/// removed alone, never what it points to, unless a job of `busy` has a
+/// directory there (issue #234).
 pub fn forget(path: &Path, ws: &Path, busy: &[Busy]) -> Result<Vec<String>, String> {
     let path = crate::never_sync::lexical(path);
     let ws = &crate::never_sync::lexical(ws);
@@ -464,6 +479,31 @@ pub fn forget(path: &Path, ws: &Path, busy: &[Busy]) -> Result<Vec<String>, Stri
         }
     }
     let m = std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if m.file_type().is_symlink() {
+        let to = std::fs::read_link(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let dir = path.parent().unwrap_or(Path::new("/"));
+        let points = crate::never_sync::lexical(&dir.join(&to));
+        let real = points.canonicalize().unwrap_or_else(|_| points.clone());
+        for job in busy {
+            if job.dirs.iter().any(|d| {
+                let d = crate::never_sync::lexical(d);
+                d.starts_with(&points) || d.starts_with(&real)
+            }) {
+                return Err(format!(
+                    "{} points to {}, used by job {}; nothing removed",
+                    path.display(),
+                    points.display(),
+                    job.id
+                ));
+            }
+        }
+        std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok(vec![format!(
+            "removed {} (a link to {})",
+            path.display(),
+            to.display()
+        )]);
+    }
     if !m.is_dir() {
         return Err(format!("{} is not a directory", path.display()));
     }
@@ -645,6 +685,13 @@ fn rsync(args: &[String], home: &Path, roots: &Roots<'_>) -> Result<Vec<String>,
                 }
             ));
         }
+        // A path admitted only as a same-path tree (issue #234): a link on
+        // it below the root would take a sync, `--delete` included, into
+        // the link's target, and a fetch out of the roots.
+        let other_root = db_entry || under(&ws) || (sender && under(&target));
+        if same && !other_root {
+            same_path_links(&p, path, sender, home, roots.same_path)?;
+        }
     }
     let mut out = args.to_vec();
     // A copy names one path, the last word.
@@ -652,6 +699,87 @@ fn rsync(args: &[String], home: &Path, roots: &Roots<'_>) -> Result<Vec<String>,
         *last = r;
     }
     Ok(out)
+}
+
+/// Whether the same-path path `p` (named `path` by the client) may be
+/// synced to or fetched (`sender`), with its links on this host (issue
+/// #234). A sync is refused when a symbolic link lies on `p` below its
+/// same-path root, `p` itself included: the link's target would take the
+/// files and the `--delete`. A fetch is refused when `p`, with its links
+/// resolved, leaves every same-path root: a link that stays below one reads
+/// only what a fetch may name directly.
+fn same_path_links(
+    p: &Path,
+    path: &str,
+    sender: bool,
+    home: &Path,
+    roots: &[PathBuf],
+) -> Result<(), String> {
+    let mut abs = Vec::new();
+    for r in roots {
+        abs.push(absolute(home, &r.to_string_lossy())?);
+    }
+    let Some(root) = abs.iter().find(|r| p.starts_with(r)) else {
+        return Ok(());
+    };
+    let mut at = root.clone();
+    let mut link = None;
+    for part in p.strip_prefix(root).unwrap_or(Path::new("")).components() {
+        at.push(part);
+        if std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+            link = Some(at.clone());
+            break;
+        }
+    }
+    let Some(link) = link else {
+        return Ok(());
+    };
+    let hint = "`slot nodes forget` removes a stale one";
+    if !sender {
+        return Err(format!(
+            "rsync path `{path}`: `{}` is a symbolic link below the same-path root; {hint}",
+            link.display()
+        ));
+    }
+    let resolved = resolved(p);
+    let inside = abs.iter().any(|r| {
+        let real = r.canonicalize().unwrap_or_else(|_| r.clone());
+        (resolved.starts_with(r) && resolved != *r)
+            || (resolved.starts_with(&real) && resolved != real)
+    });
+    if inside {
+        Ok(())
+    } else {
+        Err(format!(
+            "rsync path `{path}`: `{}` is a symbolic link that leads to `{}`, outside the same-path roots",
+            link.display(),
+            resolved.display()
+        ))
+    }
+}
+
+/// `p` with its links resolved: its longest part that exists, resolved,
+/// followed by the rest.
+fn resolved(p: &Path) -> PathBuf {
+    let mut base = p.to_path_buf();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(real) = base.canonicalize() {
+            let mut out = real;
+            out.extend(rest.iter().rev());
+            return out;
+        }
+        match (
+            base.file_name().map(std::ffi::OsStr::to_os_string),
+            base.parent(),
+        ) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                base = parent.to_path_buf();
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
 }
 
 /// rsync short options a copy into the cargo git database may carry: the
@@ -1393,7 +1521,7 @@ mod tests {
             cargo_git_db: &home.join(".cargo/git/db"),
         };
         let p = |l: &str| plan(l, &home, &roots);
-        for bad in [trees.join("link"), trees.join("link/sub"), ws.join("00aa")] {
+        for bad in [trees.join("link/sub"), ws.join("00aa")] {
             let got = p(&format!("slot forget {}", bad.display()));
             assert!(
                 got.as_ref().is_err_and(|e| e.contains("symbolic link")),
@@ -1405,6 +1533,126 @@ mod tests {
         assert_eq!(
             p(&format!("slot forget {}", real.display())),
             Ok(Plan::Forget(real))
+        );
+        // Issue #234: a stale link at a same-path path is cleared by name,
+        // the link only (`forget`).
+        let link = trees.join("link");
+        assert_eq!(
+            p(&format!("slot forget {}", link.display())),
+            Ok(Plan::Forget(link))
+        );
+    }
+
+    /// Issue #234: a link left on a node below a same-path root (one a
+    /// client made for a root it names through a link, or any other) is
+    /// never a way into its target. A sync to a path through it, or to the
+    /// link itself, is refused with the link's name, so its `--delete`
+    /// cannot empty the target. A fetch through a link is refused when it
+    /// leaves the same-path roots; one that stays below them is not. A
+    /// cargo git database copy under a linked cargo home keeps its own
+    /// rule.
+    #[test]
+    fn a_same_path_sync_through_a_link_below_the_root_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap();
+        let w = home.join("trees/w");
+        std::fs::create_dir_all(w.join("real/out")).unwrap();
+        std::fs::create_dir_all(home.join("victim")).unwrap();
+        std::fs::create_dir_all(home.join("store/cargo/git/db")).unwrap();
+        std::os::unix::fs::symlink(home.join("victim"), w.join("core")).unwrap();
+        std::os::unix::fs::symlink(home.join("victim"), home.join("trees/mid")).unwrap();
+        std::os::unix::fs::symlink("real/out", w.join("out")).unwrap();
+        std::os::unix::fs::symlink(home.join("store/cargo"), home.join(".cargo")).unwrap();
+        let same = [home.clone()];
+        let roots = Roots {
+            ws: &home.join(".local/state/slot/ws"),
+            cache: &home.join(".local/state/slot/cache"),
+            same_path: &same,
+            cargo_git_db: &home.join(".cargo/git/db"),
+        };
+        let p = |l: &str| plan(l, &home, &roots);
+        let sync = |d: &Path| {
+            format!(
+                "rsync --server -logDtpre.iLsfxCIvu --delete --mkpath . {}/",
+                d.display()
+            )
+        };
+        for (bad, link) in [
+            (w.join("core"), w.join("core")),
+            (w.join("core/sub"), w.join("core")),
+            (home.join("trees/mid/x"), home.join("trees/mid")),
+        ] {
+            let got = p(&sync(&bad));
+            assert!(
+                got.as_ref().is_err_and(|e| e
+                    .contains(&format!("`{}` is a symbolic link", link.display()))),
+                "{}: {got:?}",
+                bad.display()
+            );
+        }
+        for good in [w.clone(), w.join("real"), w.join("new/tree")] {
+            let got = p(&sync(&good));
+            assert!(
+                matches!(got, Ok(Plan::Rsync(_))),
+                "{}: {got:?}",
+                good.display()
+            );
+        }
+        let fetch = |f: &Path| {
+            format!(
+                "rsync --server --sender -logDtpre.iLsfxCIvu . {}",
+                f.display()
+            )
+        };
+        let got = p(&fetch(&w.join("out/bin")));
+        assert!(
+            matches!(got, Ok(Plan::Rsync(_))),
+            "a link below the root: {got:?}"
+        );
+        let narrow = [home.join("trees")];
+        let narrow_roots = Roots {
+            same_path: &narrow,
+            ..roots
+        };
+        let got = plan(&fetch(&w.join("core/f")), &home, &narrow_roots);
+        assert!(
+            got.as_ref().is_err_and(|e| e.contains("symbolic link")),
+            "a fetch that leaves the same-path roots: {got:?}"
+        );
+        let db = "rsync --server -rte.iLsfxCIvu --mkpath . .cargo/git/db/dep-00ff00ff00ff00ff/";
+        let got = p(db);
+        assert!(
+            matches!(got, Ok(Plan::Rsync(_))),
+            "the database copy: {got:?}"
+        );
+    }
+
+    /// Issue #234: `forget` on a link removes the link, never its target,
+    /// and refuses while a job uses the directory it points to.
+    #[test]
+    fn forget_removes_a_stale_link_and_keeps_its_target() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        let target = root.join("elsewhere/core");
+        std::fs::create_dir_all(target.join("src")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(root.join("trees/w")).unwrap();
+        let link = root.join("trees/w/core");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let busy = [job(4, &[&target])];
+        let e = forget(&link, &ws, &busy).unwrap_err();
+        assert!(e.contains("used by job 4"), "{e}");
+        let lines = forget(&link, &ws, &[]).unwrap();
+        assert!(!link.is_symlink(), "the link is gone");
+        assert!(target.join("src").is_dir(), "its target stays");
+        assert_eq!(
+            lines,
+            [format!(
+                "removed {} (a link to {})",
+                link.display(),
+                target.display()
+            )]
         );
     }
 

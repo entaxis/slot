@@ -411,7 +411,7 @@ slot nodes remove [OPTIONS] <NAME>
 
 Remove a tree that reached a node: run the node's `forget` step (`<ssh> <slot_path> forget <path>`) and print what it removed and the bytes freed.
 
-PATH is a workspace mirror on the node (`<ws-root>/<id>`) or a tree below one of its same-path roots, as the node sees it. The node refuses `..`, a root itself, any other path, a symbolic link at or below the root, and a tree a queued or running job of its daemon uses (exit 126 or 1, with the reason).
+PATH is a workspace mirror on the node (`<ws-root>/<id>`) or a tree below one of its same-path roots, as the node sees it. The node refuses `..`, a root itself, any other path, a symbolic link below the root, and a tree a queued or running job of its daemon uses (exit 126 or 1, with the reason). A same-path path that is itself a link (a stale one) loses the link only, never what it points to.
 
 ```text
 slot nodes forget [OPTIONS] <NAME> <PATH>

@@ -2002,6 +2002,41 @@ root (a path dependency) keys the same in each. The tests:
 1 with `cat: ../specs/docs/spec.txt: No such file or directory`) and
 `in_a_tree_view_a_job_with_a_root_the_view_has_no_place_for_runs_at_its_real_path`.
 
+**Found after 0.55.1: a root named through a symbolic link (#234).** A worktree's `.slot.toml`
+named `../core`, and `<dir>/core` was a link to `<elsewhere>/core`. The client canonicalises
+every root (`roots::resolve`) and synced `<elsewhere>/core` only; `<dir>/core` did not exist on
+the node, and the job's `cargo fetch` failed (`no matching package … location searched:
+<dir>/core/crates/error`). Two fixes were open: sync the root a second time at the link's path,
+or make the link on the node. slot makes the link. The root stays one copy on the node, at the
+path every check (never-sync lists, inner roots, other jobs naming it by that path) already
+sees, and a path a job resolves (a build script that canonicalises `../core`) is the same on
+both machines; a second copy would double the root on the node and give the two names two
+contents between syncs. The client reads the links on each root's named path below the
+same-path root before anything is synced (`roots::names`, `roots::links`, a link in a link's
+target included) and sends each after the roots' syncs, from a copy in a directory of its own,
+with `rsync -a` into the link's directory (`sync::make_link`). That is the sync step `slot
+shell` already admits for a path below the same-path root; the node admits nothing new. In a
+view the root is placed by the named path (`Request::root_paths`), so `../core` is at
+`<dir>/src/core`. The tests: `a_root_named_through_a_link_is_at_that_path_on_the_node` (before
+the change, exit 1 with `cat: ../core/core.txt: No such file or directory`) and
+`in_a_tree_view_a_root_named_through_a_link_is_beside_the_tree`.
+
+The read-only review of that change found that a link made on a node stays there, and a later
+same-path sync to a path through it ran in its target: a sync of a tree to `<dir>/core/` with
+`--delete`, where `<dir>/core` was a link left on the node, emptied the directory it pointed to.
+A node's `slot shell` now refuses a same-path sync whose path has a link below the same-path
+root, the destination included, as its `forget` step and the cargo git database copy already
+did; a fetch through a link is refused when it leaves the same-path roots. The node's own links
+below its home (`~/.cargo`, `~/.rustup` on the instance store, a toolchain's `current`) are on no
+path a tree is synced to, and the database copy resolves the cargo home once. `slot forget`
+removes a stale link at a same-path path, the link only. On the client, a root's links are made
+only when its whole chain stays below the same-path root, every target resolves below it, no
+link path is on the never-sync list (`never_sync::denied`), and the chain ends at the directory
+that was checked and synced (`roots::Names::accepted`); each link goes after a `preflight` of
+its rsync. A file or an empty directory at a link's path on the node is replaced, as a tree's
+sync replaces a file that became a link; a directory with files is not (rsync without
+`--force`), and the job does not start.
+
 The rest of this section is the measurement and proposal of 2026-11-26. The view below was made by a probe inside its own jobs
 (`contrib/cache-key-probe.sh both`), on one build node: Amazon Linux 2023, kernel 6.18,
 bubblewrap 0.12.0, `unshare` of util-linux 2.37.4, sccache 0.18.0, rustc 1.100.0,

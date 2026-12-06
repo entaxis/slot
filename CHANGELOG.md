@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- A root of a node job's workspace named through a symbolic link is at that path on the node
+  (#234). `.slot.toml` `roots = ["../core"]` with `<dir>/core -> <elsewhere>/core` synced the
+  root to `<elsewhere>/core` only; `../core` did not exist on the node, so a cargo job's fetch
+  failed and the job did not start (exit 3), and any other job reading `../core/…` failed. The
+  root is still synced once, to its resolved path; the client now also makes each link on the
+  path the job names it by below the same-path root, with the same target text, and prints
+  `slot: link <path> -> <target> made on <node>`. The request names each root by that path too
+  (`root_paths`), and the tree view places the root by it: `../core` is at `<view>/src/core`.
+  `--root` paths a daemon passes on when it hands a job to a node keep their links. A root's
+  links are made only when its whole chain stays below the same-path root, no link's path is on
+  the never-sync list, and the chain still ends at the directory that was checked and synced;
+  otherwise none are made and `slot: links of root <path> not made on <node>: …` says why. Each
+  link goes after a list-only preflight of its rsync, so an rsync that adds `--copy-links` is
+  refused before it sends the target. On the node a link, a file or an empty directory at the
+  link's path is replaced; a directory with files stops the job (exit 3).
+- A node's `slot shell` refuses a same-path sync into a path through a symbolic link below the
+  same-path root, the destination itself included (exit 126, naming the link): a link left on
+  the node would have taken the files and the `--delete` into its target. A same-path fetch
+  through a link is refused when it leaves the same-path roots. `slot nodes forget <node>
+  <path>` removes a stale link at a same-path path, the link only, never its target.
+
 ## 0.55.1 — 2026-12-05
 
 - A cargo job in the tree view sees the other roots of its workspace (#231). Since 0.54.0 the

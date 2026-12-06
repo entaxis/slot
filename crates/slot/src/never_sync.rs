@@ -323,6 +323,17 @@ pub fn check(list: &List, job: &Job<'_>, home: Option<&Path>) -> Option<String> 
     None
 }
 
+/// Why `path` (a link on the path a job names a root by, issue #234) may
+/// not be sent: a prefix of the list this machine configures names it
+/// (`never sync: <prefix>`), or the list cannot be read.
+pub fn denied(path: &Path) -> Option<String> {
+    let list = path_from(crate::hostconfig::client_path().as_deref()).and_then(|p| List::load(&p));
+    match list {
+        Ok(list) => list.denies(path).map(|p| format!("{REASON_PREFIX}{p}")),
+        Err(e) => Some(format!("{REASON_PREFIX}list unreadable ({e})")),
+    }
+}
+
 /// [`check`] against the list this machine configures and `$HOME`. A list
 /// that cannot be read keeps the job here, with the reason naming why.
 pub fn of_job(job: &Job<'_>) -> Option<String> {

@@ -91,10 +91,17 @@ pub struct Request {
     /// `extra_trees`. A daemon that predates it ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_trees: Vec<String>,
-    /// The roots the caller named with `--root`, absolute: a daemon that
-    /// hands the job to a node names them to the client it starts
-    /// (`crate::server::spill::child_argv`). A daemon that predates it
-    /// ignores it.
+    /// A remote request: each root of `extra_trees`, in its order, by the
+    /// path the job names it with on the client, through any symbolic link
+    /// there (issue #234); empty when every root is named by its own path.
+    /// A tree view places a root by it. A daemon that predates it ignores
+    /// it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub root_paths: Vec<String>,
+    /// The roots the caller named with `--root`, absolute, links not
+    /// resolved (issue #234): a daemon that hands the job to a node names
+    /// them to the client it starts (`crate::server::spill::child_argv`). A
+    /// daemon that predates it ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<String>,
     /// Adds what the client measured after the job ended to the record of

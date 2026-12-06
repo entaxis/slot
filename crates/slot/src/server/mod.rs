@@ -2794,7 +2794,15 @@ impl Server {
             && tc.name() == "rust"
             && let Ok(tree) = self.tree(ws)
         {
-            let others: Vec<PathBuf> = req.extra_trees.iter().map(PathBuf::from).collect();
+            // Each root at the path the job names it by on the client
+            // (issue #234): the client made the links on it here, so it
+            // resolves to the root's synced copy.
+            let named = if req.root_paths.len() == req.extra_trees.len() {
+                &req.root_paths
+            } else {
+                &req.extra_trees
+            };
+            let others: Vec<PathBuf> = named.iter().map(PathBuf::from).collect();
             match view.roots(&req.repo, Path::new(&ws.client_root), &others) {
                 Ok(roots) => {
                     let target = self.job_target(ws);

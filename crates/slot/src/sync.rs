@@ -1043,6 +1043,59 @@ pub fn sync_extra(e: &same_path::Extra, r: &Remote<'_>, b: &Bounds, delete: Dele
     Ok(())
 }
 
+/// Makes the symbolic link `link` on the server, at its own path, with the
+/// target text read here (issue #234): a root the job names through it then
+/// resolves there as here. The link is sent from a copy in a directory of
+/// its own, so what goes is the text read when the job's roots were read;
+/// rsync `-a` sends it as a link, into its directory, deleting nothing
+/// else, after a list-only run of that rsync ([`preflight`]) showed it
+/// sends the link and not what it points to. A link, a file or an empty
+/// directory at that path on the server is replaced; a directory with
+/// files there ends the sync with rsync's error.
+pub fn make_link(link: &crate::roots::Link, r: &Remote<'_>, b: &Bounds) -> Result<()> {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let (Some(dir), Some(name)) = (link.path.parent(), link.path.file_name()) else {
+        bail!("link {} has no directory", link.path.display());
+    };
+    let base = crate::paths::runtime_dir().unwrap_or_else(std::env::temp_dir);
+    let stage = base.join(format!(
+        "slot-link-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).with_context(|| format!("create {}", stage.display()))?;
+    let copy = stage.join(name);
+    let done = std::os::unix::fs::symlink(&link.target, &copy)
+        .with_context(|| format!("copy of link {}", link.path.display()))
+        .and_then(|()| {
+            // As a tree's sync: an rsync that would send what the link
+            // points to in its place is refused before any byte goes.
+            preflight(&stage, &[], b, Instant::now() + b.limit)?;
+            let mut rsync = rsync_command();
+            rsync
+                .args(["-a", "--mkpath"])
+                .args(upload_args(b))
+                .arg("-e")
+                .arg(r.ssh.join(" "))
+                .arg(&copy)
+                .arg(format!("{}:{}/", r.host, dir.display()));
+            // One run: a link is not a tree whose files change while read,
+            // and a directory in its way stays in the way.
+            rsync
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped());
+            let (st, _) = run_once(&mut rsync, b, Instant::now() + b.limit)?;
+            if !st.success() {
+                bail!("rsync exited with {st}");
+            }
+            Ok(())
+        });
+    let _ = std::fs::remove_dir_all(&stage);
+    done
+}
+
 /// Syncs the working directory `cwd` of a same-path job on its own when
 /// the sync of its tree `top` left it out ([`same_path::cwd_ignored`] in
 /// `b`'s mode); whether it did. While another job of `top` is named in the
@@ -2338,5 +2391,56 @@ mod tests {
             assert!(format!("{e:#}").contains(&code.to_string()), "{e:#}");
             assert_eq!(passes(&count), runs, "runs of exit {code}");
         }
+    }
+
+    /// An rsync on this thread that runs the real one with `extra` first.
+    fn rsync_adding(dir: &Path, extra: &str) {
+        let wrapper = dir.join("rsync-adding");
+        std::fs::write(&wrapper, format!("#!/bin/sh\nexec rsync {extra} \"$@\"\n")).unwrap();
+        std::fs::set_permissions(
+            &wrapper,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        TEST_RSYNC.with(|r| *r.borrow_mut() = Some(wrapper));
+    }
+
+    /// Issue #234: the link a root is named through goes as a link. An
+    /// rsync that would send what it points to in its place (a wrapper
+    /// adding `--copy-links` or `--copy-unsafe-links`) is refused before
+    /// any byte is sent, as a tree's sync is (`preflight`); without one
+    /// the node gets the link.
+    #[test]
+    fn a_link_is_never_sent_as_its_target() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let (_, ssh) = fake_node(&root);
+        let secret = root.join("secret");
+        std::fs::create_dir_all(secret.join("sub")).unwrap();
+        std::fs::write(secret.join(".env"), "token\n").unwrap();
+        let r = Remote {
+            host: "node",
+            ssh: &ssh,
+            ws_root: "ws",
+            remote_slot: "slot",
+            same_path: true,
+        };
+        let at = root.join("node-side/w/core");
+        let link = crate::roots::Link {
+            path: at.clone(),
+            target: secret.clone(),
+        };
+        for extra in ["--copy-unsafe-links", "--copy-links"] {
+            rsync_adding(&root, extra);
+            let got = make_link(&link, &r, &test_bounds());
+            TEST_RSYNC.with(|r| *r.borrow_mut() = None);
+            assert!(got.is_err(), "{extra}: sent");
+            assert!(
+                at.symlink_metadata().is_err(),
+                "{extra}: something reached the node"
+            );
+        }
+        make_link(&link, &r, &test_bounds()).unwrap();
+        assert_eq!(std::fs::read_link(&at).unwrap(), secret);
     }
 }

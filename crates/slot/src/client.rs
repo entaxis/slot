@@ -357,9 +357,27 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
             return 2;
         }
     };
-    req.roots = named
+    // Each root by the path the job names it with as well as the directory
+    // it resolves to: a link on that path is made on a node (issue #234).
+    // A daemon that hands the job to a node names the `--root` ones as the
+    // caller did, links not resolved.
+    let named_roots = crate::roots::names(
+        top.as_deref(),
+        &cwd,
+        &s.roots,
+        &node_vars(argv, s),
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+        same_path_root().as_deref(),
+        &never_sync::denied,
+    );
+    req.roots = s
+        .roots
         .iter()
-        .map(|r| r.to_string_lossy().into_owned())
+        .map(|g| {
+            never_sync::lexical(&cwd.join(g))
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect();
     // The never-sync list holds whatever `SLOT_HOST` says: its reason also
     // keeps the daemon from handing the job to a node. So does a git
@@ -507,62 +525,70 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
         let sent = loop {
             let s = &cur;
             let host = s.host.as_deref().unwrap_or_default();
-            let sent =
-                remote(host, top.as_deref(), &cwd, &declared, &mut req, s).and_then(|files| {
-                    track.phase(&crate::track::queued_on(host));
-                    sent_files = files;
-                    if s.return_sync && !s.warm {
-                        for (root, _) in &sent_files {
-                            let tree = mirror_path(root, &req, s);
-                            let node = artifacts::Source {
-                                host,
-                                ssh: &s.ssh,
-                                target: &tree,
-                            };
-                            back_before.push(return_sync::list(&node, &s.sync));
-                        }
-                    }
-                    // After the sync, which may delete below the path, and before
-                    // the job: what the path holds on the node without this job.
-                    if let (Some(g), Some(top)) = (&go, top.as_deref()) {
-                        let tree = mirror_path(top, &req, s);
-                        let src = artifacts::Source {
+            let sent = remote(
+                host,
+                top.as_deref(),
+                &cwd,
+                &declared,
+                &named_roots,
+                &mut req,
+                s,
+            )
+            .and_then(|files| {
+                track.phase(&crate::track::queued_on(host));
+                sent_files = files;
+                if s.return_sync && !s.warm {
+                    for (root, _) in &sent_files {
+                        let tree = mirror_path(root, &req, s);
+                        let node = artifacts::Source {
                             host,
                             ssh: &s.ssh,
                             target: &tree,
                         };
-                        go_before = Some(artifacts::list(&src, &g.rel, &s.sync));
+                        back_before.push(return_sync::list(&node, &s.sync));
                     }
-                    send_waiting(
+                }
+                // After the sync, which may delete below the path, and before
+                // the job: what the path holds on the node without this job.
+                if let (Some(g), Some(top)) = (&go, top.as_deref()) {
+                    let tree = mirror_path(top, &req, s);
+                    let src = artifacts::Source {
                         host,
-                        s.node_wait,
-                        |again| proxy(host, s, again),
-                        |c| {
-                            collector = plan.as_ref().map(|p| artifacts::Collector::new(p.strip));
-                            // Registered at the start frame: the job then runs there.
-                            talk_with(
-                                c,
-                                &req,
-                                collector.as_mut(),
-                                &mut || {
-                                    if tree_jobs.is_none() {
-                                        tree_jobs = Some(register(&sent_files));
-                                        track.started();
-                                    }
-                                },
-                                mover.as_ref(),
-                            )
-                        },
-                        &mut |waits| {
-                            if waits {
-                                track.phase(crate::track::NODE_DRAINING);
-                            } else {
-                                track.phase(&crate::track::queued_on(host));
-                            }
-                        },
-                        &mut std::io::stderr(),
-                    )
-                });
+                        ssh: &s.ssh,
+                        target: &tree,
+                    };
+                    go_before = Some(artifacts::list(&src, &g.rel, &s.sync));
+                }
+                send_waiting(
+                    host,
+                    s.node_wait,
+                    |again| proxy(host, s, again),
+                    |c| {
+                        collector = plan.as_ref().map(|p| artifacts::Collector::new(p.strip));
+                        // Registered at the start frame: the job then runs there.
+                        talk_with(
+                            c,
+                            &req,
+                            collector.as_mut(),
+                            &mut || {
+                                if tree_jobs.is_none() {
+                                    tree_jobs = Some(register(&sent_files));
+                                    track.started();
+                                }
+                            },
+                            mover.as_ref(),
+                        )
+                    },
+                    &mut |waits| {
+                        if waits {
+                            track.phase(crate::track::NODE_DRAINING);
+                        } else {
+                            track.phase(&crate::track::queued_on(host));
+                        }
+                    },
+                    &mut std::io::stderr(),
+                )
+            });
             // Its node took the job back before it started: it goes to the
             // node with room, synced there from the start.
             if matches!(sent, Ok(Ended::Withdrawn))
@@ -670,18 +696,27 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
         eprintln!(
             "slot: remote build on {host} did not start ({why}); running it on this machine's daemon"
         );
-        req.argv = argv.to_vec();
-        req.workspace = None;
-        req.fetch_once = false;
-        req.sync_ms = None;
-        req.sync_bytes = None;
-        req.extra_trees.clear();
-        req.local_reason = sync_failed(&why);
+        here_after_remote(&mut req, argv, &why);
         local_fields(&mut req, &cwd);
         return submit_local(&s.socket, &req, &Waits::of(s));
     }
     local_fields(&mut req, &cwd);
     submit_local(&s.socket, &req, &Waits::of(s))
+}
+
+/// `req`, made the request of job `argv` on this machine's daemon after
+/// its remote start failed with `why`: nothing of the node's run stays in
+/// it (its workspace, sync, the roots it synced and the paths it names
+/// them by).
+fn here_after_remote(req: &mut Request, argv: &[String], why: &str) {
+    req.argv = argv.to_vec();
+    req.workspace = None;
+    req.fetch_once = false;
+    req.sync_ms = None;
+    req.sync_bytes = None;
+    req.extra_trees.clear();
+    req.root_paths.clear();
+    req.local_reason = sync_failed(why);
 }
 
 /// Names the one value, `local`, that lets a remote job that cannot start
@@ -1703,12 +1738,16 @@ fn same_path_extras(
 /// first, then the others (`others`, checked by [`crate::roots::check`]),
 /// each by the same sync ([`sync::sync`]), and makes `req` the request of a
 /// job that runs in the first there; each root with the files its sync
-/// sent, the first first. The connection is the caller's ([`proxy`]).
+/// sent, the first first. In same-path mode the links on the paths the job
+/// names its roots by (`names`) are made there after the syncs, and the
+/// request names each root also by that path (issue #234). The connection
+/// is the caller's ([`proxy`]).
 fn remote(
     host: &str,
     top: Option<&Path>,
     cwd: &Path,
     others: &Result<Vec<PathBuf>, crate::roots::Problem>,
+    names: &crate::roots::Names,
     req: &mut Request,
     s: &Settings,
 ) -> Result<Vec<(PathBuf, return_sync::Sent)>> {
@@ -1777,10 +1816,45 @@ fn remote(
     // export it.
     let job_target = if same_path {
         same_path_extras(top, cwd, tc.sync_excludes(), extra, &target, s)?;
+        // A root named through a link: the node gets the link, so the
+        // path resolves there to the root's synced copy as it does here.
+        // Only for roots whose resolved directory a sync sent: the job's
+        // tree, another root, or a directory in one. A root whose chain
+        // leaves the same-path root, has a link on a never-sync list, or
+        // resolved elsewhere when its links were read gets none of them.
+        let synced = |r: &Path| r.starts_with(top) || extra.iter().any(|e| r.starts_with(e));
+        let made = names.accepted(synced);
+        for (path, why) in &made.refused {
+            eprintln!(
+                "slot: links of root {} not made on {host}: {why}",
+                path.display()
+            );
+        }
+        for l in &made.links {
+            sync::make_link(l, &target, &s.sync).with_context(|| {
+                format!(
+                    "link {} -> {} not made",
+                    l.path.display(),
+                    l.target.display()
+                )
+            })?;
+            eprintln!(
+                "slot: link {} -> {} made on {host}",
+                l.path.display(),
+                l.target.display()
+            );
+        }
         req.extra_trees = extra
             .iter()
             .map(|t| t.to_string_lossy().into_owned())
             .collect();
+        req.root_paths = extra
+            .iter()
+            .map(|t| names.path_of(t).to_string_lossy().into_owned())
+            .collect();
+        if req.root_paths == req.extra_trees {
+            req.root_paths.clear();
+        }
         same_path::target_dir(
             &req.argv,
             cwd,
@@ -2211,6 +2285,34 @@ fn write_out<W: Write>(w: &mut W, buf: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of PR #235, F7: a job that falls back to this machine after
+    /// its remote start failed keeps neither the roots it synced nor the
+    /// paths it names them by.
+    #[test]
+    fn a_job_that_falls_back_here_carries_nothing_of_its_node_run() {
+        let mut req = Request {
+            argv: vec![
+                "cargo".into(),
+                "build".into(),
+                "--message-format=json".into(),
+            ],
+            workspace: Some(crate::proto::Workspace::default()),
+            sync_ms: Some(5),
+            sync_bytes: Some(7),
+            extra_trees: vec!["/w/elsewhere/core".into()],
+            root_paths: vec!["/w/core".into()],
+            ..Request::default()
+        };
+        let argv = ["cargo".to_string(), "build".to_string()];
+        here_after_remote(&mut req, &argv, "sync failed");
+        assert_eq!(req.argv, argv);
+        assert_eq!(req.workspace, None);
+        assert_eq!((req.sync_ms, req.sync_bytes), (None, None));
+        assert_eq!(req.extra_trees, Vec::<String>::new());
+        assert_eq!(req.root_paths, Vec::<String>::new());
+        assert_ne!(req.local_reason, "");
+    }
 
     /// A pipe another process made non-blocking: takes at most 3 bytes per
     /// call and answers every second call with `WouldBlock`.

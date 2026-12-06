@@ -326,6 +326,243 @@ pub fn held_of<S: BuildHasher>(
         .unwrap_or_default()
 }
 
+/// A root of a job's workspace by the path the job names it with and the
+/// directory that path resolves to (issue #234): `../core` of the tree at
+/// `<dir>/core`, and `<elsewhere>/core` when `<dir>/core` is a symbolic link
+/// to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedRoot {
+    /// The path the job names the root by, absolute, links not resolved.
+    pub path: PathBuf,
+    /// The root, canonicalised: what is checked and synced.
+    pub real: PathBuf,
+    /// The links a same-path node is to make so that `path` resolves there
+    /// as here ([`links`]), or why none of them is made.
+    pub links: Result<Vec<Link>, String>,
+}
+
+/// The roots of a job's workspace by the paths the job names them with,
+/// each with the links on its path a same-path node is to make, read once
+/// before anything is synced ([`names`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Names {
+    /// Every root named, in order: `.slot.toml` first, then `--root`.
+    pub roots: Vec<NamedRoot>,
+}
+
+/// The links of [`Names::accepted`]: those to make, each once, and one
+/// line for each root whose links are not made.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Accepted {
+    /// The links to make, in order.
+    pub links: Vec<Link>,
+    /// `(named path, why)` of each root none of whose links is made.
+    pub refused: Vec<(PathBuf, String)>,
+}
+
+impl Names {
+    /// The links of every root whose links are made, each once, with no
+    /// check against what was synced (tests and callers that sync nothing).
+    pub fn links(&self) -> Vec<Link> {
+        self.accepted(|_| true).links
+    }
+
+    /// The links to make for the roots whose resolved directory `synced`
+    /// says a sync sent (the job's tree or another root, or a directory in
+    /// one), each once; and for each other root with a link on its path
+    /// why none is made: its chain refused ([`links`]), or it resolved,
+    /// when its links were read, to a directory no root's sync sent (it
+    /// changed between the two reads).
+    pub fn accepted(&self, synced: impl Fn(&Path) -> bool) -> Accepted {
+        let mut out = Accepted::default();
+        for n in self.roots.iter().filter(|n| n.path != n.real) {
+            let made = match &n.links {
+                Ok(_) if !synced(&n.real) => Err(format!(
+                    "it resolved to {} when its links were read, which no root's sync sent",
+                    n.real.display()
+                )),
+                Ok(l) => Ok(l),
+                Err(why) => Err(why.clone()),
+            };
+            match made {
+                Ok(links) => {
+                    for l in links {
+                        if !out.links.iter().any(|f| f.path == l.path) {
+                            out.links.push(l.clone());
+                        }
+                    }
+                }
+                Err(why) => {
+                    if !out.refused.iter().any(|(p, _)| *p == n.path) {
+                        out.refused.push((n.path.clone(), why));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The path the job names root `real` by: the first named path that
+    /// resolves to it and whose links are made, else `real` itself.
+    pub fn path_of<'a>(&'a self, real: &'a Path) -> &'a Path {
+        self.roots
+            .iter()
+            .find(|n| n.real == real && n.links.is_ok())
+            .map_or(real, |n| n.path.as_path())
+    }
+}
+
+/// The `.slot.toml` roots at the checkout's top `top` (expanded with `vars`
+/// and `home` as [`resolve`] does), then the roots `given` with `--root`
+/// relative to `cwd`, each by the path it is named with and the directory
+/// it resolves to, in order, with the links on its path below the
+/// same-path root `below` ([`links`]). A root's links are refused when a
+/// link's path is one `denied` names (the never-sync list), or when the
+/// chain does not end at the directory the root resolves to. A root that
+/// does not expand or resolve to a directory is left out: [`check`]
+/// reports it.
+pub fn names<S: BuildHasher>(
+    top: Option<&Path>,
+    cwd: &Path,
+    given: &[PathBuf],
+    vars: &HashMap<String, String, S>,
+    home: Option<&Path>,
+    below: Option<&Path>,
+    denied: &dyn Fn(&Path) -> Option<String>,
+) -> Names {
+    let config = top.and_then(|t| Some((t, RepoConfig::load(t).ok()?)));
+    let declared = config.into_iter().flat_map(|(t, c)| {
+        c.roots
+            .iter()
+            .filter_map(|d| Some(never_sync::lexical(&t.join(expand(d, vars, home).ok()?))))
+            .collect::<Vec<_>>()
+    });
+    let named = given.iter().map(|g| never_sync::lexical(&cwd.join(g)));
+    let roots = declared
+        .chain(named)
+        .filter_map(|path| {
+            let real = path.canonicalize().ok().filter(|r| r.is_dir())?;
+            let links = if path == real {
+                Ok(Vec::new())
+            } else {
+                chain_links(&path, &real, below, denied)
+            };
+            Some(NamedRoot { path, real, links })
+        })
+        .collect();
+    Names { roots }
+}
+
+/// [`links`] of `path`, refused when a link's path is one `denied` names or
+/// when the chain does not end at `real`.
+fn chain_links(
+    path: &Path,
+    real: &Path,
+    below: Option<&Path>,
+    denied: &dyn Fn(&Path) -> Option<String>,
+) -> Result<Vec<Link>, String> {
+    let (found, end) = links(path, below)?;
+    if let Some((l, why)) = found
+        .iter()
+        .find_map(|l| denied(&l.path).map(|why| (l, why)))
+    {
+        return Err(format!("link {} is not sent: {why}", l.path.display()));
+    }
+    if end.canonicalize().ok().as_deref() != Some(real) {
+        return Err(format!(
+            "its links lead to {}, not to {}, the directory it resolves to",
+            end.display(),
+            real.display()
+        ));
+    }
+    Ok(found)
+}
+
+/// A symbolic link on the path a job names a root by (issue #234).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    /// The link, absolute; the same path on a same-path node.
+    pub path: PathBuf,
+    /// Its target text, as read here.
+    pub target: PathBuf,
+}
+
+/// How many links one path may lead through, as the kernel's `ELOOP` bound.
+const MAX_LINKS: usize = 40;
+
+/// The symbolic links the absolute path `path` leads through below the
+/// same-path root `below`, in the order they are met (a link in a link's
+/// target included), and the path they lead to: a node that makes them
+/// resolves `path` as this machine does. The part of `path` up to `below`
+/// is the node's own layout and is not read. An error, and no link at all,
+/// when the chain leaves `below`: `path` does not lie below it, a link lies
+/// directly in it, a link's target resolves to `below` or outside it, or
+/// the chain has more than [`MAX_LINKS`] links; and without `below`.
+pub fn links(path: &Path, below: Option<&Path>) -> Result<(Vec<Link>, PathBuf), String> {
+    let Some(below) = below else {
+        return Err("no same-path root is known".into());
+    };
+    let below = never_sync::lexical(below);
+    let mut out: Vec<Link> = Vec::new();
+    let mut cur = never_sync::lexical(path);
+    for _ in 0..=MAX_LINKS {
+        let rel = match cur.strip_prefix(&below) {
+            Ok(r) if !r.as_os_str().is_empty() => r.to_path_buf(),
+            _ => {
+                return Err(format!(
+                    "{} is not below the same-path root {}",
+                    cur.display(),
+                    below.display()
+                ));
+            }
+        };
+        let parts: Vec<_> = rel.components().collect();
+        let mut at = below.clone();
+        let mut next = None;
+        for (i, part) in parts.iter().enumerate() {
+            at.push(part);
+            let Ok(target) = std::fs::read_link(&at) else {
+                continue;
+            };
+            let dir = at.parent().unwrap_or(Path::new("/")).to_path_buf();
+            if dir == below {
+                return Err(format!(
+                    "link {} lies directly in the same-path root {}",
+                    at.display(),
+                    below.display()
+                ));
+            }
+            let to = never_sync::lexical(&dir.join(&target));
+            if !to.starts_with(&below) || to == below {
+                return Err(format!(
+                    "link {} leads to {}, outside the same-path root {}",
+                    at.display(),
+                    to.display(),
+                    below.display()
+                ));
+            }
+            if !out.iter().any(|l| l.path == at) {
+                out.push(Link {
+                    path: at.clone(),
+                    target,
+                });
+            }
+            let mut n = to;
+            n.extend(&parts[i + 1..]);
+            next = Some(n);
+            break;
+        }
+        match next {
+            Some(n) => cur = n,
+            None => return Ok((out, cur)),
+        }
+    }
+    Err(format!(
+        "{} leads through more than {MAX_LINKS} links",
+        path.display()
+    ))
+}
+
 /// The roots of `.slot.toml` at `top` ([`resolve`]), then those `named`
 /// that it does not list.
 fn listed<S: BuildHasher>(
@@ -530,6 +767,173 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("SLOT_SYNC_IGNORED=1"), "{line}");
+    }
+
+    /// Issue #234: the links a path leads through below the same-path root,
+    /// in order, a link in a link's target included, and where they lead;
+    /// a link directly in the root, a target outside it, a path outside it
+    /// and no root at all make an error naming why; a plain path has none.
+    #[test]
+    fn the_links_on_a_roots_path_below_the_same_path_root_are_found_in_order() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let w = home.join("w");
+        std::fs::create_dir_all(home.join("elsewhere/ws/demos/ui")).unwrap();
+        std::fs::create_dir_all(home.join("store/core")).unwrap();
+        std::fs::create_dir_all(&w).unwrap();
+        std::os::unix::fs::symlink("../elsewhere/ws", w.join("ws")).unwrap();
+        std::os::unix::fs::symlink(home.join("elsewhere/core"), w.join("core")).unwrap();
+        std::os::unix::fs::symlink(home.join("store/core"), home.join("elsewhere/core")).unwrap();
+        std::os::unix::fs::symlink(home.join("store"), home.join("top")).unwrap();
+        std::os::unix::fs::symlink(&root, w.join("up")).unwrap();
+        let link = |p: PathBuf, t: &str| Link {
+            path: p,
+            target: PathBuf::from(t),
+        };
+        assert_eq!(
+            links(&w.join("ws/demos/ui"), Some(&home)),
+            Ok((
+                vec![link(w.join("ws"), "../elsewhere/ws")],
+                home.join("elsewhere/ws/demos/ui")
+            ))
+        );
+        let elsewhere = home.join("elsewhere/core");
+        let store = home.join("store/core");
+        assert_eq!(
+            links(&w.join("core"), Some(&home)),
+            Ok((
+                vec![
+                    link(w.join("core"), elsewhere.to_str().unwrap()),
+                    link(elsewhere.clone(), store.to_str().unwrap()),
+                ],
+                store.clone()
+            )),
+            "a link in a link's target"
+        );
+        assert_eq!(links(&store, Some(&home)), Ok((vec![], store.clone())));
+        let err = |p: &Path, b: Option<&Path>| links(p, b).unwrap_err();
+        let e = err(&home.join("top/core"), Some(&home));
+        assert!(e.contains("lies directly in the same-path root"), "{e}");
+        let e = err(&w.join("core"), Some(&w));
+        assert!(e.contains("lies directly in the same-path root"), "{e}");
+        let e = err(&w.join("up/x"), Some(&home));
+        assert!(e.contains("outside the same-path root"), "{e}");
+        let e = err(&root.join("x"), Some(&home));
+        assert!(e.contains("is not below the same-path root"), "{e}");
+        let e = err(&w.join("core"), None);
+        assert!(e.contains("no same-path root"), "{e}");
+    }
+
+    /// Issue #234, review of PR #235: a root's links are made only when
+    /// the whole chain stays below the same-path root. A link whose target
+    /// leads out of it, or a chain through a link directly in it, makes
+    /// none of that root's links, not the part of the chain that was below.
+    #[test]
+    fn a_chain_that_leaves_the_same_path_root_makes_no_link() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let top = home.join("w/app");
+        std::fs::create_dir_all(&top).unwrap();
+        std::fs::create_dir_all(base.join("outside/core")).unwrap();
+        std::fs::create_dir_all(home.join("store/ws/ui")).unwrap();
+        // w/core -> <outside the root>/core
+        std::os::unix::fs::symlink(base.join("outside/core"), home.join("w/core")).unwrap();
+        // w/ws -> ../top/ws, and top -> store: a link directly in the root.
+        std::os::unix::fs::symlink("../top/ws", home.join("w/ws")).unwrap();
+        std::os::unix::fs::symlink(home.join("store"), home.join("top")).unwrap();
+        let none = HashMap::new();
+        for entry in ["../core", "../ws/ui"] {
+            std::fs::write(
+                top.join(repo_config::FILE),
+                format!("roots = [\"{entry}\"]\n"),
+            )
+            .unwrap();
+            let got = names(Some(&top), &top, &[], &none, None, Some(&home), &|_| None);
+            assert_eq!(got.roots.len(), 1, "{entry}: {got:?}");
+            assert_eq!(got.links(), [], "{entry}: no link of this root is made");
+            let refused = got.accepted(|_| true).refused;
+            assert_eq!(refused.len(), 1, "{entry}: one line: {refused:?}");
+            assert!(refused[0].1.contains("same-path root"), "{refused:?}");
+        }
+    }
+
+    /// Issue #234: every root by the path it is named with and the root it
+    /// resolves to, `.slot.toml` first, and the links on those paths once
+    /// each; a root that does not resolve is left out.
+    #[test]
+    fn names_pair_each_root_with_the_path_it_is_named_by() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let top = root.join("w/app");
+        let real = root.join("elsewhere/core");
+        for d in [&top, &real, &root.join("lib")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::os::unix::fs::symlink(&real, root.join("w/core")).unwrap();
+        std::fs::write(
+            top.join(repo_config::FILE),
+            "roots = [\"../core\", \"../nope\", \"../../lib\"]\n",
+        )
+        .unwrap();
+        let none = HashMap::new();
+        let got = names(
+            Some(&top),
+            &top,
+            &["../core".into()],
+            &none,
+            None,
+            Some(&root),
+            &|_| None,
+        );
+        let link = Link {
+            path: root.join("w/core"),
+            target: real.clone(),
+        };
+        let named = |p: PathBuf, r: PathBuf, l: Vec<Link>| NamedRoot {
+            path: p,
+            real: r,
+            links: Ok(l),
+        };
+        assert_eq!(
+            got.roots,
+            [
+                named(root.join("w/core"), real.clone(), vec![link.clone()]),
+                named(root.join("lib"), root.join("lib"), vec![]),
+                named(root.join("w/core"), real.clone(), vec![link.clone()]),
+            ]
+        );
+        assert_eq!(got.links(), std::slice::from_ref(&link));
+        assert_eq!(got.path_of(&real), root.join("w/core"));
+        assert_eq!(got.path_of(&root.join("lib")), root.join("lib"));
+        assert_eq!(got.path_of(Path::new("/other")), Path::new("/other"));
+        // Review of PR #235, F6: a root that resolved, when its links were
+        // read, to a directory no root's sync sent gets none of its links.
+        let changed = got.accepted(|r| r != real);
+        assert_eq!(changed.links, []);
+        assert_eq!(changed.refused.len(), 1, "{changed:?}");
+        assert_eq!(changed.refused[0].0, root.join("w/core"));
+        assert!(
+            changed.refused[0].1.contains("which no root's sync sent"),
+            "{changed:?}"
+        );
+        // F4: a link on a never-sync prefix refuses the root's links, and
+        // the root is then named by its own path.
+        let w = root.join("w");
+        let denied = |p: &Path| p.starts_with(&w).then(|| "never sync: w".to_string());
+        let got = names(Some(&top), &top, &[], &none, None, Some(&root), &denied);
+        assert_eq!(got.links(), []);
+        let refused = got.accepted(|_| true).refused;
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0].1.contains(&format!(
+                "link {} is not sent: never sync: w",
+                root.join("w/core").display()
+            )),
+            "{refused:?}"
+        );
+        assert_eq!(got.path_of(&real), real);
     }
 
     #[test]

@@ -7270,6 +7270,52 @@ fn in_a_tree_view_a_job_reads_the_roots_of_its_workspace_beside_its_tree() {
     );
 }
 
+/// Issue #234: a root the job names through a link, `../core` with
+/// `w/core -> store/core`, is at `<view>/src/core`: the request names it
+/// by that path (`root_paths`) beside the resolved one (`extra_trees`),
+/// and the link is on the node as the client made it. Before, the view
+/// placed the root by its resolved path, which is not beside the tree, and
+/// the job ran without the view.
+#[test]
+fn in_a_tree_view_a_root_named_through_a_link_is_beside_the_tree() {
+    let test = "in_a_tree_view_a_root_named_through_a_link_is_beside_the_tree";
+    let Some(f) = same_path_view_or_skip(test) else {
+        return;
+    };
+    let view = f.root.join("view");
+    let home = f.root.join("home");
+    let tree = home.join("w/wt-a");
+    let real = home.join("store/core");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::create_dir_all(home.join("w")).unwrap();
+    std::fs::write(real.join("f.txt"), "the file\n").unwrap();
+    let named = home.join("w/core");
+    std::os::unix::fs::symlink(&real, &named).unwrap();
+    let script = "set -e
+         echo \"pwd=$(pwd | tr / :)\"
+         cat ../core/f.txt
+         echo \"at $(cd ../core && pwd)/f.txt\"";
+    let mut req = rooted(&f, &tree, &[&real], script);
+    req.repo = "app".into();
+    req.root_paths = vec![named.to_string_lossy().into_owned()];
+    let r = run(&f, req);
+    assert_eq!(r.code, 0, "{r:?}");
+    let v = view.to_string_lossy().replace('/', ":");
+    for want in [
+        format!("pwd={v}:src:app"),
+        "the file".to_string(),
+        format!("at {}/f.txt", named.display()),
+    ] {
+        assert!(r.out.lines().any(|l| l == want), "{want} in {r:?}");
+    }
+    let job = last_logged(&f);
+    assert_eq!(
+        job.view.clone().map(|v| v.roots),
+        Some(vec![view.join("src/core").display().to_string()]),
+        "{job:?}"
+    );
+}
+
 /// Issue #231: a job with a root the view has no place for runs without
 /// the view, at its real path, where its roots are as on the caller's
 /// machine. One line says why, and its record has no view and that line

@@ -86,6 +86,8 @@ types:
   # `<view>/src`, next to the target directories, and a root at `../<repository>` on the tree's own
   # place. A job with such a root runs without the view, at its real path, where its roots are as
   # on the caller's machine; it is told why in one line and its record has no view.
+  # Issue #234: a root named through a symbolic link (`../core` with `<dir>/core -> <elsewhere>/core`)
+  # takes its place from the path the job names it by, not from its resolved path: `<view>/src/core`.
   - name: slot.cluster.TreeView
     kind: struct
     naming:
@@ -93,7 +95,7 @@ types:
     fields:
       - {name: source, type: String, summary: "`<view>/src/<repository>`: the job's own tree, bound there in the job's own mount namespace."}
       - {name: target, type: String, summary: "`<view>/target/<repository>`: the tree's own target directory, bound there; the directory stays per tree on the node."}
-      - {name: roots, type: Optional<List<String>>, summary: "Where the view held the other roots of the job's workspace (`--root`, `.slot.toml` `roots`; issue #231): a root `../<path>` of the tree on the caller's machine at `<view>/src/<path>`, bound read-write from the root's synced copy on the node, so the root is at the same position relative to `source` as on the caller's machine. A root that lies in another root is reached through that one and has no entry. Absent when the workspace has no other root."}
+      - {name: roots, type: Optional<List<String>>, summary: "Where the view held the other roots of the job's workspace (`--root`, `.slot.toml` `roots`; issue #231): a root `../<path>` of the tree on the caller's machine at `<view>/src/<path>`, bound read-write from the root's synced copy on the node, so the root is at the same position relative to `source` as on the caller's machine. The position is that of the path the job names the root by, through any symbolic link on the caller's machine (issue #234; slot.cluster.RootLink). A root that lies in another root is reached through that one and has no entry. Absent when the workspace has no other root."}
 
   # The job's sccache clients compile in the job and report each compile to the server; the node
   # sums those reports per job on their way to the server (`slot __cache-count`).
@@ -127,6 +129,36 @@ types:
     fields:
       - {name: root, type: String, summary: "The root that is not synced on its own."}
       - {name: held_by, type: String, summary: "The job's tree when the root lies in it, else the outermost other root that holds it."}
+
+  # Issue #234: a root of a node job's workspace may be named through a symbolic link on the
+  # caller's machine (`.slot.toml` `roots = ["../core"]` with `<dir>/core -> <elsewhere>/core`).
+  # The root is synced once, to its resolved path, where the never-sync lists, the inner-root rule
+  # and the other jobs that name it by that path see it. The node gets the link too, so the path
+  # the job names resolves there as on the caller's machine: a job sees each root at the same path,
+  # relative to its tree, as on the caller's machine. Chosen over a second copy of the root at the
+  # link's path: one copy per directory on the node, and a path the job resolves (a build script
+  # that canonicalises `../core`) is the same on both machines.
+  - name: slot.cluster.RootLink
+    kind: struct
+    naming:
+      summary: "A symbolic link on the path by which a node job names a root of its workspace on the caller's machine (`--root`, or a `.slot.toml` `roots` entry; #234). The client reads each link on that path once, before anything is synced, beside the directory the path resolves to, and makes it on the node after the root's sync, as a link with the same target text, so the path resolves on the node to the root's synced copy. A root's links are made only when all of these hold for every link on its chain (a link in a link's target included): the link lies below the same-path root, in a directory below it (not directly in it); its target resolves below the same-path root; the link's path is on no never-sync list; and the chain ends at the directory the root's checks accepted and its sync sent. Otherwise none of that root's links are made and the client prints one line, `slot: links of root <path> not made on <node>: <why>`; the root itself is synced as before, and a job that needs the link fails on the node. Each link goes after a list-only run of the rsync that sends it (`preflight`): an rsync that would send the link's target in place of the link (a wrapper adding `--copy-links` or `--copy-unsafe-links`) is refused before any byte is sent. On the node, a link already at that path takes the new target, and a file or an empty directory there is replaced by the link, as a tree's sync replaces a file that became a link; a directory with files is never replaced: the job does not start (exit 3), with a line that names the link. The request names each root of `extra_trees` also by the path the job names it by (`root_paths`), which a tree view uses for the root's place; a job that falls back to the caller's machine carries neither."
+    fields:
+      - {name: path, type: String, summary: "The link's absolute path on the caller's machine, the same on the node."}
+      - {name: target, type: String, summary: "The link's target text as the caller's machine reads it, relative or absolute, unchanged."}
+
+  # Review of #234 (PR #235): a link a client made on a node stays there. A later same-path sync to
+  # a path through it would write, and with `--delete` delete, in the link's target, outside the
+  # tree the sync names. The node's forced command therefore checks the path itself, as its
+  # `forget` step and its cargo git database copy already do. The node's own layout links below
+  # its home (`~/.cargo` and `~/.rustup` on the instance store, a toolchain's `current`) are on no
+  # path a same-path tree is synced to; a cargo git database copy resolves the cargo home once.
+  - name: slot.cluster.NodePathGuard
+    kind: struct
+    naming:
+      summary: "What a node's `slot shell` admits on a path below a same-path root (#234). A sync (rsync receiver) to such a path is refused (exit 126, naming the link) when a symbolic link lies on it below the same-path root, the destination itself included; the cargo git database copy keeps its own rule. A fetch (rsync sender) of such a path is refused when, with its links resolved, it leaves every same-path root: a fetch writes nothing on the node, and a link that stays below a root reads only what a fetch may name directly. `slot forget <path>` (`slot nodes forget`) removes a stale link at a same-path path, the link only, never its target, unless a queued or running job uses the directory it points to; a link above the path is still refused."
+    fields:
+      - {name: path, type: String, summary: "The path the client named, absolute, below a same-path root."}
+      - {name: link, type: Optional<String>, summary: "The first symbolic link on it below the root, when the path is refused."}
 
 entities:
   - name: slot.cluster.Cluster
