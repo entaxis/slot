@@ -1,5 +1,5 @@
 type: ess-http/1
-specification: {system: slot, version: v1, source_digest: "sha256:b26320a7d9e3bd94367dfe845b8502ffc66066af84354a67aa3e60a68c265b4a"}
+specification: {system: slot, version: v1, source_digest: "sha256:272e1071260df462407400ab390c84afe6d69bb768fa6111659974e039fd3202"}
 servers:
   slot-daemon:
     - {url: /, description: The daemon's own port on the local machine}

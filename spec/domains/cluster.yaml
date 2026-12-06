@@ -86,6 +86,8 @@ types:
   # `<view>/src`, next to the target directories, and a root at `../<repository>` on the tree's own
   # place. A job with such a root runs without the view, at its real path, where its roots are as
   # on the caller's machine; it is told why in one line and its record has no view.
+  # Issue #234: a root named through a symbolic link (`../core` with `<dir>/core -> <elsewhere>/core`)
+  # takes its place from the path the job names it by, not from its resolved path: `<view>/src/core`.
   - name: slot.cluster.TreeView
     kind: struct
     naming:
@@ -93,7 +95,7 @@ types:
     fields:
       - {name: source, type: String, summary: "`<view>/src/<repository>`: the job's own tree, bound there in the job's own mount namespace."}
       - {name: target, type: String, summary: "`<view>/target/<repository>`: the tree's own target directory, bound there; the directory stays per tree on the node."}
-      - {name: roots, type: Optional<List<String>>, summary: "Where the view held the other roots of the job's workspace (`--root`, `.slot.toml` `roots`; issue #231): a root `../<path>` of the tree on the caller's machine at `<view>/src/<path>`, bound read-write from the root's synced copy on the node, so the root is at the same position relative to `source` as on the caller's machine. A root that lies in another root is reached through that one and has no entry. Absent when the workspace has no other root."}
+      - {name: roots, type: Optional<List<String>>, summary: "Where the view held the other roots of the job's workspace (`--root`, `.slot.toml` `roots`; issue #231): a root `../<path>` of the tree on the caller's machine at `<view>/src/<path>`, bound read-write from the root's synced copy on the node, so the root is at the same position relative to `source` as on the caller's machine. The position is that of the path the job names the root by, through any symbolic link on the caller's machine (issue #234; slot.cluster.RootLink). A root that lies in another root is reached through that one and has no entry. Absent when the workspace has no other root."}
 
   # The job's sccache clients compile in the job and report each compile to the server; the node
   # sums those reports per job on their way to the server (`slot __cache-count`).
@@ -127,6 +129,22 @@ types:
     fields:
       - {name: root, type: String, summary: "The root that is not synced on its own."}
       - {name: held_by, type: String, summary: "The job's tree when the root lies in it, else the outermost other root that holds it."}
+
+  # Issue #234: a root of a node job's workspace may be named through a symbolic link on the
+  # caller's machine (`.slot.toml` `roots = ["../core"]` with `<dir>/core -> <elsewhere>/core`).
+  # The root is synced once, to its resolved path, where the never-sync lists, the inner-root rule
+  # and the other jobs that name it by that path see it. The node gets the link too, so the path
+  # the job names resolves there as on the caller's machine: a job sees each root at the same path,
+  # relative to its tree, as on the caller's machine. Chosen over a second copy of the root at the
+  # link's path: one copy per directory on the node, and a path the job resolves (a build script
+  # that canonicalises `../core`) is the same on both machines.
+  - name: slot.cluster.RootLink
+    kind: struct
+    naming:
+      summary: "A symbolic link on the path by which a node job names a root of its workspace on the caller's machine (`--root`, or a `.slot.toml` `roots` entry; #234). The client reads each link on that path below the same-path root and makes it on the node after the root's sync, as a link with the same target text, so the path resolves on the node to the root's synced copy. A link already at that path takes this target; when the link cannot be made there (a directory at that path on the node), the job does not start, with a line that names the link. A link above the same-path root, or directly in it, is not made: the node keeps its own layout there, and a job that needs it fails on the node as before. The request names each root of `extra_trees` also by the path the job names it by (`root_paths`), which a tree view uses for the root's place."
+    fields:
+      - {name: path, type: String, summary: "The link's absolute path on the caller's machine, the same on the node."}
+      - {name: target, type: String, summary: "The link's target text as the caller's machine reads it, relative or absolute, unchanged."}
 
 entities:
   - name: slot.cluster.Cluster
