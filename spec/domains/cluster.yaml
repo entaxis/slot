@@ -130,6 +130,19 @@ types:
       - {name: root, type: String, summary: "The root that is not synced on its own."}
       - {name: held_by, type: String, summary: "The job's tree when the root lies in it, else the outermost other root that holds it."}
 
+  # A tree's sync without `SLOT_SYNC_IGNORED` (or with `0`) left out what rsync's own reading of
+  # each `.gitignore` names (`--filter=:- .gitignore`). rsync applies no `!` line, and it leaves
+  # out a file git tracks when a pattern names it: a repository that ignores `.run/` and
+  # re-includes `!.run/revisions/` with tracked files there synced none of them. The list of what
+  # is left out is now git's own.
+  - name: slot.cluster.SyncLeftOut
+    kind: struct
+    naming:
+      summary: "What a tree's sync to a node leaves out of a root as git-ignored, when the sync does not send what git ignores (`SLOT_SYNC_IGNORED` unset or `0`). The list is git's own, read in the root before anything is sent: `git ls-files --others --ignored --exclude-standard --directory` (every `.gitignore` with its `!` lines, `.git/info/exclude`, `core.excludesFile`), each entry left out by its path anchored at the root. A file git tracks is never on that list, so it is synced whatever a `.gitignore` names. A `!` line re-includes what git re-includes and nothing more: below a directory a pattern excludes (`.run/`) nothing is re-included, below one whose contents a pattern excludes (`.run/*`) a `!.run/revisions/` is. A repository nested in the root that git does not ignore (an untracked checkout, a submodule) gets its own git's list, by the same rule; one git ignores is left out whole. A root that is no git work tree, or one its enclosing repository ignores as a whole, or a sync with no runtime directory for the filter file, keeps rsync's reading of each `.gitignore` (`--filter=:- .gitignore`). cargo's build directories, `.git` and the toolchain's output directories are left out in both modes as before; with `SLOT_SYNC_IGNORED=1` nothing is left out as git-ignored. A same-path job's working directory that its tree's sync left out (`git check-ignore`) is synced on its own under the same rule."
+    fields:
+      - {name: root, type: String, summary: "The root of the job's workspace that is synced."}
+      - {name: paths, type: List<String>, summary: "The paths left out as git-ignored, relative to the root; a directory ends in `/`."}
+
   # Issue #234: a root of a node job's workspace may be named through a symbolic link on the
   # caller's machine (`.slot.toml` `roots = ["../core"]` with `<dir>/core -> <elsewhere>/core`).
   # The root is synced once, to its resolved path, where the never-sync lists, the inner-root rule
