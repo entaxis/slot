@@ -375,6 +375,40 @@ fn the_sync_leaves_out_what_git_ignores_and_never_a_tracked_file() {
     }
 }
 
+/// What a node job wrote below a path a `.gitignore` names stays on the
+/// node when the next sync runs, also when that path does not exist here
+/// (#236): git lists only what is here, so the node's copy of each
+/// `.gitignore` keeps it from `--delete`. A path no `.gitignore` names is
+/// deleted there as before.
+#[test]
+fn what_a_job_wrote_below_an_ignored_path_stays_on_the_node() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let top = root.join("tree");
+    write(&top.join(".gitignore"), "/out/\n");
+    write(&top.join("src.txt"), "src\n");
+    git_init(&top);
+    git(&top, &["add", "."]);
+    git(&top, &["commit", "-qm", "tree"]);
+    let (home, ssh) = fake_node(&root);
+    let r = remote(&ssh, false);
+    let id = fresh_id();
+    let m = home.join("ws").join(&id);
+    sync::sync(&top, &id, &["/target"], &r, &bounds(), None).unwrap();
+    write(&m.join("out/bin/a"), "built on the node\n");
+    write(&m.join("stray/x"), "not here, not ignored\n");
+    write(&top.join("src.txt"), "changed\n");
+    sync::sync(&top, &id, &["/target"], &r, &bounds(), None).unwrap();
+    assert!(
+        m.join("out/bin/a").is_file(),
+        "the sync deleted what a job wrote below an ignored path"
+    );
+    assert!(
+        !m.join("stray").exists(),
+        "a path that is not here and no .gitignore names stayed on the node"
+    );
+}
+
 /// The wait for an upload slot is not part of the sync's bound: the bound
 /// counts from when rsync starts.
 #[test]
