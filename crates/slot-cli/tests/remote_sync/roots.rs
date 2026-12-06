@@ -317,6 +317,94 @@ fn a_root_named_through_a_link_is_at_that_path_on_the_node() {
     assert_eq!(synced_to(&log, &ui).len(), 1, "ui not synced: {log}");
 }
 
+/// The layout of [`a_root_named_through_a_link_is_at_that_path_on_the_node`]
+/// with a node whose first ssh call puts `node_side` (sh, run in `w`) where
+/// the links are: `(tree, core, ui, w, daemon, ssh)`.
+fn linked_roots_on(
+    root: &Path,
+    node_side: &str,
+) -> (PathBuf, PathBuf, PathBuf, PathBuf, Daemon, PathBuf) {
+    let w = root.join("w");
+    std::fs::create_dir(&w).unwrap();
+    let (a, _) = repository(&w);
+    let core = root.join("elsewhere/core");
+    let ui = root.join("elsewhere/ws/demos/ui");
+    for (dir, file) in [(&core, "core.txt"), (&ui, "ui.txt")] {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q"]);
+        std::fs::write(dir.join(file), format!("the {file}\n")).unwrap();
+    }
+    std::os::unix::fs::symlink(&core, w.join("core")).unwrap();
+    std::os::unix::fs::symlink("../elsewhere/ws", w.join("ws")).unwrap();
+    std::fs::write(
+        a.join(".slot.toml"),
+        "roots = [\"../core\", \"../ws/demos/ui\"]\n",
+    )
+    .unwrap();
+    let d = Daemon::start_with(&["--same-path-root".as_ref(), root.as_os_str()]);
+    let away = root.join("away");
+    std::fs::create_dir(&away).unwrap();
+    let before = format!(
+        "[ -e {away}/done ] || {{ mv {w}/core {w}/ws {away}/ && (cd {w} && {node_side}) && touch {away}/done; }}",
+        away = away.display(),
+        w = w.display(),
+    );
+    let ssh = forced_ssh_with(
+        root,
+        &d,
+        &before,
+        &format!("--same-path-root {}", root.display()),
+    );
+    (a, core, ui, w, d, ssh)
+}
+
+/// Review of PR #235, F5: on the node, a link with another target and a
+/// file at a link's path are replaced by the link; the job reads through
+/// both.
+#[test]
+fn a_link_or_a_file_at_the_links_path_on_the_node_is_replaced() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (a, core, _, w, d, ssh) = linked_roots_on(&root, "ln -s /nowhere core && echo stale > ws");
+    let argv = ["cat", "../core/core.txt", "../ws/demos/ui/ui.txt"];
+    let out = remote_call_env(&d, &ssh, &a, &argv, SAME_PATH);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "the core.txt\nthe ui.txt\n",
+        "{err}"
+    );
+    assert_eq!(std::fs::read_link(w.join("core")).unwrap(), core);
+    assert_eq!(
+        std::fs::read_link(w.join("ws")).unwrap(),
+        Path::new("../elsewhere/ws")
+    );
+}
+
+/// Review of PR #235, F5: a directory with files at a link's path on the
+/// node is never replaced: the job does not start (exit 3), the line names
+/// the link, and the directory keeps its files.
+#[test]
+fn a_directory_with_files_at_the_links_path_on_the_node_stops_the_job() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (a, _, _, w, d, ssh) =
+        linked_roots_on(&root, "mkdir core && echo mine > core/kept && mkdir ws");
+    let out = remote_call_env(&d, &ssh, &a, &["echo", "ran"], SAME_PATH);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{err}");
+    assert!(
+        err.contains(&format!("link {} -> ", w.join("core").display())),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(w.join("core/kept")).unwrap(),
+        "mine\n"
+    );
+}
+
 /// Issue #234, review of PR #235: a link whose path lies under a prefix
 /// of the never-sync list is not made on the node, nor any other link of
 /// that root; one line says why. The root itself, which the list does not

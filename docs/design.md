@@ -2021,6 +2021,22 @@ view the root is placed by the named path (`Request::root_paths`), so `../core` 
 the change, exit 1 with `cat: ../core/core.txt: No such file or directory`) and
 `in_a_tree_view_a_root_named_through_a_link_is_beside_the_tree`.
 
+The read-only review of that change found that a link made on a node stays there, and a later
+same-path sync to a path through it ran in its target: a sync of a tree to `<dir>/core/` with
+`--delete`, where `<dir>/core` was a link left on the node, emptied the directory it pointed to.
+A node's `slot shell` now refuses a same-path sync whose path has a link below the same-path
+root, the destination included, as its `forget` step and the cargo git database copy already
+did; a fetch through a link is refused when it leaves the same-path roots. The node's own links
+below its home (`~/.cargo`, `~/.rustup` on the instance store, a toolchain's `current`) are on no
+path a tree is synced to, and the database copy resolves the cargo home once. `slot forget`
+removes a stale link at a same-path path, the link only. On the client, a root's links are made
+only when its whole chain stays below the same-path root, every target resolves below it, no
+link path is on the never-sync list (`never_sync::denied`), and the chain ends at the directory
+that was checked and synced (`roots::Names::accepted`); each link goes after a `preflight` of
+its rsync. A file or an empty directory at a link's path on the node is replaced, as a tree's
+sync replaces a file that became a link; a directory with files is not (rsync without
+`--force`), and the job does not start.
+
 The rest of this section is the measurement and proposal of 2026-11-26. The view below was made by a probe inside its own jobs
 (`contrib/cache-key-probe.sh both`), on one build node: Amazon Linux 2023, kernel 6.18,
 bubblewrap 0.12.0, `unshare` of util-linux 2.37.4, sccache 0.18.0, rustc 1.100.0,

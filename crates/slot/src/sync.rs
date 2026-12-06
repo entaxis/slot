@@ -1048,8 +1048,10 @@ pub fn sync_extra(e: &same_path::Extra, r: &Remote<'_>, b: &Bounds, delete: Dele
 /// resolves there as here. The link is sent from a copy in a directory of
 /// its own, so what goes is the text read when the job's roots were read;
 /// rsync `-a` sends it as a link, into its directory, deleting nothing
-/// else. A link at that path takes the new target; a directory with files
-/// there ends the sync with rsync's error.
+/// else, after a list-only run of that rsync ([`preflight`]) showed it
+/// sends the link and not what it points to. A link, a file or an empty
+/// directory at that path on the server is replaced; a directory with
+/// files there ends the sync with rsync's error.
 pub fn make_link(link: &crate::roots::Link, r: &Remote<'_>, b: &Bounds) -> Result<()> {
     static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let (Some(dir), Some(name)) = (link.path.parent(), link.path.file_name()) else {
@@ -1067,6 +1069,9 @@ pub fn make_link(link: &crate::roots::Link, r: &Remote<'_>, b: &Bounds) -> Resul
     let done = std::os::unix::fs::symlink(&link.target, &copy)
         .with_context(|| format!("copy of link {}", link.path.display()))
         .and_then(|()| {
+            // As a tree's sync: an rsync that would send what the link
+            // points to in its place is refused before any byte goes.
+            preflight(&stage, &[], b, Instant::now() + b.limit)?;
             let mut rsync = rsync_command();
             rsync
                 .args(["-a", "--mkpath"])

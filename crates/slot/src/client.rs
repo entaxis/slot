@@ -368,6 +368,7 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
         &node_vars(argv, s),
         std::env::var_os("HOME").map(PathBuf::from).as_deref(),
         same_path_root().as_deref(),
+        &never_sync::denied,
     );
     req.roots = s
         .roots
@@ -695,18 +696,27 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
         eprintln!(
             "slot: remote build on {host} did not start ({why}); running it on this machine's daemon"
         );
-        req.argv = argv.to_vec();
-        req.workspace = None;
-        req.fetch_once = false;
-        req.sync_ms = None;
-        req.sync_bytes = None;
-        req.extra_trees.clear();
-        req.local_reason = sync_failed(&why);
+        here_after_remote(&mut req, argv, &why);
         local_fields(&mut req, &cwd);
         return submit_local(&s.socket, &req, &Waits::of(s));
     }
     local_fields(&mut req, &cwd);
     submit_local(&s.socket, &req, &Waits::of(s))
+}
+
+/// `req`, made the request of job `argv` on this machine's daemon after
+/// its remote start failed with `why`: nothing of the node's run stays in
+/// it (its workspace, sync, the roots it synced and the paths it names
+/// them by).
+fn here_after_remote(req: &mut Request, argv: &[String], why: &str) {
+    req.argv = argv.to_vec();
+    req.workspace = None;
+    req.fetch_once = false;
+    req.sync_ms = None;
+    req.sync_bytes = None;
+    req.extra_trees.clear();
+    req.root_paths.clear();
+    req.local_reason = sync_failed(why);
 }
 
 /// Names the one value, `local`, that lets a remote job that cannot start
@@ -1808,7 +1818,19 @@ fn remote(
         same_path_extras(top, cwd, tc.sync_excludes(), extra, &target, s)?;
         // A root named through a link: the node gets the link, so the
         // path resolves there to the root's synced copy as it does here.
-        for l in &names.links {
+        // Only for roots whose resolved directory a sync sent: the job's
+        // tree, another root, or a directory in one. A root whose chain
+        // leaves the same-path root, has a link on a never-sync list, or
+        // resolved elsewhere when its links were read gets none of them.
+        let synced = |r: &Path| r.starts_with(top) || extra.iter().any(|e| r.starts_with(e));
+        let made = names.accepted(synced);
+        for (path, why) in &made.refused {
+            eprintln!(
+                "slot: links of root {} not made on {host}: {why}",
+                path.display()
+            );
+        }
+        for l in &made.links {
             sync::make_link(l, &target, &s.sync).with_context(|| {
                 format!(
                     "link {} -> {} not made",
@@ -2263,6 +2285,34 @@ fn write_out<W: Write>(w: &mut W, buf: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of PR #235, F7: a job that falls back to this machine after
+    /// its remote start failed keeps neither the roots it synced nor the
+    /// paths it names them by.
+    #[test]
+    fn a_job_that_falls_back_here_carries_nothing_of_its_node_run() {
+        let mut req = Request {
+            argv: vec![
+                "cargo".into(),
+                "build".into(),
+                "--message-format=json".into(),
+            ],
+            workspace: Some(crate::proto::Workspace::default()),
+            sync_ms: Some(5),
+            sync_bytes: Some(7),
+            extra_trees: vec!["/w/elsewhere/core".into()],
+            root_paths: vec!["/w/core".into()],
+            ..Request::default()
+        };
+        let argv = ["cargo".to_string(), "build".to_string()];
+        here_after_remote(&mut req, &argv, "sync failed");
+        assert_eq!(req.argv, argv);
+        assert_eq!(req.workspace, None);
+        assert_eq!((req.sync_ms, req.sync_bytes), (None, None));
+        assert_eq!(req.extra_trees, Vec::<String>::new());
+        assert_eq!(req.root_paths, Vec::<String>::new());
+        assert_ne!(req.local_reason, "");
+    }
 
     /// A pipe another process made non-blocking: takes at most 3 bytes per
     /// call and answers every second call with `WouldBlock`.

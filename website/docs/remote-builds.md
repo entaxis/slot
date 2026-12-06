@@ -368,9 +368,11 @@ tree as the node sees it: a workspace mirror `<ws-root>/<id>`, or a tree below o
 `--same-path-root` directories. The node removes the tree and its records in the workspace root
 (for a same-path tree, the workspace root's links to it), and prints each with the bytes freed.
 It refuses, with exit 126 and `slot shell: refused: …`, a path with `..`, a root itself, any
-other path, and a path with a symbolic link at or below its root. It refuses with exit 1 a tree
-a queued or running job of its daemon uses (the job's working directory or a root of its workspace
-in it, or the synced tree that holds them), and any tree while its daemon does not answer on
+other path, and a path with a symbolic link below its root. A same-path path that is itself a link
+(a stale one, left by a root named through a link) loses the link only, never what it points to,
+unless a job uses that directory. It refuses with exit 1 a tree a queued or running job of its
+daemon uses (the job's working directory or a root of its workspace in it, or the synced tree that
+holds them), and any tree while its daemon does not answer on
 `--http`, since it cannot tell which trees are in use. The target directory a mirror built into
 stays; the cache removes it as it removes any other.
 
@@ -949,9 +951,16 @@ as `roots: …`. A job this machine's daemon hands to a node takes the `--root` 
   <elsewhere>/core`) is synced once, to the path the link resolves to, where its checks apply.
   The server then gets the links on the path the job names it by, each with the same target text
   (`slot: link <dir>/core -> <elsewhere>/core made on <host>`), so `../core` resolves there as
-  here. Links above the same-path root, or directly in it, are the server's own and are not
-  made. A directory that is not empty at a link's path on the server ends the job's start
-  (exit 3) with a line naming the link.
+  here. A root's links are made only when every link on its path lies below the same-path root
+  in a directory below it, every target resolves below that root, no link's path is on the
+  never-sync list, and the path still ends at the directory that was checked and synced.
+  Otherwise none of that root's links are made and one line says why (`slot: links of root
+  <path> not made on <host>: …`); the root is still synced. Each link is sent after a list-only
+  run of the same rsync, so an rsync that would send what the link points to (a wrapper adding
+  `--copy-links`) is refused first. On the server a link, a file or an empty directory at the
+  link's path is replaced; a directory with files ends the job's start (exit 3) with a line naming
+  the link. The server never syncs into a path through a link below its same-path root (exit 126,
+  naming the link): remove a stale link with `slot nodes forget <node> <path>`.
 - The server gets each root as it is on this machine, uncommitted files included. It reaches
   none of the root's remotes: a `git fetch` in the job fails there for want of credentials. Fetch
   here before the job, or keep such a gate here with `--here`.
