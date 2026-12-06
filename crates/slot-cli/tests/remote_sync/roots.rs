@@ -317,6 +317,46 @@ fn a_root_named_through_a_link_is_at_that_path_on_the_node() {
     assert_eq!(synced_to(&log, &ui).len(), 1, "ui not synced: {log}");
 }
 
+/// Issue #234, review of PR #235: a link whose path lies under a prefix
+/// of the never-sync list is not made on the node, nor any other link of
+/// that root; one line says why. The root itself, which the list does not
+/// name, is synced and the job runs.
+#[test]
+fn a_link_on_the_never_sync_list_is_not_made() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let w = root.join("w");
+    std::fs::create_dir(&w).unwrap();
+    let (a, _) = repository(&w);
+    let core = root.join("elsewhere/core");
+    std::fs::create_dir_all(&core).unwrap();
+    git(&core, &["init", "-q"]);
+    let links = root.join("links");
+    std::fs::create_dir(&links).unwrap();
+    std::os::unix::fs::symlink(&core, links.join("core")).unwrap();
+    std::fs::write(a.join(".slot.toml"), "roots = [\"../../links/core\"]\n").unwrap();
+    let (d, ssh) = node(&root);
+    let config = d.dir.path().join("config/slot");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("remote-deny"), format!("{}\n", links.display())).unwrap();
+    let out = remote_call_env(&d, &ssh, &a, &["true"], SAME_PATH);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(synced_to(&ssh_calls(&root), &core).len(), 1, "{err}");
+    assert_eq!(
+        synced_to(&ssh_calls(&root), &links),
+        Vec::<&str>::new(),
+        "the link went to the node: {err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "slot: links of root {} not made on node: ",
+            links.join("core").display()
+        )) && err.contains("never sync: "),
+        "{err}"
+    );
+}
+
 /// A `--root` that does not exist ends the call with exit 2 before
 /// anything is synced or run.
 #[test]

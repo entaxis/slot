@@ -1393,7 +1393,7 @@ mod tests {
             cargo_git_db: &home.join(".cargo/git/db"),
         };
         let p = |l: &str| plan(l, &home, &roots);
-        for bad in [trees.join("link"), trees.join("link/sub"), ws.join("00aa")] {
+        for bad in [trees.join("link/sub"), ws.join("00aa")] {
             let got = p(&format!("slot forget {}", bad.display()));
             assert!(
                 got.as_ref().is_err_and(|e| e.contains("symbolic link")),
@@ -1405,6 +1405,126 @@ mod tests {
         assert_eq!(
             p(&format!("slot forget {}", real.display())),
             Ok(Plan::Forget(real))
+        );
+        // Issue #234: a stale link at a same-path path is cleared by name,
+        // the link only (`forget`).
+        let link = trees.join("link");
+        assert_eq!(
+            p(&format!("slot forget {}", link.display())),
+            Ok(Plan::Forget(link))
+        );
+    }
+
+    /// Issue #234: a link left on a node below a same-path root (one a
+    /// client made for a root it names through a link, or any other) is
+    /// never a way into its target. A sync to a path through it, or to the
+    /// link itself, is refused with the link's name, so its `--delete`
+    /// cannot empty the target. A fetch through a link is refused when it
+    /// leaves the same-path roots; one that stays below them is not. A
+    /// cargo git database copy under a linked cargo home keeps its own
+    /// rule.
+    #[test]
+    fn a_same_path_sync_through_a_link_below_the_root_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap();
+        let w = home.join("trees/w");
+        std::fs::create_dir_all(w.join("real/out")).unwrap();
+        std::fs::create_dir_all(home.join("victim")).unwrap();
+        std::fs::create_dir_all(home.join("store/cargo/git/db")).unwrap();
+        std::os::unix::fs::symlink(home.join("victim"), w.join("core")).unwrap();
+        std::os::unix::fs::symlink(home.join("victim"), home.join("trees/mid")).unwrap();
+        std::os::unix::fs::symlink("real/out", w.join("out")).unwrap();
+        std::os::unix::fs::symlink(home.join("store/cargo"), home.join(".cargo")).unwrap();
+        let same = [home.clone()];
+        let roots = Roots {
+            ws: &home.join(".local/state/slot/ws"),
+            cache: &home.join(".local/state/slot/cache"),
+            same_path: &same,
+            cargo_git_db: &home.join(".cargo/git/db"),
+        };
+        let p = |l: &str| plan(l, &home, &roots);
+        let sync = |d: &Path| {
+            format!(
+                "rsync --server -logDtpre.iLsfxCIvu --delete --mkpath . {}/",
+                d.display()
+            )
+        };
+        for (bad, link) in [
+            (w.join("core"), w.join("core")),
+            (w.join("core/sub"), w.join("core")),
+            (home.join("trees/mid/x"), home.join("trees/mid")),
+        ] {
+            let got = p(&sync(&bad));
+            assert!(
+                got.as_ref().is_err_and(|e| e
+                    .contains(&format!("`{}` is a symbolic link", link.display()))),
+                "{}: {got:?}",
+                bad.display()
+            );
+        }
+        for good in [w.clone(), w.join("real"), w.join("new/tree")] {
+            let got = p(&sync(&good));
+            assert!(
+                matches!(got, Ok(Plan::Rsync(_))),
+                "{}: {got:?}",
+                good.display()
+            );
+        }
+        let fetch = |f: &Path| {
+            format!(
+                "rsync --server --sender -logDtpre.iLsfxCIvu . {}",
+                f.display()
+            )
+        };
+        let got = p(&fetch(&w.join("out/bin")));
+        assert!(
+            matches!(got, Ok(Plan::Rsync(_))),
+            "a link below the root: {got:?}"
+        );
+        let narrow = [home.join("trees")];
+        let narrow_roots = Roots {
+            same_path: &narrow,
+            ..roots
+        };
+        let got = plan(&fetch(&w.join("core/f")), &home, &narrow_roots);
+        assert!(
+            got.as_ref().is_err_and(|e| e.contains("symbolic link")),
+            "a fetch that leaves the same-path roots: {got:?}"
+        );
+        let db = "rsync --server -rte.iLsfxCIvu --mkpath . .cargo/git/db/dep-00ff00ff00ff00ff/";
+        let got = p(db);
+        assert!(
+            matches!(got, Ok(Plan::Rsync(_))),
+            "the database copy: {got:?}"
+        );
+    }
+
+    /// Issue #234: `forget` on a link removes the link, never its target,
+    /// and refuses while a job uses the directory it points to.
+    #[test]
+    fn forget_removes_a_stale_link_and_keeps_its_target() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        let target = root.join("elsewhere/core");
+        std::fs::create_dir_all(target.join("src")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(root.join("trees/w")).unwrap();
+        let link = root.join("trees/w/core");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let busy = [job(4, &[&target])];
+        let e = forget(&link, &ws, &busy).unwrap_err();
+        assert!(e.contains("used by job 4"), "{e}");
+        let lines = forget(&link, &ws, &[]).unwrap();
+        assert!(!link.is_symlink(), "the link is gone");
+        assert!(target.join("src").is_dir(), "its target stays");
+        assert_eq!(
+            lines,
+            [format!(
+                "removed {} (a link to {})",
+                link.display(),
+                target.display()
+            )]
         );
     }
 

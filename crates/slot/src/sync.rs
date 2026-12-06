@@ -2387,4 +2387,55 @@ mod tests {
             assert_eq!(passes(&count), runs, "runs of exit {code}");
         }
     }
+
+    /// An rsync on this thread that runs the real one with `extra` first.
+    fn rsync_adding(dir: &Path, extra: &str) {
+        let wrapper = dir.join("rsync-adding");
+        std::fs::write(&wrapper, format!("#!/bin/sh\nexec rsync {extra} \"$@\"\n")).unwrap();
+        std::fs::set_permissions(
+            &wrapper,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        TEST_RSYNC.with(|r| *r.borrow_mut() = Some(wrapper));
+    }
+
+    /// Issue #234: the link a root is named through goes as a link. An
+    /// rsync that would send what it points to in its place (a wrapper
+    /// adding `--copy-links` or `--copy-unsafe-links`) is refused before
+    /// any byte is sent, as a tree's sync is (`preflight`); without one
+    /// the node gets the link.
+    #[test]
+    fn a_link_is_never_sent_as_its_target() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let (_, ssh) = fake_node(&root);
+        let secret = root.join("secret");
+        std::fs::create_dir_all(secret.join("sub")).unwrap();
+        std::fs::write(secret.join(".env"), "token\n").unwrap();
+        let r = Remote {
+            host: "node",
+            ssh: &ssh,
+            ws_root: "ws",
+            remote_slot: "slot",
+            same_path: true,
+        };
+        let at = root.join("node-side/w/core");
+        let link = crate::roots::Link {
+            path: at.clone(),
+            target: secret.clone(),
+        };
+        for extra in ["--copy-unsafe-links", "--copy-links"] {
+            rsync_adding(&root, extra);
+            let got = make_link(&link, &r, &test_bounds());
+            TEST_RSYNC.with(|r| *r.borrow_mut() = None);
+            assert!(got.is_err(), "{extra}: sent");
+            assert!(
+                at.symlink_metadata().is_err(),
+                "{extra}: something reached the node"
+            );
+        }
+        make_link(&link, &r, &test_bounds()).unwrap();
+        assert_eq!(std::fs::read_link(&at).unwrap(), secret);
+    }
 }

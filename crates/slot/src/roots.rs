@@ -695,6 +695,37 @@ mod tests {
         assert_eq!(links(&store, Some(&home)), []);
     }
 
+    /// Issue #234, review of PR #235: a root's links are made only when
+    /// the whole chain stays below the same-path root. A link whose target
+    /// leads out of it, or a chain through a link directly in it, makes
+    /// none of that root's links, not the part of the chain that was below.
+    #[test]
+    fn a_chain_that_leaves_the_same_path_root_makes_no_link() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let top = home.join("w/app");
+        std::fs::create_dir_all(&top).unwrap();
+        std::fs::create_dir_all(base.join("outside/core")).unwrap();
+        std::fs::create_dir_all(home.join("store/ws/ui")).unwrap();
+        // w/core -> <outside the root>/core
+        std::os::unix::fs::symlink(base.join("outside/core"), home.join("w/core")).unwrap();
+        // w/ws -> ../top/ws, and top -> store: a link directly in the root.
+        std::os::unix::fs::symlink("../top/ws", home.join("w/ws")).unwrap();
+        std::os::unix::fs::symlink(home.join("store"), home.join("top")).unwrap();
+        let none = HashMap::new();
+        for entry in ["../core", "../ws/ui"] {
+            std::fs::write(
+                top.join(repo_config::FILE),
+                format!("roots = [\"{entry}\"]\n"),
+            )
+            .unwrap();
+            let got = names(Some(&top), &top, &[], &none, None, Some(&home));
+            assert_eq!(got.roots.len(), 1, "{entry}: {got:?}");
+            assert_eq!(got.links, [], "{entry}: no link of this root is made");
+        }
+    }
+
     /// Issue #234: every root by the path it is named with and the root it
     /// resolves to, `.slot.toml` first, and the links on those paths once
     /// each; a root that does not resolve is left out.
