@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- A tree's sync without `SLOT_SYNC_IGNORED` (or with `0`) leaves out what git ignores by git's
+  own list, and never a file git tracks (#236). It applied rsync's reading of each `.gitignore`
+  (`--filter=:- .gitignore`), which takes no `!` line and leaves out a tracked file a pattern
+  names: a repository that ignores `.run/` and re-includes `!.run/revisions/`, with tracked
+  files there, got none of them on the node. The sync now reads `git ls-files --others
+  --ignored --exclude-standard --directory` in each root and leaves out each path it lists
+  (`.git/info/exclude` and `core.excludesFile` included); a repository nested in the root that
+  git does not ignore adds its own list. A root that is no git work tree keeps rsync's reading.
+  No default changed: a node job still sends what git ignores (`SLOT_SYNC_IGNORED=1` from the
+  node wrapper, `spill_sync_ignored` for a handed job); `SLOT_SYNC_IGNORED=0` is now a safe way
+  to keep large ignored directories off the node.
 - A root of a node job's workspace named through a symbolic link is at that path on the node
   (#234). `.slot.toml` `roots = ["../core"]` with `<dir>/core -> <elsewhere>/core` synced the
   root to `<elsewhere>/core` only; `../core` did not exist on the node, so a cargo job's fetch

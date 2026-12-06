@@ -51,7 +51,7 @@ How a tool shares the pool depends on whether it speaks the jobserver protocol:
   shared by all workspaces (the Go build cache is safe for concurrent use).
 - **Crosses to a remote server:** `GO*` except `GOCACHE`, `GOPATH`, `GOROOT`, `GOMODCACHE` and
   `GOTMPDIR`; `CGO_ENABLED`.
-- **Not synced:** nothing beyond what every sync leaves out (`.git`, cargo build directories, and by default what `.gitignore` names).
+- **Not synced:** nothing beyond what every sync leaves out (`.git`, cargo build directories, and by default what git ignores; a file git tracks is always synced).
 
 ```shell-session
 $ slot go env GOFLAGS
