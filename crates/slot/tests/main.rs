@@ -409,6 +409,131 @@ fn what_a_job_wrote_below_an_ignored_path_stays_on_the_node() {
     );
 }
 
+/// A repository nested in the tree reads only its own `.gitignore`, while
+/// rsync's reading carried the outer one into it (review of #236, H1): a
+/// file the nested repository does not track and an outer rule names stays
+/// here; one it tracks is sent.
+#[test]
+fn an_outer_gitignore_still_keeps_untracked_files_of_a_nested_repository_here() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let top = root.join("tree");
+    write(&top.join(".gitignore"), ".env\nbuild/\n");
+    write(&top.join("src.txt"), "src\n");
+    git_init(&top);
+    git(&top, &["add", "."]);
+    git(&top, &["commit", "-qm", "tree"]);
+    let nested = top.join("vendor/x");
+    write(&nested.join(".env"), "TOKEN=x\n");
+    write(&nested.join("build/o"), "built\n");
+    write(&nested.join("code"), "code\n");
+    write(
+        &nested.join("conf/.env"),
+        "tracked by the nested repository\n",
+    );
+    git_init(&nested);
+    git(&nested, &["add", "-f", "code", "conf/.env"]);
+    git(&nested, &["commit", "-qm", "nested"]);
+    let (home, ssh) = fake_node(&root);
+    let r = remote(&ssh, false);
+    let id = fresh_id();
+    let m = home.join("ws").join(&id);
+    sync::sync(&top, &id, &["/target"], &r, &bounds(), None).unwrap();
+    assert!(m.join("vendor/x/code").is_file());
+    assert!(
+        m.join("vendor/x/conf/.env").is_file(),
+        "a file the nested repository tracks did not reach the node"
+    );
+    assert!(
+        !m.join("vendor/x/.env").exists(),
+        "an untracked file of a nested repository that the outer .gitignore names reached the node"
+    );
+    assert!(
+        !m.join("vendor/x/build").exists(),
+        "vendor/x/build reached the node"
+    );
+}
+
+/// When git fails in a nested repository the whole tree keeps rsync's
+/// reading of `.gitignore`, never a list without the nested repository's
+/// rules (review of #236, H2).
+#[test]
+fn a_nested_repository_git_cannot_read_falls_back_to_the_old_filter() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let top = root.join("tree");
+    write(&top.join(".gitignore"), "/out/\n");
+    write(&top.join("src.txt"), "src\n");
+    git_init(&top);
+    git(&top, &["add", "."]);
+    git(&top, &["commit", "-qm", "tree"]);
+    let nested = top.join("sub");
+    write(&nested.join(".gitignore"), ".env\n");
+    write(&nested.join(".env"), "TOKEN=x\n");
+    write(&nested.join("code"), "code\n");
+    git_init(&nested);
+    let config = nested.join(".git/config");
+    let mut c = std::fs::read_to_string(&config).unwrap();
+    c.push_str("[core\n");
+    std::fs::write(&config, c).unwrap();
+    let (home, ssh) = fake_node(&root);
+    let r = remote(&ssh, false);
+    let id = fresh_id();
+    let m = home.join("ws").join(&id);
+    sync::sync(&top, &id, &["/target"], &r, &bounds(), None).unwrap();
+    assert!(m.join("sub/code").is_file());
+    assert!(
+        !m.join("sub/.env").exists(),
+        "the nested repository's ignored .env reached the node when git failed there"
+    );
+}
+
+/// A file git tracks that a pattern names comes from here, so the node's
+/// `.gitignore` does not keep it once it is gone here (review of #236, H3):
+/// removed and committed, or only deleted in the work tree.
+#[test]
+fn a_tracked_ignored_file_gone_here_is_deleted_on_the_node() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let top = root.join("tree");
+    write(&top.join(".gitignore"), ".run/\n*.log\n");
+    write(&top.join(".run/revisions/r1"), "tracked\n");
+    write(&top.join("t.log"), "tracked\n");
+    write(&top.join("src.txt"), "src\n");
+    git_init(&top);
+    git(
+        &top,
+        &[
+            "add",
+            "-f",
+            ".gitignore",
+            ".run/revisions/r1",
+            "t.log",
+            "src.txt",
+        ],
+    );
+    git(&top, &["commit", "-qm", "tree"]);
+    let (home, ssh) = fake_node(&root);
+    let r = remote(&ssh, false);
+    let id = fresh_id();
+    let m = home.join("ws").join(&id);
+    sync::sync(&top, &id, &["/target"], &r, &bounds(), None).unwrap();
+    assert!(m.join(".run/revisions/r1").is_file());
+    assert!(m.join("t.log").is_file());
+    git(&top, &["rm", "-q", ".run/revisions/r1"]);
+    git(&top, &["commit", "-qm", "rm"]);
+    std::fs::remove_file(top.join("t.log")).unwrap();
+    sync::sync(&top, &id, &["/target"], &r, &bounds(), None).unwrap();
+    assert!(
+        !m.join(".run/revisions/r1").exists(),
+        "a tracked file removed here stayed on the node"
+    );
+    assert!(
+        !m.join("t.log").exists(),
+        "a tracked file deleted in the work tree stayed on the node"
+    );
+}
+
 /// The wait for an upload slot is not part of the sync's bound: the bound
 /// counts from when rsync starts.
 #[test]
