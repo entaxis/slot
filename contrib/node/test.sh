@@ -1436,7 +1436,9 @@ R2=$W/r2
 mkdir -p "$R2"
 run "$R2" check
 grep -qx 'drift: rustup: missing' "$W/out" && ok "check names a missing rustup" || bad "rustup drift: $(grep rust "$W/out")"
-grep -qx 'drift: rust:1.99.1: missing' "$W/out" && grep -qx 'drift: rust:stable: missing' "$W/out" && ok "check names each missing toolchain" || bad "toolchain drift: $(grep rust "$W/out")"
+rs=$(sed -n 's/^RUST_STABLE=//p' "$P")
+case $rs in [0-9]*.[0-9]*.[0-9]*) ok "RUST_STABLE pins an exact release ($rs)" ;; *) bad "RUST_STABLE is '$rs', want an exact release" ;; esac
+grep -qx 'drift: rust:1.99.1: missing' "$W/out" && grep -qx 'drift: rust:stable: missing' "$W/out" && grep -qx "drift: rust:$rs: missing" "$W/out" && ok "check names each missing toolchain, RUST_STABLE with them" || bad "toolchain drift: $(grep rust "$W/out")"
 : >"$R2/.state-tool-fetch-fails"
 run "$R2" apply
 st=$?
@@ -1448,25 +1450,40 @@ run "$R2" apply
 run "$R2" check
 [ $? -eq 0 ] && ok "rust: after the download works, 0 drift" || bad "rust after the download: $(cat "$W/out")"
 [ -x "$R2/srv/slot/rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/rustc" ] && [ -x "$R2/srv/slot/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc" ] && ok "toolchains are in the store's rustup home" || bad "toolchain dirs: $(ls "$R2/srv/slot/rustup/toolchains" 2>&1)"
-grep -qx 'rustup default stable' "$R2/.calls" && grep -qx 'default_toolchain = "stable-x86_64-unknown-linux-gnu"' "$R2/srv/slot/rustup/settings.toml" && ok "apply makes stable the default toolchain" || bad "rust default: $(cat "$R2/.calls" "$R2/srv/slot/rustup/settings.toml" 2>&1 | grep -i 'default')"
-sed 's/stable-x86_64/1.99.1-x86_64/' "$R2/srv/slot/rustup/settings.toml" >"$R2/settings.new" && mv "$R2/settings.new" "$R2/srv/slot/rustup/settings.toml"
+grep -qx "rustup toolchain install $rs --profile minimal -c clippy -c rustfmt" "$R2/.calls" && [ -x "$R2/srv/slot/rustup/toolchains/$rs-x86_64-unknown-linux-gnu/bin/rustc" ] && ok "apply installs RUST_STABLE with the minimal profile and the components" || bad "RUST_STABLE install: $(grep rustup "$R2/.calls")"
+grep -qx "rustup default $rs" "$R2/.calls" && grep -qx "default_toolchain = \"$rs-x86_64-unknown-linux-gnu\"" "$R2/srv/slot/rustup/settings.toml" && ! grep -qx 'rustup default stable' "$R2/.calls" && ok "apply makes RUST_STABLE the default toolchain, not stable" || bad "rust default: $(cat "$R2/.calls" "$R2/srv/slot/rustup/settings.toml" 2>&1 | grep -i 'default')"
+sed "s/$rs-x86_64/stable-x86_64/" "$R2/srv/slot/rustup/settings.toml" >"$R2/settings.new" && mv "$R2/settings.new" "$R2/srv/slot/rustup/settings.toml"
 run "$R2" check
-grep -qx "drift: rust:default: the default toolchain is '1.99.1-x86_64-unknown-linux-gnu', want stable-x86_64-unknown-linux-gnu" "$W/out" && ok "check names a default toolchain other than stable" || bad "default drift: $(grep rust "$W/out")"
+grep -qx "drift: rust:default: the default toolchain is 'stable-x86_64-unknown-linux-gnu', want $rs-x86_64-unknown-linux-gnu" "$W/out" && ok "check names a default toolchain other than RUST_STABLE, stable too" || bad "default drift: $(grep rust "$W/out")"
 : >"$R2/.calls"
 run "$R2" apply
-grep -qx 'changed: rust:default: rustup default stable (stable-x86_64-unknown-linux-gnu)' "$W/out" && [ "$(grep -c '^rustup toolchain install' "$R2/.calls")" = 0 ] && ok "apply sets the default again and installs nothing" || bad "default apply: $(cat "$W/out" "$R2/.calls")"
+grep -qx "changed: rust:default: rustup default $rs ($rs-x86_64-unknown-linux-gnu)" "$W/out" && [ "$(grep -c '^rustup toolchain install' "$R2/.calls")" = 0 ] && ok "apply sets the default again and installs nothing" || bad "default apply: $(cat "$W/out" "$R2/.calls")"
 run "$R2" check
 [ $? -eq 0 ] && ok "rust default: 0 drift after apply" || bad "rust default after apply: $(cat "$W/out")"
+: >"$R2/.calls"
+run "$R2" apply
+[ $? -eq 0 ] && ! grep -q "^rustup" "$R2/.calls" && ! grep -q "^changed: rust" "$W/out" && ok "rust: a second apply changes nothing" || bad "rust re-run: $(cat "$W/out" "$R2/.calls")"
 q="'"
-printf 'version = "12"\n  default_toolchain = %sstable-x86_64-unknown-linux-gnu%s # pinned\nprofile = "minimal"\n' "$q" "$q" >"$R2/srv/slot/rustup/settings.toml"
+printf 'version = "12"\n  default_toolchain = %s%s-x86_64-unknown-linux-gnu%s # pinned\nprofile = "minimal"\n' "$q" "$rs" "$q" >"$R2/srv/slot/rustup/settings.toml"
 run "$R2" check
 [ $? -eq 0 ] && ok "rust default: a single-quoted value with a comment and other keys is read" || bad "settings.toml variant: $(cat "$W/out")"
+rsc=$R2/srv/slot/rustup/toolchains/$rs-x86_64-unknown-linux-gnu/bin/rustc
+cp "$rsc" "$W/rustc.keep"
+printf '#!/bin/sh\necho "rustc 9.9.9 (0000000 2026-01-01)"\n' >"$rsc"
+run "$R2" check
+st=$?
+grep -qx "drift: rust:$rs: rustc says 'rustc 9.9.9', want rustc $rs" "$W/out" && [ $st -eq 1 ] && ok "check names a RUST_STABLE toolchain whose rustc answers another release" || bad "rustc version drift: exit $st $(grep rust "$W/out")"
+: >"$R2/.calls"
+run "$R2" apply
+st=$?
+[ $st -eq 1 ] && grep -qx "failed: rust:$rs: rustc says 'rustc 9.9.9', want rustc $rs: the default is not set" "$W/err" && ! grep -q '^rustup default' "$R2/.calls" && ok "apply does not make a toolchain of another release the default" || bad "rustc version apply: exit $st $(grep rust "$W/err" "$R2/.calls")"
+cp "$W/rustc.keep" "$rsc"
 printf 'version = "12"\ndefault_toolchain = "1.99.1-x86_64-unknown-linux-gnu"\n' >"$R2/srv/slot/rustup/settings.toml"
 : >"$R2/.state-default-fails"
 run "$R2" apply
 st=$?
 rm -f "$R2/.state-default-fails"
-[ $st -eq 1 ] && grep -qx 'failed: rust:default: rustup default stable' "$W/err" && ok "a failed rustup default: apply exits 1 and names it" || bad "failed rustup default: exit $st $(grep rust "$W/err")"
+[ $st -eq 1 ] && grep -qx "failed: rust:default: rustup default $rs" "$W/err" && ok "a failed rustup default: apply exits 1 and names it" || bad "failed rustup default: exit $st $(grep rust "$W/err")"
 run "$R2" apply
 RD=$W/rdefault
 mkdir -p "$RD"

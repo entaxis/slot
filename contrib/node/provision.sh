@@ -102,7 +102,10 @@ cargo-about 0.9.1 c0e7dc6f5d74b0beec5c0053d39ab24514c717d19acd91886907a22457ea9e
 # release the workstation runs; its tarball names the binary yq_linux_amd64. helm is the static
 # binary of get.helm.sh at the release the workstation runs (its SHA-256 is the one that site
 # publishes beside the archive); it has no `--version`, so its check reads
-# `helm version --template {{.Version}}`.
+# `helm version --template {{.Version}}`. codespec is the release the workstation runs, its
+# tarball unpacked whole: the adapters (`codespec-<read|write|run>-<lang>`) stand beside it and
+# each is linked like on the workstation, where a consumer passes the directory of
+# `command -v codespec-write-go` as the adapter directory.
 ARCHIVE_PINS='go 1.27.1 63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445 https://go.dev/dl/go1.27.1.linux-amd64.tar.gz 1 bin/go bin/gofmt
 node v22.23.3 1084aa36196bba4c3a5e69a1ee388a6e4ff729dad09445fbcd434b28fe3c24af https://nodejs.org/dist/v22.23.3/node-v22.23.3-linux-x64.tar.gz 1 bin/node bin/npm bin/npx bin/corepack
 typescript 6.0.3 33cd0ee1beaa8c9e9d15a9da836c62ddea4c34a42d7c2d349dbc80d94165d22a https://registry.npmjs.org/typescript/-/typescript-6.0.3.tgz 1 bin/tsc bin/tsserver
@@ -111,7 +114,15 @@ esbuild 0.28.2 9573bb2233aab0f9ea7647d5cca9726113cc1768de61d66b17267f4db84488f6 
 pnpm 11.9.0 2b567aa66026238078ac2e0a33bec3febd60e962987aac697456f3180819b287 https://registry.npmjs.org/pnpm/-/pnpm-11.9.0.tgz 1 bin/pnpm.mjs:pnpm bin/pnpx.mjs:pnpx
 yarn 1.22.22 c17d3797fb9a9115bf375e31bfd30058cac6bc9c3b8807a3d8cb2094794b51ca https://registry.npmjs.org/yarn/-/yarn-1.22.22.tgz 1 bin/yarn.js:yarn bin/yarn.js:yarnpkg
 yq v4.30.8 2e07c9b81699a6823dafc36a9c01aef5025179c069fedd42b1c6983545386771 https://github.com/mikefarah/yq/releases/download/v4.30.8/yq_linux_amd64.tar.gz 0 yq_linux_amd64:yq
-helm v3.8.1 d643f48fe28eeb47ff68a1a7a26fc5142f348d02c8bc38d699674016716f61cd https://get.helm.sh/helm-v3.8.1-linux-amd64.tar.gz 1 helm'
+helm v3.8.1 d643f48fe28eeb47ff68a1a7a26fc5142f348d02c8bc38d699674016716f61cd https://get.helm.sh/helm-v3.8.1-linux-amd64.tar.gz 1 helm
+codespec 0.14.0 5bbb303f6658b585dde5dc26dc784031ffeeed8bcceae6850dae9f9b9639dea6 https://github.com/beyond10x/codespec/releases/download/0.14.0/codespec-0.14.0-x86_64-unknown-linux-gnu.tar.gz 0 codespec codespec-read-go codespec-write-go codespec-run-go codespec-read-rust codespec-write-rust codespec-run-rust codespec-write-c codespec-run-c codespec-write-cir codespec-run-cir codespec-read-elixir codespec-write-elixir codespec-run-elixir codespec-read-gleam codespec-write-gleam codespec-run-gleam codespec-read-odin codespec-write-odin codespec-run-odin'
+# The rustc release of the default toolchain when RUST_TOOLCHAINS has stable: the release the
+# workstation's `stable` answers (`rustc 1.100.0 (0ef1bc386 2026-11-09)`), installed by rustup as
+# one more toolchain. `stable` on a node is the release of the day it was installed, which can be
+# later than the workstation's (1.100.1 on 2026-12-07); a test that keeps the order of the
+# toolchain's symbols then fails on the node. rustup refuses a toolchain of its own named
+# `stable`, so the default is this release by its number.
+RUST_STABLE=1.100.0
 RUSTUP_VERSION=1.29.3
 RUSTUP_SHA256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
 RUSTUP_URL=https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-gnu/rustup-init
@@ -2053,7 +2064,7 @@ EOF
 }
 
 # Rust: rustup for the build user in the store (~/.rustup and ~/.cargo link there), then each
-# toolchain of RUST_TOOLCHAINS with RUST_COMPONENTS and RUST_TARGETS. Nothing is copied from the
+# toolchain of rust_list with RUST_COMPONENTS and RUST_TARGETS. Nothing is copied from the
 # workstation. A toolchain is present when its rustc exists in the store's rustup home.
 # Downloads rustup-init into directory $1, checks its SHA-256 and prints its path.
 # NODE_TEST=1: a stub, or nothing when $R/.state-tool-fetch-fails exists.
@@ -2085,13 +2096,28 @@ a_rustup_init() {
 }
 # The entries of list $2 (RUST_TARGETS or RUST_COMPONENTS) that apply to toolchain $1, one per
 # line: each bare entry, and each entry `<toolchain>:<name>,<name>` that names this toolchain.
+# RUST_STABLE, when only rust_list adds it, takes the entries of stable.
 rust_entries() {
+  re_n=$1
+  [ "$1" = "$RUST_STABLE" ] && ! rust_listed "$1" && re_n=stable
   for rt_e in $2; do
     case $rt_e in
-      *:*) [ "${rt_e%%:*}" = "$1" ] && printf '%s\n' "${rt_e#*:}" | tr ',' '\n' ;;
+      *:*) [ "${rt_e%%:*}" = "$re_n" ] && printf '%s\n' "${rt_e#*:}" | tr ',' '\n' ;;
       *) printf '%s\n' "$rt_e" ;;
     esac
   done | grep .
+}
+# Whether $1 is a word of RUST_TOOLCHAINS.
+rust_listed() {
+  case " $RUST_TOOLCHAINS " in *" $1 "*) return 0 ;; esac
+  return 1
+}
+# The toolchains the node installs: RUST_TOOLCHAINS, and RUST_STABLE when RUST_TOOLCHAINS has
+# stable and not that release.
+rust_list() {
+  echo "$RUST_TOOLCHAINS"
+  rust_listed stable && ! rust_listed "$RUST_STABLE" && echo "$RUST_STABLE"
+  return 0
 }
 rust_targets() { rust_entries "$1" "$RUST_TARGETS"; }
 rust_components() { rust_entries "$1" "$RUST_COMPONENTS"; }
@@ -2110,7 +2136,7 @@ a_rustup_install() {
     calls "rustup toolchain install $1 --profile minimal$2"
     [ -e "$R/.state-tool-fetch-fails" ] && return 1
     d=$R$(rust_dir "$1")
-    mkdir -p "$d/bin" && printf '#!/bin/sh\necho "commit-hash: 0000000"\n' >"$d/bin/rustc" && chmod 755 "$d/bin/rustc"
+    mkdir -p "$d/bin" && printf '#!/bin/sh\n[ "$*" != --version ] || { echo "rustc %s (0000000 2026-01-01)"; exit 0; }\necho "commit-hash: 0000000"\n' "$1" >"$d/bin/rustc" && chmod 755 "$d/bin/rustc"
     : >"$d/.components"
     : >"$d/.targets"
     for c in $(rust_components "$1"); do echo "$c-$RUST_TRIPLE" >>"$d/.components"; done
@@ -2242,7 +2268,7 @@ p_rust() {
       rm -rf "$rd"
     fi
   fi
-  for n in $RUST_TOOLCHAINS; do
+  for n in $(rust_list); do
     ra=$(rust_args "$n")
     if [ -x "$R$(rust_dir "$n")/bin/rustc" ]; then
       p_rust_extras "$n"
@@ -2263,10 +2289,11 @@ p_rust() {
   p_rust_default
 }
 
-# The default toolchain is `stable` when RUST_TOOLCHAINS has it, like the workstation's: a job that
-# names no toolchain (`cargo` with no `+<toolchain>` and no rust-toolchain file) runs it. Without
-# this rustup makes the first toolchain it installs the default (1.85.0 on a node). check reads
-# `default_toolchain` of the rustup home's settings.toml, apply runs `rustup default stable`.
+# The default toolchain is RUST_STABLE when RUST_TOOLCHAINS has stable, the release of the
+# workstation's `stable`: a job that names no toolchain (`cargo` with no `+<toolchain>` and no
+# rust-toolchain file) runs it. Without this rustup makes the first toolchain it installs the
+# default (1.85.0 on a node). check reads `default_toolchain` of the rustup home's settings.toml
+# and the first line of the default's `rustc --version`; apply runs `rustup default RUST_STABLE`.
 a_rustup_default() {
   if [ -n "$T" ]; then
     calls "rustup default $1"
@@ -2277,19 +2304,26 @@ a_rustup_default() {
   fi
 }
 p_rust_default() {
-  case " $RUST_TOOLCHAINS " in *" stable "*) ;; *) return 0 ;; esac
-  [ -x "$R$(rust_dir stable)/bin/rustc" ] || return 0
-  want=$(basename "$(rust_dir stable)")
+  rust_listed stable || return 0
+  rd_c=$(rust_dir "$RUST_STABLE")/bin/rustc
+  [ -x "$R$rd_c" ] || return 0
+  rd_v=$(cd / && as_user "$R$rd_c" --version 2>/dev/null </dev/null | head -n 1 | cut -d' ' -f1,2)
+  if [ "$rd_v" != "rustc $RUST_STABLE" ]; then
+    drift "rust:$RUST_STABLE" "rustc says '${rd_v:-nothing}', want rustc $RUST_STABLE"
+    if fixing; then failed "rust:$RUST_STABLE" "rustc says '${rd_v:-nothing}', want rustc $RUST_STABLE: the default is not set"; fi
+    return 0
+  fi
+  want=$(basename "$(rust_dir "$RUST_STABLE")")
   got=$(sed -n "s/^[[:space:]]*default_toolchain[[:space:]]*=[[:space:]]*[\"']\\([^\"']*\\)[\"'].*/\\1/p" "$R$STORE/rustup/settings.toml" 2>/dev/null | head -n 1 | tr -cd 'A-Za-z0-9._-')
   [ "$got" = "$want" ] && return 0
   drift "rust:default" "the default toolchain is '${got:-none}', want $want"
   fixing && [ -n "$rustup_ok" ] || return 0
   rl=$(mktemp)
-  if a_rustup_default stable >"$rl" 2>&1; then
-    changed "rust:default" "rustup default stable ($want)"
+  if a_rustup_default "$RUST_STABLE" >"$rl" 2>&1; then
+    changed "rust:default" "rustup default $RUST_STABLE ($want)"
   else
     tail -n 5 "$rl" >&2
-    failed "rust:default" "rustup default stable"
+    failed "rust:default" "rustup default $RUST_STABLE"
   fi
   rm -f "$rl"
 }
