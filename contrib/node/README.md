@@ -57,6 +57,7 @@ missing required key, an unknown key or a malformed value stops both scripts wit
 | `DEVICES` | provision | the devices of the node's pool as `slot serve --devices` takes them (`bench`, `gpu=2,bench`): a job that names one with `slot --needs` goes only to a node that has it and holds one unit while it runs; empty: no `--devices`, and the daemon counts the node's GPUs itself. Needs a `SLOT_VERSION` of 0.49.0 or later |
 | `STORE_KIND` | provision | `instance` (the default): `STORE` is an array of the NVMe instance store disks, mounted at boot; `ebs`: `STORE` is a directory of the root volume, for a type without instance storage (no array, no job tmp filesystem, `DISK_MODEL` and `TMP_GB` unused, nothing lost at a stop) |
 | `BENCH_CPUS` | provision | `ROLE=bench` only: the CPUs the pool's jobs run on (`1-7`), in the slice `slot-bench.slice`; `system.slice` and `user.slice` get the other CPUs, at least one; the pool has one slot per CPU of the list unless `TOKENS` names a number; empty: no CPU is set aside |
+| `IDLE_POWEROFF`, `MAX_UP` | provision | a node that powers itself off: after `IDLE_POWEROFF` without a job of its pool (from `5m`), and `MAX_UP` after each boot whatever runs (from `1h`); durations as `RUN_LIMIT` takes them, or `off` (empty: off). Each is a timer of the node (A node that powers itself off, below); taken out of the config, `apply` stops and removes it |
 | `PERF_PARANOID` | provision | `ROLE=bench` only: `kernel.perf_event_paranoid` of the node, `-1`, `0` or `1` (default `1`; the kernel's 2 refuses a job's CPU counters) |
 
 ## A new node, or a node after a stop and start
@@ -246,6 +247,27 @@ A bench node installs none of `HOME_PINS` (the ess releases by path, `@types/nod
 Playwright browsers, runbook's aep, groovy) and does not build aep from `SOURCE_PINS`: a timed
 job needs none of them, and their builds need toolchains a bench node does not have. The tools
 of `TOOL_PINS` (sccache among them) are installed as on a build node.
+
+## A node that powers itself off
+
+`IDLE_POWEROFF` and `MAX_UP` give a node, a bench node above all, an end of its own. Both are
+timers of the node, so they hold after every stop and start, which a poweroff scheduled with
+logind (kept in `/run`) does not. With the instance's shutdown behaviour `stop` (`launch.sh`'s
+default), a poweroff stops the instance and keeps it.
+
+- `MAX_UP`: `slot-max-up.timer` fires `MAX_UP` after each boot (`OnBootSec`) and
+  `slot-max-up.service` runs `systemctl poweroff`, whatever runs on the node. A boot timer whose
+  time has passed fires at its start, so on a node up longer than `MAX_UP` less 5 minutes `apply`
+  enables the timer, does not start it, and prints a failed line: it starts at the next boot.
+- `IDLE_POWEROFF`: `slot-idle-poweroff.timer` runs `provision.sh idle` every minute. Without a
+  job in the pool, running or queued (read from the daemon's metrics), the first such minute is
+  written to `/run/slot-node/idle-since`; once that is `IDLE_POWEROFF` ago the node powers off.
+  A job removes the mark, and so does every `apply`. A daemon that gives no answer counts as
+  busy, so a node whose pool is down runs until `MAX_UP`. A sync with no job yet, or a login,
+  does not count as a job.
+- `check` names a missing or changed unit file and a timer that is not enabled or not active;
+  `apply` writes, enables and starts them (a timer whose file changed restarts). With a key taken
+  out of the config, `check` names its timer and `apply` stops it and removes both files.
 
 ### One timed job at a time
 

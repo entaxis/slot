@@ -26,6 +26,8 @@
 #   provision.sh start-pre CONF       what systemd runs on the node before each start of
 #                                     slot-node.service: the end of a drain
 #   provision.sh drain-bound CONF     what the timer of a drain runs after DRAIN_MAX
+#   provision.sh idle CONF            what the idle timer runs every minute (IDLE_POWEROFF): a
+#                                     node without a job for that long powers off
 #
 # CONF is a node config file (KEY=value, see node.conf.example and README.md). A node starts as a
 # bare Amazon Linux 2023 image and `apply` makes it complete: packages, rustup and the rust
@@ -51,7 +53,7 @@ open=
 canary=
 drain=
 usage() {
-  sed -n '2,28p' "$here/provision.sh" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,30p' "$here/provision.sh" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 # An option a mode does not know is refused: a misspelled --canary would be a check without it.
@@ -4581,6 +4583,142 @@ p_bench_canary() {
   fi
 }
 
+# ---- IDLE_POWEROFF and MAX_UP: a node that powers itself off ----
+#
+# A node kept stopped between runs (a bench node; the instance's shutdown behaviour is stop, so a
+# poweroff stops the instance and keeps it) powers itself off when its pool had no job for
+# IDLE_POWEROFF, and MAX_UP after each boot whatever runs: both are timers of the node, so they
+# hold after every stop and start, unlike a poweroff scheduled in /run. The idle timer runs the
+# mode idle every minute; the time since which no job was seen is the file IDLE_MARK, in /run,
+# so it starts again at each boot, and each apply removes it. A daemon that gives no answer about
+# its jobs counts as busy: MAX_UP still ends such a node.
+IDLE_MARK=/run/slot-node/idle-since
+# The seconds the node has been up. NODE_TEST=1: the file uptime, else 0.
+q_uptime() {
+  if [ -n "$T" ]; then cat "$S/uptime" 2>/dev/null || echo 0; else cut -d. -f1 /proc/uptime; fi
+}
+a_poweroff() {
+  calls "systemctl poweroff"
+  [ -n "$T" ] || systemctl poweroff
+}
+gen_power_unit() {
+  case $1 in
+    slot-idle-poweroff.service)
+      cat <<EOF
+[Unit]
+Description=Power the node off after $IDLE_POWEROFF without a job of the pool (IDLE_POWEROFF)
+[Service]
+Type=oneshot
+ExecStart=/bin/sh $LIBEXEC/slot-node/provision.sh idle /etc/slot-node/node.conf
+EOF
+      ;;
+    slot-idle-poweroff.timer)
+      cat <<'EOF'
+[Unit]
+Description=Idle check of the pool every minute
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=60
+AccuracySec=10
+[Install]
+WantedBy=timers.target
+EOF
+      ;;
+    slot-max-up.service)
+      cat <<EOF
+[Unit]
+Description=Power the node off $MAX_UP after its boot (MAX_UP)
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl poweroff
+EOF
+      ;;
+    slot-max-up.timer)
+      cat <<EOF
+[Unit]
+Description=Power the node off $MAX_UP after its boot (MAX_UP)
+[Timer]
+OnBootSec=$(conf_seconds "$MAX_UP")
+AccuracySec=60
+[Install]
+WantedBy=timers.target
+EOF
+      ;;
+  esac
+}
+p_power() {
+  fixing && rm -f "$R$IDLE_MARK"
+  for pw_k in IDLE_POWEROFF MAX_UP; do
+    case $pw_k in
+      IDLE_POWEROFF) pw_v=$IDLE_POWEROFF pw_u=slot-idle-poweroff ;;
+      *) pw_v=$MAX_UP pw_u=slot-max-up ;;
+    esac
+    pw_f=/etc/systemd/system/$pw_u
+    if [ -z "$pw_v" ] || [ "$pw_v" = off ]; then
+      [ -e "$R$pw_f.timer" ] || [ -e "$R$pw_f.service" ] || continue
+      drift power "$pw_u.timer is on the node, and the config has no $pw_k"
+      fixing || continue
+      a_quiet "$pw_u.timer"
+      rm -f "$R$pw_f.timer" "$R$pw_f.service"
+      a_daemon_reload
+      changed power "$pw_u.timer stopped and removed (no $pw_k)"
+      continue
+    fi
+    pw_c=
+    want_file power "$pw_f.service" 644 root:root gen_power_unit "$pw_u.service" || pw_c=1
+    want_file power "$pw_f.timer" 644 root:root gen_power_unit "$pw_u.timer" || pw_c=1
+    if fixing && [ -n "$pw_c" ]; then a_daemon_reload; fi
+    if ! q_enabled "$pw_u.timer"; then
+      drift power "$pw_u.timer is not enabled"
+      if fixing; then a_enable "$pw_u.timer" && changed power "$pw_u.timer enabled"; fi
+    fi
+    pw_a=
+    if ! q_active "$pw_u.timer"; then
+      drift power "$pw_u.timer is not active"
+      pw_a=start
+    elif fixing && [ -n "$pw_c" ]; then
+      pw_a=restart
+    fi
+    fixing && [ -n "$pw_a" ] || continue
+    # A boot timer whose time has passed elapses at its start: the node would power off within
+    # this apply. It starts at the next boot instead.
+    if [ "$pw_k" = MAX_UP ] && [ "$(q_uptime)" -ge "$(($(conf_seconds "$MAX_UP") - 300))" ]; then
+      failed power "the node is up $(q_uptime) s and MAX_UP is $MAX_UP: $pw_u.timer would power it off at once; it starts at the next boot"
+      continue
+    fi
+    if [ "$pw_a" = start ]; then
+      a_start "$pw_u.timer" && changed power "$pw_u.timer started ($pw_k $pw_v)"
+    else
+      a_restart "$pw_u.timer" && changed power "$pw_u.timer restarted: its file changed ($pw_k $pw_v)"
+    fi
+  done
+}
+# The mode idle: with no job in the pool since IDLE_MARK for IDLE_POWEROFF, power off.
+idle_step() {
+  [ -n "$IDLE_POWEROFF" ] && [ "$IDLE_POWEROFF" != off ] || return 0
+  id_l=$(conf_seconds "$IDLE_POWEROFF")
+  id_now=$(q_now)
+  id_j=$(q_jobs_left)
+  if [ "$id_j" != 0 ]; then
+    rm -f "$R$IDLE_MARK"
+    echo "idle: the pool has ${id_j:-an unknown number of} job(s): not idle"
+    return 0
+  fi
+  if [ ! -f "$R$IDLE_MARK" ]; then
+    mkdir -p "$(dirname "$R$IDLE_MARK")" && echo "$id_now" >"$R$IDLE_MARK"
+    echo "idle: no job from $(utc_of "$id_now")"
+    return 0
+  fi
+  id_s=$(cat "$R$IDLE_MARK")
+  case $id_s in '' | *[!0-9]*) id_s=$id_now && echo "$id_now" >"$R$IDLE_MARK" ;; esac
+  if [ $((id_now - id_s)) -ge "$id_l" ]; then
+    echo "idle: no job since $(utc_of "$id_s"), IDLE_POWEROFF $IDLE_POWEROFF: power off"
+    a_poweroff
+  else
+    echo "idle: no job since $(utc_of "$id_s"), $((id_l - id_now + id_s)) s to the poweroff"
+  fi
+}
+
 case $mode in
   check | apply)
     p_packages
@@ -4617,6 +4755,7 @@ case $mode in
     [ -n "$imds_open" ] || p_keys
     p_services
     p_bench
+    p_power
     p_core_load
     p_cpu_limit
     p_run_limit
@@ -4646,6 +4785,10 @@ case $mode in
   start-pre)
     # NODE_TEST=1: the whole start of the unit, as systemd does it (a_start runs the step).
     if [ -n "$T" ]; then a_start slot-node.service; else gap_step; fi
+    exit 0
+    ;;
+  idle)
+    idle_step
     exit 0
     ;;
   drain-bound)

@@ -4804,6 +4804,76 @@ st=$?
 run "$RH" check
 [ $? -eq 0 ] && ok "ROLE=bench without home pins: 0 drift" || bad "bench home check: $(cat "$W/out")"
 
+# 6zh. IDLE_POWEROFF and MAX_UP: a node that powers itself off when its pool had no job for a
+# while, and at a cap after each boot. Two timers of the node, so they hold after a stop and start.
+for bad_p in 'IDLE_POWEROFF=4m:IDLE_POWEROFF must be a duration of at least 5m' 'IDLE_POWEROFF=x:IDLE_POWEROFF must be' 'IDLE_POWEROFF=1d:IDLE_POWEROFF must be' 'MAX_UP=59m:MAX_UP must be a duration of at least 1h' 'MAX_UP=Off:MAX_UP must be'; do
+  conf
+  echo "${bad_p%%:*}" >>"$W/node.conf"
+  run "$W/r0" check
+  [ $? -eq 2 ] && grep -q "${bad_p#*:}" "$W/err" && ok "${bad_p%%:*} is refused" || bad "${bad_p%%:*} is accepted ($(cat "$W/err"))"
+done
+pconf() {
+  conf
+  printf 'IDLE_POWEROFF=30m\nMAX_UP=4h\n' >>"$W/node.conf"
+}
+plines() { cat "$W/out" "$W/err" | grep 'power\|idle' | head -12; }
+RP=$W/rpower
+mkdir -p "$RP"
+pconf
+run "$RP" check
+grep -qx 'drift: power: /etc/systemd/system/slot-idle-poweroff.timer missing' "$W/out" && grep -qx 'drift: power: slot-max-up.timer is not active' "$W/out" && ok "check names the missing power timers" || bad "power check: $(plines)"
+: >"$RP/.calls"
+run "$RP" apply
+st=$?
+[ $st -eq 0 ] && grep -qx 'changed: power: slot-idle-poweroff.timer started (IDLE_POWEROFF 30m)' "$W/out" && grep -qx 'changed: power: slot-max-up.timer started (MAX_UP 4h)' "$W/out" && [ -e "$RP/.state/enabled/slot-max-up.timer" ] && [ -e "$RP/.state/enabled/slot-idle-poweroff.timer" ] && ok "apply writes, enables and starts both timers" || bad "power apply: exit $st $(plines)"
+grep -qx 'OnBootSec=14400' "$RP/etc/systemd/system/slot-max-up.timer" && grep -qx 'ExecStart=/usr/bin/systemctl poweroff' "$RP/etc/systemd/system/slot-max-up.service" && grep -qx 'ExecStart=/bin/sh /usr/local/libexec/slot-node/provision.sh idle /etc/slot-node/node.conf' "$RP/etc/systemd/system/slot-idle-poweroff.service" && grep -qx 'OnUnitActiveSec=60' "$RP/etc/systemd/system/slot-idle-poweroff.timer" && ok "MAX_UP is a boot timer of 14400 s that powers off; the idle timer runs the mode idle every minute" || bad "power units: $(cat "$RP/etc/systemd/system/slot-max-up.timer" "$RP/etc/systemd/system/slot-idle-poweroff.service")"
+run "$RP" check
+[ $? -eq 0 ] && ok "after apply: 0 drift" || bad "power check after apply: $(cat "$W/out")"
+RP2=$W/rpower2
+mkdir -p "$RP2/.state"
+echo 14200 >"$RP2/.state/uptime"
+pconf
+: >"$RP2/.calls"
+run "$RP2" apply
+st=$?
+[ $st -eq 1 ] && grep -qx 'failed: power: the node is up 14200 s and MAX_UP is 4h: slot-max-up.timer would power it off at once; it starts at the next boot' "$W/err" && [ ! -e "$RP2/.state/active/slot-max-up.timer" ] && [ -e "$RP2/.state/enabled/slot-max-up.timer" ] && ! grep -q poweroff "$RP2/.calls" && ok "a node up nearly MAX_UP: the timer is enabled for the next boot, not started, failed line" || bad "uptime guard: exit $st $(plines)"
+# The mode idle: the time since no job was seen, kept in /run; a poweroff after IDLE_POWEROFF.
+idle() {
+  echo "$1" >"$RP/.state/now"
+  : >"$RP/.calls"
+  NODE_TEST=1 NODE_ROOT=$RP sh "$P" idle "$W/node.conf" >"$W/out" 2>"$W/err"
+}
+pconf
+echo 0 >"$RP/.state/jobs"
+rm -f "$RP/run/slot-node/idle-since"
+idle 1000
+[ "$(cat "$RP/run/slot-node/idle-since")" = 1000 ] && grep -q '^idle: no job from ' "$W/out" && ok "idle: the first minute without a job is marked" || bad "idle mark: $(cat "$W/out" "$W/err")"
+idle 2799
+grep -qx 'idle: no job since 1970-01-01T00:16:40Z, 1 s to the poweroff' "$W/out" && ! grep -q poweroff "$RP/.calls" && ok "idle: under IDLE_POWEROFF nothing happens" || bad "idle before: $(cat "$W/out" "$RP/.calls")"
+idle 2800
+grep -qx 'systemctl poweroff' "$RP/.calls" && ok "idle: after IDLE_POWEROFF without a job the node powers off" || bad "idle poweroff: $(cat "$W/out" "$RP/.calls")"
+echo 1 >"$RP/.state/jobs"
+idle 9000
+[ ! -e "$RP/run/slot-node/idle-since" ] && ! grep -q poweroff "$RP/.calls" && grep -q 'not idle' "$W/out" && ok "idle: a job removes the mark" || bad "idle job: $(cat "$W/out")"
+echo 0 >"$RP/.state/jobs"
+: >"$RP/.state-no-metrics"
+idle 9100
+idle 99999
+! grep -q poweroff "$RP/.calls" && [ ! -e "$RP/run/slot-node/idle-since" ] && ok "idle: a daemon that gives no answer counts as busy" || bad "idle no answer: $(cat "$W/out" "$RP/.calls")"
+rm -f "$RP/.state-no-metrics"
+idle 100000
+run "$RP" apply
+[ ! -e "$RP/run/slot-node/idle-since" ] && ok "apply removes the idle mark: the idle time starts again" || bad "apply idle mark: $(cat "$RP/run/slot-node/idle-since")"
+conf
+idle 200000
+[ ! -s "$W/out" ] && ! grep -q poweroff "$RP/.calls" && ok "idle without IDLE_POWEROFF does nothing" || bad "idle without key: $(cat "$W/out")"
+run "$RP" check
+grep -qx 'drift: power: slot-max-up.timer is on the node, and the config has no MAX_UP' "$W/out" && ok "check names a power timer the config no longer has" || bad "power leftover: $(plines)"
+run "$RP" apply
+[ ! -e "$RP/etc/systemd/system/slot-max-up.timer" ] && [ ! -e "$RP/.state/active/slot-max-up.timer" ] && [ ! -e "$RP/etc/systemd/system/slot-idle-poweroff.service" ] && grep -qx 'changed: power: slot-max-up.timer stopped and removed (no MAX_UP)' "$W/out" && ok "apply stops and removes the timers of keys taken out" || bad "power removal: $(plines)"
+for k in IDLE_POWEROFF MAX_UP; do grep -q "^| \`$k\`" "$here/README.md" || grep -q "^| .*\`$k\`.* |" "$here/README.md" || bad "README has no row for $k"; done
+conf
+
 # 7. Nothing private in the repository's node files: no home of a real user, no cloud ids, no
 # addresses but loopback and the metadata service.
 leaks=$(grep -nE '/home/[a-z]|\b(i|vol|subnet|sg|vpc|ami)-0?[0-9a-f]{8,}\b|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,}|\b[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b' \

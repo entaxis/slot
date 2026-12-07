@@ -11,7 +11,7 @@ GO_PRIVATE TOKENS MIN_FREE_DISK WORKSPACE_BUDGET_GB WORKSPACE_IDLE SCCACHE_GB TM
 NODE_SSH PUSH_HOST NODE_HOST NODE_RUN_DIR RUST_TOOLCHAINS RUST_COMPONENTS RUST_TARGETS
 EXTRA_TOOLS
 INSTANCE_PROFILE CPU_LIMIT CPU_PRESSURE DRAIN_MAX RUN_LIMIT RUN_LIMIT_MAX GO_ROOT
-SLOT_TARGET CLANG_VERSION ROLE DEVICES STORE_KIND BENCH_CPUS PERF_PARANOID'
+SLOT_TARGET CLANG_VERSION ROLE DEVICES STORE_KIND BENCH_CPUS PERF_PARANOID IDLE_POWEROFF MAX_UP'
 
 conf_fail() {
   echo "node config: $*" >&2
@@ -134,6 +134,8 @@ conf_read() {
   STORE_KIND=${CONF_STORE_KIND:-instance}
   BENCH_CPUS=${CONF_BENCH_CPUS:-}
   PERF_PARANOID=${CONF_PERF_PARANOID:-1}
+  IDLE_POWEROFF=${CONF_IDLE_POWEROFF:-}
+  MAX_UP=${CONF_MAX_UP:-}
   conf_check_forms "$cf"
 }
 
@@ -360,6 +362,20 @@ conf_check_forms() {
   if [ -n "$BENCH_CPUS" ]; then
     conf_cpus "$BENCH_CPUS" >/dev/null || {
       conf_fail "$1: BENCH_CPUS must be a CPU list such as 1-7 or 2,4-7 (ascending ranges of CPU numbers), not '$BENCH_CPUS'"
+      return 2
+    }
+  fi
+  # IDLE_POWEROFF: the node powers off after that long without a job of its pool, from 5m;
+  # MAX_UP: it powers off that long after each boot, from 1h. A duration or off (empty: off).
+  if [ -n "$IDLE_POWEROFF" ] && [ "$IDLE_POWEROFF" != off ]; then
+    cc_s=$(conf_seconds "$IDLE_POWEROFF") && [ "$cc_s" -ge 300 ] || {
+      conf_fail "$1: IDLE_POWEROFF must be a duration of at least 5m (seconds, or a number with s, m or h), or off, not '$IDLE_POWEROFF'"
+      return 2
+    }
+  fi
+  if [ -n "$MAX_UP" ] && [ "$MAX_UP" != off ]; then
+    cc_s=$(conf_seconds "$MAX_UP") && [ "$cc_s" -ge 3600 ] || {
+      conf_fail "$1: MAX_UP must be a duration of at least 1h (seconds, or a number with s, m or h), or off, not '$MAX_UP'"
       return 2
     }
   fi

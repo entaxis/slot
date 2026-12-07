@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `IDLE_POWEROFF` and `MAX_UP` in a node's config: the node powers itself off after that long
+  without a job of its pool, and that long after each boot. Both are timers of the node
+  (`slot-idle-poweroff.timer`, which runs `provision.sh idle` every minute, and
+  `slot-max-up.timer`), so they hold after a stop and start; a daemon that gives no answer
+  counts as busy, and on a node already up longer than `MAX_UP` the cap starts at the next boot
+  instead of at once. Taken out of the config, `apply` removes the timer.
 - Fixed on the first bench node: with `STORE_KIND=ebs`, `check` named every bind as drift and
   each `apply` bound it again, because the mount table names a bind's root with its path on the
   root volume (`/srv/slot/state`), not within an instance store (`/state`). The node's CPUs are
