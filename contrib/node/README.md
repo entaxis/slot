@@ -58,7 +58,7 @@ missing required key, an unknown key or a malformed value stops both scripts wit
 | `STORE_KIND` | provision | `instance` (the default): `STORE` is an array of the NVMe instance store disks, mounted at boot; `ebs`: `STORE` is a directory of the root volume, for a type without instance storage (no array, no job tmp filesystem, `DISK_MODEL` and `TMP_GB` unused, nothing lost at a stop) |
 | `BENCH_CPUS` | provision | `ROLE=bench` only: the CPUs the pool's jobs run on (`1-7`), in the slice `slot-bench.slice`; `system.slice` and `user.slice` get the other CPUs, at least one; the pool has one slot per CPU of the list unless `TOKENS` names a number; empty: no CPU is set aside |
 | `IDLE_POWEROFF`, `MAX_UP` | provision | a node that powers itself off: after `IDLE_POWEROFF` without a job of its pool (from `5m`), and `MAX_UP` after each boot whatever runs (from `1h`); durations as `RUN_LIMIT` takes them, or `off` (empty: off). Each is a timer of the node (A node that powers itself off, below); taken out of the config, `apply` stops and removes it |
-| `PERF_PARANOID` | provision | `ROLE=bench` only: `kernel.perf_event_paranoid` of the node, `-1`, `0` or `1` (default `1`; the kernel's 2 refuses a job's CPU counters) |
+| `PERF_PARANOID` | provision | `ROLE=bench` only: `kernel.perf_event_paranoid` of the node, `1` only (the default; the kernel's 2 refuses a job's CPU counters, and 0 or -1 open the kernel's and every CPU's events to every user) |
 
 ## A new node, or a node after a stop and start
 
@@ -198,7 +198,7 @@ A node whose jobs are timed: runs are compared, so a timed job runs alone, on CP
 not use, with nothing else waking on the node. `ROLE=bench` in the config file adds these parts
 (drift lines `bench`):
 
-- `kernel.perf_event_paranoid` is `PERF_PARANOID` (default 1), from
+- `kernel.perf_event_paranoid` is `PERF_PARANOID` (1), from
   `/etc/sysctl.d/60-slot-bench.conf`; at the kernel's 2, perf counts no CPU event of a job. `check`
   reads the running value, `apply` writes the file and loads it.
 - One thread per core. `check` reads `/sys/devices/system/cpu/smt/active`: `1` is drift, and an
@@ -248,6 +248,12 @@ Playwright browsers, runbook's aep, groovy) and does not build aep from `SOURCE_
 job needs none of them, and their builds need toolchains a bench node does not have. The tools
 of `TOOL_PINS` (sccache among them) are installed as on a build node.
 
+A node whose config goes back to `ROLE=build` gets back what a bench node changed: `check` names
+`AllowedCPUs` of `system.slice` and `user.slice`, the unit `slot-bench.slice`, the file
+`/etc/sysctl.d/60-slot-bench.conf` and the timers the bench node stopped (it lists them in
+`/etc/slot-node/bench-quiet`), and `apply` puts both slices on every CPU, removes the two files
+(the kernel keeps its paranoia until the next boot) and unmasks, enables and starts those timers.
+
 ## A node that powers itself off
 
 `IDLE_POWEROFF` and `MAX_UP` give a node, a bench node above all, an end of its own. Both are
@@ -263,8 +269,9 @@ default), a poweroff stops the instance and keeps it.
   job in the pool, running or queued (read from the daemon's metrics), the first such minute is
   written to `/run/slot-node/idle-since`; once that is `IDLE_POWEROFF` ago the node powers off.
   A job removes the mark, and so does every `apply`. A daemon that gives no answer counts as
-  busy, so a node whose pool is down runs until `MAX_UP`. A sync with no job yet, or a login,
-  does not count as a job.
+  busy, so a node whose pool is down runs until `MAX_UP`. A sync with no job yet, a login and a
+  `provision.sh apply` that runs longer than `IDLE_POWEROFF` do not count as a job: nothing on
+  the node marks them (an apply removes the mark once, on its way).
 - `check` names a missing or changed unit file and a timer that is not enabled or not active;
   `apply` writes, enables and starts them (a timer whose file changed restarts). With a key taken
   out of the config, `check` names its timer and `apply` stops it and removes both files.
@@ -288,19 +295,24 @@ CLI and jq. It never runs on the node, and only `apply` changes the account.
 
 | command | does |
 |---|---|
-| `launch.sh plan VALUES` | prints the `aws ec2 run-instances` command of the values and `plan sha256 <hex>`, the SHA-256 of that line; calls nothing |
-| `launch.sh check VALUES` | reads the instance tagged `Name=TAG_NAME` that is not terminated: one `drift: launch:` line per difference (type, image, subnet, security group, tenancy, CPU options, instance profile, metadata options, purpose tag, root volume, shutdown behaviour, termination protection), exit 1; no instance, or two, is drift too |
-| `launch.sh apply VALUES` | with no instance of the tag: runs the command of `plan`, only when `APPROVAL_FILE` has a line that is the plan's SHA-256 (else exit 3, nothing called but the read), then checks. With one: launches nothing and changes nothing; drift is a failed line, exit 1 |
+| `launch.sh plan VALUES` | prints the `aws ec2 run-instances` command of the values, `plan account <ACCOUNT_ID>`, `plan client-token <hex>` (the first 32 digits of the plan's SHA-256) and `plan sha256 <hex>`, the SHA-256 of the account and the command line; calls nothing |
+| `launch.sh check VALUES` | under an identity of `ACCOUNT_ID` only (else exit 2, nothing read): reads the instance tagged `Name=TAG_NAME` that is not terminated: one `drift: launch:` line per difference (type, image, subnet, security group, tenancy, CPU options, instance profile, metadata options, purpose tag, root volume, shutdown behaviour, termination protection), exit 1; no instance, or two, is drift too |
+| `launch.sh apply VALUES` | under an identity of `ACCOUNT_ID` only, with no instance of the tag: runs the command of `plan` with `--client-token`, only when `APPROVAL_FILE` has a line that is the plan's SHA-256 (else exit 3, nothing called but the reads), then checks; an instance not yet listed by `describe-instances` is a note and exit 0, and the next `check` reads it. With one: launches nothing and changes nothing; drift is a failed line, exit 1 |
 
 The approval file is the owner's yes to one plan: the operator of the node's owner writes the
 SHA-256 that `plan` printed into `APPROVAL_FILE` after the owner approved that plan, and no
-session writes it on its own. A plan that changed in any value has another SHA-256, and `apply`
-refuses it. `apply` starts, stops, changes and ends no instance, and makes no IAM role (`role.sh`
+session writes it on its own. Its path is outside every repository an agent can write (a
+directory of the operator, not a worktree): an agent that can write the file approves its own
+plan. A plan that changed in any value, or names another account, has another SHA-256, and
+`apply` refuses it; a SHA-256 that is not 64 hex digits (no `sha256sum`) is no plan, and `apply`
+exits 3. The client token makes EC2 answer a second `run-instances` of the same plan with the
+first one's instance, so two applies at once launch one. `apply` starts, stops, changes and ends no instance, and makes no IAM role (`role.sh`
 does, with its own `apply`). Every key is one line `KEY=value`; an unknown key or a value of
 another form stops each mode with exit 2.
 
 | key | meaning |
 |---|---|
+| `ACCOUNT_ID` | the 12 digits of the AWS account; `check` and `apply` compare it with `aws sts get-caller-identity`, and the plan's SHA-256 covers it |
 | `REGION` | the region of every call (`eu-central-1`) |
 | `INSTANCE_TYPE`, `AMI_ID` | the type (`m7a.2xlarge`) and the image (`ami-…`) |
 | `SUBNET_ID`, `SECURITY_GROUP_ID` | the subnet and the one security group |
@@ -308,10 +320,11 @@ another form stops each mode with exit 2.
 | `CPU_CORES`, `THREADS_PER_CORE` | `--cpu-options`, both or neither (`8` and `1` on a type with SMT); empty: the type's default, not compared |
 | `TENANCY` | `default` (shared, the default) or `dedicated` |
 | `ROOT_DEVICE`, `ROOT_GB`, `ROOT_TYPE` | the root volume: device (default `/dev/xvda`), size in GB, type (`gp3`, the default); always encrypted and deleted with the instance |
-| `SHUTDOWN_BEHAVIOR` | `stop` (the default: a poweroff keeps the instance) or `terminate` |
+| `SHUTDOWN_BEHAVIOR` | `stop` (the default: a poweroff keeps the instance) or `terminate`, which needs `NODE_CONF` and is refused when that config sets `IDLE_POWEROFF` or `MAX_UP`: the node's own poweroff would end the instance and delete its root volume |
+| `NODE_CONF` | the absolute path of the node's provision config; read for `SHUTDOWN_BEHAVIOR=terminate` only |
 | `TERMINATION_PROTECTION` | `on` (the default) or `off` |
 | `TAG_NAME`, `TAG_PURPOSE` | the tags `Name` (how `check` finds the instance) and `purpose`, on the instance and its volume |
-| `APPROVAL_FILE` | the absolute path of the approval file |
+| `APPROVAL_FILE` | the absolute path of the approval file, outside every repository an agent can write |
 
 The metadata service always wants a token and answers over one hop (`HttpTokens=required`, hop
 limit 1), as `role.sh` sets it. The values file and the node's config file of a bench node live

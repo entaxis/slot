@@ -267,6 +267,7 @@ CORE_SYSCTL=/etc/sysctl.d/60-slot-core.conf
 BENCH_SYSCTL=/etc/sysctl.d/60-slot-bench.conf
 BENCH_PACKAGES='valgrind binutils'
 BENCH_SLICE=slot-bench.slice
+BENCH_QUIET_MARK=/etc/slot-node/bench-quiet
 BENCH_QUIET='dnf-makecache.timer fstrim.timer logrotate.timer systemd-tmpfiles-clean.timer unbound-anchor.timer sysstat-collect.timer sysstat-summary.timer slot-docker-prune.timer slot-toolchains-manifest.timer'
 BENCH_TOOLS='perf valgrind strip'
 BENCH_EVENTS='cycles instructions cache-misses branch-misses'
@@ -4461,6 +4462,56 @@ q_bench_facts() {
   fi
   uname -r
 }
+# A node that is no bench node (any more): what a bench node set is undone. system.slice and
+# user.slice run on every CPU again, the slice unit and the paranoia file go (the kernel keeps
+# the value it has until the next boot), and the timers BENCH_QUIET_MARK lists, which p_bench
+# stopped, are unmasked, enabled and started again.
+a_unquiet() {
+  if [ -n "$T" ]; then
+    calls "systemctl unmask $1; systemctl enable --now $1"
+    st_touch enabled "$1"
+    st_touch active "$1"
+  else
+    systemctl unmask -q "$1" 2>/dev/null
+    systemctl enable --now -q "$1"
+  fi
+}
+p_unbench() {
+  [ "$ROLE" != bench ] || return 0
+  for ub_u in system.slice user.slice; do
+    ub_g=$(q_allowed_cpus "$ub_u")
+    [ -n "$ub_g" ] || continue
+    drift bench "cpus: $ub_u runs on '$ub_g', set for a bench node, and ROLE is $ROLE"
+    fixing || continue
+    if a_allowed_cpus "$ub_u" "" >/dev/null; then
+      changed bench "cpus: $ub_u runs on every CPU again (systemctl set-property $ub_u AllowedCPUs=)"
+    else
+      failed bench "cpus: systemctl set-property $ub_u AllowedCPUs="
+    fi
+  done
+  for ub_f in "/etc/systemd/system/$BENCH_SLICE" "$BENCH_SYSCTL"; do
+    [ -e "$R$ub_f" ] || continue
+    drift bench "$ub_f is a bench node's, and ROLE is $ROLE"
+    fixing || continue
+    rm -f "$R$ub_f"
+    case $ub_f in
+      *.slice) a_daemon_reload && changed bench "$ub_f removed" ;;
+      *) changed bench "$ub_f removed (the kernel keeps kernel.perf_event_paranoid $(q_sysctl kernel.perf_event_paranoid) until the next boot)" ;;
+    esac
+  done
+  [ -s "$R$BENCH_QUIET_MARK" ] || return 0
+  ub_l=$(tr '\n' ' ' <"$R$BENCH_QUIET_MARK" | sed 's/ $//')
+  drift bench "quiet: timers a bench node stopped stay stopped: $ub_l"
+  fixing || return 0
+  ub_bad=
+  for ub_u in $ub_l; do a_unquiet "$ub_u" || ub_bad="$ub_bad $ub_u"; done
+  if [ -n "$ub_bad" ]; then
+    failed bench "quiet: systemctl unmask and enable --now failed for$ub_bad"
+  else
+    rm -f "$R$BENCH_QUIET_MARK"
+    changed bench "quiet: unmasked, enabled and started again: $ub_l"
+  fi
+}
 p_bench() {
   [ "$ROLE" = bench ] || return 0
   want_file bench "$BENCH_SYSCTL" 644 root:root gen_bench_sysctl
@@ -4523,6 +4574,8 @@ p_bench() {
     drift bench "quiet: $bn_u is enabled or running: its runs would land beside a timed job"
     fixing || continue
     if a_quiet "$bn_u"; then
+      mkdir -p "$(dirname "$R$BENCH_QUIET_MARK")"
+      grep -qx "$bn_u" "$R$BENCH_QUIET_MARK" 2>/dev/null || echo "$bn_u" >>"$R$BENCH_QUIET_MARK"
       changed bench "quiet: $bn_u stopped and disabled"
     else
       failed bench "quiet: systemctl disable --now $bn_u (and mask) left it enabled or running"
@@ -4755,6 +4808,7 @@ case $mode in
     [ -n "$imds_open" ] || p_keys
     p_services
     p_bench
+    p_unbench
     p_power
     p_core_load
     p_cpu_limit

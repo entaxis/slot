@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- After review: `launch.sh` refuses a plan whose SHA-256 is not 64 hex digits (an empty one
+  matched any blank line of the approval file), takes a required `ACCOUNT_ID` that `check` and
+  `apply` compare with the caller's identity and that the plan's SHA-256 covers, passes the
+  plan's client token to `run-instances` so two applies launch one instance, reports an instance
+  not yet listed after its launch as a note, and refuses `SHUTDOWN_BEHAVIOR=terminate` unless
+  `NODE_CONF` shows no `IDLE_POWEROFF` or `MAX_UP`. A node that goes back from `ROLE=bench` to
+  `build` gets every CPU for its slices, loses the bench files and gets its stopped timers back.
+  `PERF_PARANOID` takes 1 only. A `path:` line of the allow list asks git without the caller's
+  `GIT_*` variables, admits a worktree only when its git directory's `gitdir` names it back, and
+  admits nothing when any configuration git reads there names a remote.
 - `IDLE_POWEROFF` and `MAX_UP` in a node's config: the node powers itself off after that long
   without a job of its pool, and that long after each boot. Both are timers of the node
   (`slot-idle-poweroff.timer`, which runs `provision.sh idle` every minute, and

@@ -7,19 +7,24 @@
 # behaviour, termination protection, instance profile and tags. It lives outside this repository,
 # with the node's other private files.
 #
-#   launch.sh plan VALUES    prints the `aws ec2 run-instances` command of the values and the line
-#                            `plan sha256 <hex>`, the SHA-256 of that command line; calls nothing
+#   launch.sh plan VALUES    prints the `aws ec2 run-instances` command of the values, the
+#                            account, the client token and the line `plan sha256 <hex>`, the
+#                            SHA-256 of the account and that command line; calls nothing
 #   launch.sh check VALUES   reads the account: the instance tagged Name=TAG_NAME (not
 #                            terminated), one `drift: launch: <what>` line per difference, then
 #                            `<n> drift`; exit 0 with 0 drift, 1 otherwise
-#   launch.sh apply VALUES   the one mode that changes AWS: it runs the command of plan, and only
-#                            when the file APPROVAL_FILE has a line that is the plan's SHA-256 and
-#                            no instance has the tag; then checks. An instance that has the tag is
-#                            never launched again, changed or ended here
+#   launch.sh apply VALUES   the one mode that changes AWS: it runs the command of plan with the
+#                            plan's client token, and only when the file APPROVAL_FILE has a line
+#                            that is the plan's SHA-256 and no instance has the tag; then checks.
+#                            An instance that has the tag is never launched again, changed or
+#                            ended here
 #
-# The approval file is written by the operator of the node's owner after the owner approved that
-# plan; a plan that changed in any value has another SHA-256, and apply refuses it (exit 3).
-# AWS names another aws command (the tests use one).
+# check and apply run only under an identity of ACCOUNT_ID (aws sts get-caller-identity). The
+# approval file is written by the operator of the node's owner after the owner approved that
+# plan, at a path outside every repository an agent can write; a plan that changed in any value
+# has another SHA-256, and apply refuses it (exit 3). SHUTDOWN_BEHAVIOR=terminate needs NODE_CONF,
+# the node's provision config, without IDLE_POWEROFF and MAX_UP: a poweroff of that node would
+# end the instance and delete its root volume. AWS names another aws command (the tests use one).
 set -u
 AWS=${AWS:-aws}
 
@@ -32,7 +37,7 @@ fail() {
   exit 2
 }
 
-keys='REGION INSTANCE_TYPE AMI_ID SUBNET_ID SECURITY_GROUP_ID INSTANCE_PROFILE CPU_CORES THREADS_PER_CORE TENANCY ROOT_DEVICE ROOT_GB ROOT_TYPE SHUTDOWN_BEHAVIOR TERMINATION_PROTECTION TAG_NAME TAG_PURPOSE APPROVAL_FILE'
+keys='ACCOUNT_ID REGION INSTANCE_TYPE AMI_ID SUBNET_ID SECURITY_GROUP_ID INSTANCE_PROFILE CPU_CORES THREADS_PER_CORE TENANCY ROOT_DEVICE ROOT_GB ROOT_TYPE SHUTDOWN_BEHAVIOR TERMINATION_PROTECTION TAG_NAME TAG_PURPOSE APPROVAL_FILE NODE_CONF'
 
 # Reads the values file $1 into the variables of its keys and checks the form of each value.
 read_values() {
@@ -47,7 +52,7 @@ read_values() {
     case " $keys " in *" $k "*) ;; *) fail "$1:$ln: unknown key $k" ;; esac
     eval "$k=\${line#*=}"
   done <"$1"
-  for k in REGION INSTANCE_TYPE AMI_ID SUBNET_ID SECURITY_GROUP_ID ROOT_GB TAG_NAME APPROVAL_FILE; do
+  for k in ACCOUNT_ID REGION INSTANCE_TYPE AMI_ID SUBNET_ID SECURITY_GROUP_ID ROOT_GB TAG_NAME APPROVAL_FILE; do
     eval "v=\$$k"
     [ -n "$v" ] || fail "$1: required key $k is missing or empty"
   done
@@ -81,11 +86,27 @@ read_values() {
     eval "v=\$$k"
     case $v in *[!A-Za-z0-9._-]* | -*) fail "$1: $k must be letters, digits, '.', '_' and '-', not '$v'" ;; esac
   done
-  case $APPROVAL_FILE in
-    /*[[:space:]]* | *[[:space:]]*) fail "$1: APPROVAL_FILE must not contain spaces" ;;
-    /*) ;;
-    *) fail "$1: APPROVAL_FILE must be an absolute path" ;;
-  esac
+  case $ACCOUNT_ID in ????????????) ;; *) ACCOUNT_ID=x ;; esac
+  case $ACCOUNT_ID in *[!0-9]*) fail "$1: ACCOUNT_ID must be the 12 digits of an AWS account" ;; esac
+  for k in APPROVAL_FILE NODE_CONF; do
+    eval "v=\$$k"
+    case $v in
+      '') ;;
+      /*[[:space:]]* | *[[:space:]]*) fail "$1: $k must not contain spaces" ;;
+      /*) ;;
+      *) fail "$1: $k must be an absolute path" ;;
+    esac
+  done
+  # A poweroff of a node whose instance terminates at shutdown deletes it with its root volume:
+  # terminate is taken only beside the node's config, and only without its poweroff timers.
+  if [ "$SHUTDOWN_BEHAVIOR" = terminate ]; then
+    [ -n "$NODE_CONF" ] || fail "$1: SHUTDOWN_BEHAVIOR=terminate needs NODE_CONF, the node's provision config: a poweroff of the node would end the instance"
+    [ -r "$NODE_CONF" ] || fail "$1: cannot read NODE_CONF $NODE_CONF"
+    for k in IDLE_POWEROFF MAX_UP; do
+      v=$(sed -n "s/^$k=//p" "$NODE_CONF" | tail -n 1)
+      case $v in '' | off) ;; *) fail "$1: SHUTDOWN_BEHAVIOR=terminate with $k=$v in $NODE_CONF: the node's poweroff would end the instance and delete its root volume; use stop" ;; esac
+    done
+  fi
 }
 # form KEY VALUE PATTERN WHAT: the value has the pattern's shape.
 form() {
@@ -126,10 +147,26 @@ values=${2:-}
 case $mode in plan | check | apply) ;; *) usage ;; esac
 read_values "$values"
 line=$(plan_line)
-sum=$(printf '%s\n' "$line" | sha256sum | cut -d' ' -f1)
+# The plan's SHA-256 covers the account and the command line. Anything but 64 hex digits (no
+# sha256sum, a tool that prints something else) is no plan: an empty one would match any blank
+# line of the approval file.
+sum=$(printf 'account %s\n%s\n' "$ACCOUNT_ID" "$line" | sha256sum 2>/dev/null | cut -d' ' -f1)
+case $sum in
+  *[!0-9a-f]* | '') sum_ok= ;;
+  ????????????????????????????????????????????????????????????????) sum_ok=1 ;;
+  *) sum_ok= ;;
+esac
+if [ -z "$sum_ok" ] && [ "$mode" != check ]; then
+  echo "launch: the plan has no SHA-256 (sha256sum gave '$sum'): nothing is planned or launched" >&2
+  [ "$mode" = apply ] && exit 3
+  exit 2
+fi
+token=$(echo "$sum" | cut -c1-32)
 
 if [ "$mode" = plan ]; then
   echo "$line"
+  echo "plan account $ACCOUNT_ID (check and apply run only under an identity of this account)"
+  echo "plan client-token $token (apply adds --client-token: a second apply of this plan launches no second instance)"
   echo "plan sha256 $sum"
   exit 0
 fi
@@ -140,6 +177,9 @@ drift() {
   ndrift=$((ndrift + 1))
 }
 command -v jq >/dev/null 2>&1 || fail "jq is not on PATH: check reads the answers of the AWS CLI with it"
+acct=$("$AWS" sts get-caller-identity --query Account --output text 2>/dev/null) ||
+  fail "aws sts get-caller-identity failed: no identity to work with"
+[ "$acct" = "$ACCOUNT_ID" ] || fail "the identity's account is '$acct', the values name $ACCOUNT_ID: nothing is read or launched"
 
 # The instances that have the tag and are not terminated, as the JSON of describe-instances.
 described=$("$AWS" ec2 describe-instances --region "$REGION" --filters "Name=tag:Name,Values=$TAG_NAME" Name=instance-state-name,Values=pending,running,stopping,stopped --output json) ||
@@ -148,7 +188,7 @@ ids=$(printf '%s\n' "$described" | jq -r '[.Reservations[].Instances[].InstanceI
   fail "the answer of aws ec2 describe-instances is no JSON of instances"
 
 if [ "$mode" = apply ] && [ -z "$ids" ]; then
-  [ -f "$APPROVAL_FILE" ] && grep -qx "$sum" "$APPROVAL_FILE" || {
+  [ -f "$APPROVAL_FILE" ] && grep -qxF "$sum" "$APPROVAL_FILE" || {
     echo "launch: no approval for this plan: $APPROVAL_FILE has no line '$sum' (launch.sh plan prints the plan and its SHA-256; the owner approves it, the operator writes the file)" >&2
     exit 3
   }
@@ -157,17 +197,26 @@ if [ "$mode" = apply ] && [ -z "$ids" ]; then
   set --
   while IFS= read -r a; do set -- "$@" "$a"; done <"$args"
   rm -f "$args"
+  # The same token makes EC2 answer a second run-instances of this plan with the first one's
+  # instance (two applies at once launch one).
+  set -- "$@" --client-token "$token"
   out=$("$AWS" "$@" --output json) || {
     echo "failed: launch: aws ec2 run-instances: the answer is above; check reads what exists" >&2
     exit 1
   }
   new=$(printf '%s\n' "$out" | jq -r '[.Instances[].InstanceId] | join(" ")' 2>/dev/null)
   echo "changed: launch: ${new:-an instance} launched ($INSTANCE_TYPE, $AMI_ID, tag Name=$TAG_NAME, plan sha256 $sum)"
-  exec sh "$0" check "$values"
+  LAUNCH_NEW=${new:-an instance} exec sh "$0" check "$values"
 fi
 
 case $ids in
   '')
+    # describe-instances is eventually consistent: an instance launched a moment ago may not be
+    # listed yet. Read again with launch.sh check.
+    if [ -n "${LAUNCH_NEW:-}" ]; then
+      echo "launch: $LAUNCH_NEW launched, not yet visible to describe-instances: run launch.sh check again"
+      exit 0
+    fi
     drift "no instance tagged Name=$TAG_NAME in $REGION (launch.sh apply launches it, with the owner's approval)"
     echo "$ndrift drift"
     exit 1

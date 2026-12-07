@@ -353,9 +353,9 @@ conf_check_forms() {
     ;;
   esac
   case $PERF_PARANOID in
-    -1 | 0 | 1) ;;
+    1) ;;
     *)
-      conf_fail "$1: PERF_PARANOID must be -1, 0 or 1 (kernel.perf_event_paranoid; 2, the kernel's default, refuses CPU counters to a job), not '$PERF_PARANOID'"
+      conf_fail "$1: PERF_PARANOID must be 1 (kernel.perf_event_paranoid: 2, the kernel's default, refuses CPU counters to a job, and 0 or -1 open the kernel's and every CPU's events to every user), not '$PERF_PARANOID'"
       return 2
       ;;
   esac

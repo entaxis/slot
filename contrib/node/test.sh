@@ -4517,13 +4517,13 @@ bconf() {
   printf 'ROLE=bench\nDEVICES=bench\nSTORE_KIND=ebs\nBENCH_CPUS=1-7\nEXTRA_PACKAGES=perf6.18\n' >>"$W/node.conf"
 }
 mkdir -p "$W/r0"
-for bad_b in 'ROLE=Bench:ROLE must be build or bench' 'ROLE=builder:ROLE must be build or bench' 'STORE_KIND=nvme:STORE_KIND must be instance or ebs' 'DEVICES=Bench:DEVICES must be devices' 'DEVICES=bench,,gpu:DEVICES must be devices' 'DEVICES=gpu=x:DEVICES must be devices' 'DEVICES=bench gpu:DEVICES must be devices' 'DEVICES=a=:DEVICES must be devices' 'DEVICES=,bench:DEVICES must be devices' 'PERF_PARANOID=2:PERF_PARANOID must be -1, 0 or 1' 'PERF_PARANOID=x:PERF_PARANOID must be -1, 0 or 1' 'BENCH_CPUS=7-1:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=1,1:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=1-3,2:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=a:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=1-:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=-1:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=1-2-3:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=1,,2:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=12345:BENCH_CPUS must be a CPU list' 'DEVICES=:ROLE=bench needs DEVICES'; do
+for bad_b in 'ROLE=Bench:ROLE must be build or bench' 'ROLE=builder:ROLE must be build or bench' 'STORE_KIND=nvme:STORE_KIND must be instance or ebs' 'DEVICES=Bench:DEVICES must be devices' 'DEVICES=bench,,gpu:DEVICES must be devices' 'DEVICES=gpu=x:DEVICES must be devices' 'DEVICES=bench gpu:DEVICES must be devices' 'DEVICES=a=:DEVICES must be devices' 'DEVICES=,bench:DEVICES must be devices' 'PERF_PARANOID=2:PERF_PARANOID must be 1' 'PERF_PARANOID=x:PERF_PARANOID must be 1' 'PERF_PARANOID=0:PERF_PARANOID must be 1' 'PERF_PARANOID=-1:PERF_PARANOID must be 1' 'BENCH_CPUS=7-1:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=1,1:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=1-3,2:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=a:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=1-:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=-1:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=1-2-3:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=1,,2:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=12345:BENCH_CPUS must be a CPU list' 'DEVICES=:ROLE=bench needs DEVICES'; do
   bconf
   echo "${bad_b%%:*}" >>"$W/node.conf"
   run "$W/r0" check
   [ $? -eq 2 ] && grep -q "${bad_b#*:}" "$W/err" && ok "bench config: ${bad_b%%:*} is refused" || bad "bench config: ${bad_b%%:*} is accepted ($(cat "$W/err"))"
 done
-for good_b in 'BENCH_CPUS=1-7' 'BENCH_CPUS=0,2-3' 'BENCH_CPUS=3' 'BENCH_CPUS=' 'DEVICES=bench,gpu=2' 'PERF_PARANOID=-1' 'PERF_PARANOID=0' 'STORE_KIND=instance'; do
+for good_b in 'BENCH_CPUS=1-7' 'BENCH_CPUS=0,2-3' 'BENCH_CPUS=3' 'BENCH_CPUS=' 'DEVICES=bench,gpu=2' 'PERF_PARANOID=1' 'STORE_KIND=instance'; do
   bconf
   echo "$good_b" >>"$W/node.conf"
   sh -c '. "$1/conf.sh"; conf_read "$2" BUILD_USER' sh "$here" "$W/node.conf" >"$W/out" 2>"$W/err"
@@ -4657,8 +4657,9 @@ case "$1 $2" in
       *disableApiTermination*) printf '{"DisableApiTermination":{"Value":%s}}\n' "$(cat "$L/protection" 2>/dev/null || echo true)" ;;
     esac
     ;;
+  'sts get-caller-identity') cat "$L/account" 2>/dev/null || echo 111122223333 ;;
   'ec2 run-instances')
-    cp "$L/launched.json" "$L/instances.json"
+    [ -e "$L/invisible" ] || cp "$L/launched.json" "$L/instances.json"
     echo '{"Instances":[{"InstanceId":"i-0123456789abcdef0"}]}'
     ;;
   *)
@@ -4669,6 +4670,7 @@ esac
 EOF
 chmod 755 "$L/bin/aws"
 cat >"$W/launch.conf" <<EOF
+ACCOUNT_ID=111122223333
 REGION=eu-central-1
 INSTANCE_TYPE=m7a.2xlarge
 AMI_ID=ami-0123456789abcdef0
@@ -4694,15 +4696,49 @@ launch() {
   PATH=$L/bin:$PATH sh "$LS" "$@" >"$W/out" 2>"$W/err"
 }
 want_plan="aws ec2 run-instances --region eu-central-1 --count 1 --instance-type m7a.2xlarge --image-id ami-0123456789abcdef0 --subnet-id subnet-0123456789abcdef0 --security-group-ids sg-0123456789abcdef0 --placement Tenancy=default --cpu-options CoreCount=8,ThreadsPerCore=1 --iam-instance-profile Name=slot-node-bench-1 --block-device-mappings 'DeviceName=/dev/xvda,Ebs={VolumeSize=50,VolumeType=gp3,Encrypted=true,DeleteOnTermination=true}' --metadata-options HttpEndpoint=enabled,HttpTokens=required,HttpPutResponseHopLimit=1 --instance-initiated-shutdown-behavior stop --disable-api-termination --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=slot-bench-1},{Key=purpose,Value=slot-bench-node}]' 'ResourceType=volume,Tags=[{Key=Name,Value=slot-bench-1},{Key=purpose,Value=slot-bench-node}]'"
-want_sum=$(printf '%s\n' "$want_plan" | sha256sum | cut -d' ' -f1)
+want_sum=$(printf 'account 111122223333\n%s\n' "$want_plan" | sha256sum | cut -d' ' -f1)
+want_token=$(echo "$want_sum" | cut -c1-32)
 launch plan "$W/launch.conf"
 st=$?
 [ $st -eq 0 ] && [ ! -s "$L/calls" ] && ok "launch.sh plan calls no aws command" || bad "plan: exit $st calls $(cat "$L/calls") $(cat "$W/err")"
-[ "$(sed -n 1p "$W/out")" = "$want_plan" ] && [ "$(sed -n 2p "$W/out")" = "plan sha256 $want_sum" ] && [ "$(wc -l <"$W/out")" -eq 2 ] && ok "plan prints the run-instances command of the values and its SHA-256" || bad "plan: $(cat "$W/out")"
+[ "$(sed -n 1p "$W/out")" = "$want_plan" ] && [ "$(sed -n 2p "$W/out")" = "plan account 111122223333 (check and apply run only under an identity of this account)" ] && [ "$(sed -n 3p "$W/out")" = "plan client-token $want_token (apply adds --client-token: a second apply of this plan launches no second instance)" ] && [ "$(sed -n 4p "$W/out")" = "plan sha256 $want_sum" ] && [ "$(wc -l <"$W/out")" -eq 4 ] && ok "plan prints the run-instances command, the account, the client token and the SHA-256 of account and command" || bad "plan: $(cat "$W/out")"
+# Without a SHA-256 (no sha256sum: exit 127, nothing printed) there is no plan, and an approval
+# file with a blank line approves nothing.
+mkdir -p "$L/nosum"
+printf '#!/bin/sh\nexit 127\n' >"$L/nosum/sha256sum"
+chmod 755 "$L/nosum/sha256sum"
+nosum() {
+  : >"$L/calls"
+  PATH=$L/nosum:$L/bin:$PATH sh "$LS" "$@" >"$W/out" 2>"$W/err"
+}
+nosum plan "$W/launch.conf"
+[ $? -eq 2 ] && grep -q "launch: the plan has no SHA-256 (sha256sum gave '')" "$W/err" && ! grep -q '^plan sha256' "$W/out" && ok "plan without a SHA-256 prints no plan: exit 2" || bad "plan without sha256sum: $(cat "$W/out" "$W/err")"
+rm -f "$L/instances.json"
+printf 'approved\n\n' >"$W/launch-approval"
+nosum apply "$W/launch.conf"
+[ $? -eq 3 ] && ! grep -q run-instances "$L/calls" && ok "apply without a SHA-256 launches nothing, whatever the approval file holds: exit 3" || bad "apply without sha256sum: $(cat "$W/err" "$L/calls")"
+rm -f "$W/launch-approval"
+# check and apply work only under an identity of ACCOUNT_ID.
+echo 999988887777 >"$L/account"
+launch check "$W/launch.conf"
+[ $? -eq 2 ] && grep -q "the identity's account is '999988887777', the values name 111122223333" "$W/err" && ! grep -q 'describe-instances' "$L/calls" && ok "check under another account reads nothing: exit 2" || bad "account check: $(cat "$W/err" "$L/calls")"
+rm -f "$L/account"
+# SHUTDOWN_BEHAVIOR=terminate only beside a node config without the poweroff timers.
+cp "$W/launch.conf" "$W/launch4.conf"
+echo SHUTDOWN_BEHAVIOR=terminate >>"$W/launch4.conf"
+launch plan "$W/launch4.conf"
+[ $? -eq 2 ] && grep -q 'SHUTDOWN_BEHAVIOR=terminate needs NODE_CONF' "$W/err" && ok "terminate without NODE_CONF is refused" || bad "terminate without NODE_CONF: $(cat "$W/out" "$W/err")"
+printf 'NODE_NAME=bench-1\nMAX_UP=4h\n' >"$W/term-node.conf"
+echo "NODE_CONF=$W/term-node.conf" >>"$W/launch4.conf"
+launch plan "$W/launch4.conf"
+[ $? -eq 2 ] && grep -q 'SHUTDOWN_BEHAVIOR=terminate with MAX_UP=4h' "$W/err" && ok "terminate with MAX_UP in the node config is refused: a poweroff would end the instance" || bad "terminate with MAX_UP: $(cat "$W/out" "$W/err")"
+printf 'NODE_NAME=bench-1\nIDLE_POWEROFF=off\n' >"$W/term-node.conf"
+launch plan "$W/launch4.conf"
+[ $? -eq 0 ] && grep -q -- '--instance-initiated-shutdown-behavior terminate' "$W/out" && ok "terminate beside a node config without poweroff timers is planned" || bad "terminate allowed: $(cat "$W/out" "$W/err")"
 grep -v '^CPU_CORES=\|^THREADS_PER_CORE=\|^INSTANCE_PROFILE=' "$W/launch.conf" >"$W/launch2.conf"
 launch plan "$W/launch2.conf"
 ! grep -q -- '--cpu-options\|--iam-instance-profile' "$W/out" && ok "plan without CPU options and profile names neither" || bad "plan without options: $(cat "$W/out")"
-for bad_l in 'TENANCY=host' 'THREADS_PER_CORE=3' 'CPU_CORES=' 'AMI_ID=ami-$(id)' 'AMI_ID=img-0123' 'SECURITY_GROUP_ID=sg-1 sg-2' 'APPROVAL_FILE=approval' 'SHUTDOWN_BEHAVIOR=hibernate' 'TERMINATION_PROTECTION=yes' 'ROOT_GB=50G' 'TAG_NAME=a;b' 'REGION=' 'COUNT=2' 'ROOT_DEVICE=/dev/../x' 'INSTANCE_TYPE=M7a.2xlarge'; do
+for bad_l in 'ACCOUNT_ID=12345' 'ACCOUNT_ID=' 'ACCOUNT_ID=11112222333a' 'NODE_CONF=relative' 'TENANCY=host' 'THREADS_PER_CORE=3' 'CPU_CORES=' 'AMI_ID=ami-$(id)' 'AMI_ID=img-0123' 'SECURITY_GROUP_ID=sg-1 sg-2' 'APPROVAL_FILE=approval' 'SHUTDOWN_BEHAVIOR=hibernate' 'TERMINATION_PROTECTION=yes' 'ROOT_GB=50G' 'TAG_NAME=a;b' 'REGION=' 'COUNT=2' 'ROOT_DEVICE=/dev/../x' 'INSTANCE_TYPE=M7a.2xlarge'; do
   cp "$W/launch.conf" "$W/launch3.conf"
   echo "$bad_l" >>"$W/launch3.conf"
   launch plan "$W/launch3.conf"
@@ -4724,7 +4760,7 @@ printf 'approved by the owner for the plan below\n%s\n' "$want_sum" >"$W/launch-
 launch apply "$W/launch.conf"
 st=$?
 [ $st -eq 0 ] && [ "$(grep -c '^ec2 run-instances ' "$L/calls")" -eq 1 ] && grep -qx 'changed: launch: i-0123456789abcdef0 launched (m7a.2xlarge, ami-0123456789abcdef0, tag Name=slot-bench-1, plan sha256 '"$want_sum"')' "$W/out" && grep -qx '0 drift' "$W/out" && ok "apply with the plan's SHA-256 launches one instance and checks it: 0 drift" || bad "apply approved: exit $st $(cat "$W/out" "$W/err" "$L/calls")"
-[ "aws $(grep '^ec2 run-instances ' "$L/calls")" = "$(echo "$want_plan" | tr -d "'") --output json" ] && ok "apply runs the arguments of plan, each one word" || bad "run-instances args: $(grep run-instances "$L/calls")"
+[ "aws $(grep '^ec2 run-instances ' "$L/calls")" = "$(echo "$want_plan" | tr -d "'") --client-token $want_token --output json" ] && ok "apply runs the arguments of plan, each one word, with the plan's client token" || bad "run-instances args: $(grep run-instances "$L/calls")"
 launch apply "$W/launch.conf"
 st=$?
 [ $st -eq 0 ] && ! grep -q run-instances "$L/calls" && grep -qx '0 drift' "$W/out" && ok "a second apply launches nothing" || bad "second apply: exit $st $(cat "$W/out" "$L/calls")"
@@ -4745,6 +4781,15 @@ st=$?
 [ $st -eq 1 ] && ! grep -q run-instances "$L/calls" && grep -q '^drift: launch: more than one instance tagged Name=slot-bench-1' "$W/out" && ok "two instances with the tag: apply launches none" || bad "two instances: exit $st $(cat "$W/out" "$L/calls")"
 grep -q 'APPROVAL_FILE' "$here/README.md" && grep -q 'launch.sh apply' "$here/README.md" && ok "README names launch.sh apply and its approval file" || bad "README lacks launch.sh"
 rm -f "$L/shutdown" "$L/protection"
+# describe-instances is eventually consistent: an instance launched a moment ago and not listed
+# yet is a note and exit 0, not drift.
+rm -f "$L/instances.json"
+: >"$L/invisible"
+printf '%s\n' "$want_sum" >"$W/launch-approval"
+launch apply "$W/launch.conf"
+st=$?
+[ $st -eq 0 ] && [ "$(grep -c '^ec2 run-instances ' "$L/calls")" -eq 1 ] && grep -qx 'launch: i-0123456789abcdef0 launched, not yet visible to describe-instances: run launch.sh check again' "$W/out" && ! grep -q '^drift' "$W/out" && ok "a launch not yet listed: a note, exit 0" || bad "invisible launch: exit $st $(cat "$W/out" "$W/err")"
+rm -f "$L/invisible" "$W/launch-approval"
 
 # 6zg. What the first bench node showed: the binds of a store on the root volume, the CPUs of a
 # node whose provisioning runs in a slice restricted to CPU 0, and the pins a bench node does not
@@ -4872,6 +4917,27 @@ grep -qx 'drift: power: slot-max-up.timer is on the node, and the config has no 
 run "$RP" apply
 [ ! -e "$RP/etc/systemd/system/slot-max-up.timer" ] && [ ! -e "$RP/.state/active/slot-max-up.timer" ] && [ ! -e "$RP/etc/systemd/system/slot-idle-poweroff.service" ] && grep -qx 'changed: power: slot-max-up.timer stopped and removed (no MAX_UP)' "$W/out" && ok "apply stops and removes the timers of keys taken out" || bad "power removal: $(plines)"
 for k in IDLE_POWEROFF MAX_UP; do grep -q "^| \`$k\`" "$here/README.md" || grep -q "^| .*\`$k\`.* |" "$here/README.md" || bad "README has no row for $k"; done
+conf
+
+# 6zi. A bench node that becomes a build node again: what the bench set is named and undone, the
+# CPUs of the system's slices, the slice unit, the paranoia file and the timers it stopped.
+RU=$W/runbench
+mkdir -p "$RU/usr/bin" "$RU/.state/enabled" "$RU/.state/active"
+for t in perf valgrind strip; do cp "$RB/usr/bin/$t" "$RU/usr/bin/$t"; done
+echo 0 >"$RU/.state/smt-active"
+echo 8 >"$RU/.state-nproc"
+for u in dnf-makecache.timer fstrim.timer; do : >"$RU/.state/enabled/$u" && : >"$RU/.state/active/$u"; done
+bconf
+run "$RU" apply
+[ "$(tr '\n' ' ' <"$RU/etc/slot-node/bench-quiet")" = 'dnf-makecache.timer fstrim.timer ' ] && ok "a bench node lists the timers it stopped" || bad "bench quiet mark: $(cat "$RU/etc/slot-node/bench-quiet")"
+conf
+run "$RU" check
+grep -qx "drift: bench: cpus: system.slice runs on '0', set for a bench node, and ROLE is build" "$W/out" && grep -qx "drift: bench: cpus: user.slice runs on '0', set for a bench node, and ROLE is build" "$W/out" && grep -qx 'drift: bench: /etc/systemd/system/slot-bench.slice is a bench node'"'"'s, and ROLE is build' "$W/out" && grep -qx 'drift: bench: /etc/sysctl.d/60-slot-bench.conf is a bench node'"'"'s, and ROLE is build' "$W/out" && grep -qx 'drift: bench: quiet: timers a bench node stopped stay stopped: dnf-makecache.timer fstrim.timer' "$W/out" && ok "ROLE=build after bench: check names the CPUs, the slice, the paranoia file and the stopped timers" || bad "unbench check: $(grep bench "$W/out")"
+: >"$RU/.calls"
+run "$RU" apply
+grep -qx 'systemctl set-property system.slice AllowedCPUs=' "$RU/.calls" && grep -qx 'systemctl set-property user.slice AllowedCPUs=' "$RU/.calls" && [ ! -e "$RU/etc/systemd/system/slot-bench.slice" ] && [ ! -e "$RU/etc/sysctl.d/60-slot-bench.conf" ] && [ -e "$RU/.state/active/dnf-makecache.timer" ] && [ -e "$RU/.state/enabled/fstrim.timer" ] && [ ! -e "$RU/etc/slot-node/bench-quiet" ] && grep -qx 'systemctl unmask dnf-makecache.timer; systemctl enable --now dnf-makecache.timer' "$RU/.calls" && ok "apply puts the slices on every CPU, removes the bench files and starts the stopped timers again" || bad "unbench apply: $(grep bench "$W/out" "$W/err") $(grep 'set-property\|unmask' "$RU/.calls")"
+run "$RU" check
+! grep -q '^drift: bench' "$W/out" && ok "after that apply: no bench drift" || bad "unbench after apply: $(grep bench "$W/out")"
 conf
 
 # 7. Nothing private in the repository's node files: no home of a real user, no cloud ids, no
