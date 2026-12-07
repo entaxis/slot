@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- A bench node: a node whose jobs are timed, `ROLE=bench` in its config file
+  (`contrib/node/README.md`, A bench node). `provision.sh` sets `kernel.perf_event_paranoid` to
+  `PERF_PARANOID` (default 1), requires one thread per core (`smt/active` 0; a failed line
+  otherwise, since the launch sets it), runs the pool's jobs on `BENCH_CPUS` in
+  `slot-bench.slice` and the system and users on the other CPUs, stops the timers that would wake
+  beside a timed job (and does not start its own docker prune and toolchain manifest timers),
+  installs valgrind and binutils, and names perf, valgrind or strip missing from a job's PATH.
+  `check --canary` prints the CPU model, threads per core, clock control and kernel, the tools'
+  releases, and whether perf counts cycles, instructions, cache misses and branch misses for a
+  job; a node without hardware counters is reported, not drift. `DEVICES` passes `--devices` to
+  the node's `slot serve`: with `DEVICES=bench` the timed jobs (`slot --needs bench`) run one at a
+  time. `STORE_KIND=ebs` keeps `STORE` on the root volume of a type without instance storage.
+- `contrib/node/launch.sh`: the EC2 instance of a node from a values file. `plan` prints the
+  `aws ec2 run-instances` command and its SHA-256 and calls nothing; `check` reads the instance
+  with the tag and names each difference; `apply` is the one mode that changes AWS, launches
+  only when no instance has the tag, and only when the approval file the values name holds the
+  plan's SHA-256, which the node owner's operator writes after the owner approved that plan.
+- A node with `zig` in `EXTRA_TOOLS` installs Zig 0.16.0 from its release tarball (SHA-256 of
+  ziglang.org's download index), with `xz`; `toolchains.sh` prints `tool zig <release>`.
 - A build node's default rust toolchain is an exact release, `RUST_STABLE` in
   `contrib/node/provision.sh` (1.100.1), when its config names `stable`. The default was
   `stable`, which a node installs at the release of the day it installs it, so nodes could run

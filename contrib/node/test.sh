@@ -1117,7 +1117,7 @@ xconf() {
   [ -z "${2:-}" ] || echo "EXTRA_PACKAGES=$2" >>"$W/node.conf"
 }
 [ "$(sed -n "s/^ERLANG_PIN='\(.*\)'\$/\1/p" "$P")" = "erlang 29.0.6 $otp_sha $otp_url" ] && ok "the erlang pin: OTP 29.0.6, the SHA-256 its release publishes for the source tarball" || bad "erlang pin: $(grep '^ERLANG_PIN' "$P")"
-[ "$(sed -n "/^EXTRA_ARCHIVE_PINS='/,/'\$/p" "$P" | sed "s/^EXTRA_ARCHIVE_PINS='//; s/'\$//" | grep -v '^firefox \|^jq ')" = "elixir 1.20.4-otp-29 7863c546cda13fecc949e562e326042451dacf8fd8698a36783cb71eeb223b46 $elixir_url zip bin/elixir bin/elixirc bin/mix bin/iex
+[ "$(sed -n "/^EXTRA_ARCHIVE_PINS='/,/'\$/p" "$P" | sed "s/^EXTRA_ARCHIVE_PINS='//; s/'\$//" | grep -v '^firefox \|^jq \|^zig ')" = "elixir 1.20.4-otp-29 7863c546cda13fecc949e562e326042451dacf8fd8698a36783cb71eeb223b46 $elixir_url zip bin/elixir bin/elixirc bin/mix bin/iex
 gleam 1.19.0 6083148cb404460810afe35e7878527e58fd2512dd79a76b47d59723815753be $gleam_url 0 gleam
 odin dev-2026-09 167c3e1d7056419dad2e04bb3bd98715b7ff286d4c125f3c5a5ee337c6254283 $odin_url 1 odin" ] && ok "the elixir, gleam and odin pins: the release archives with their SHA-256 (elixir the one built for OTP 29, a zip)" || bad "extra archive pins: $(sed -n "/^EXTRA_ARCHIVE_PINS='/,/'\$/p" "$P")"
 RX=$W/rx
@@ -1125,7 +1125,7 @@ mkdir -p "$RX"
 # The key names tools this script has a pin for; elixir runs on erl.
 xconf 'erlang rebar3'
 run "$RX" check
-[ $? -eq 2 ] && grep -q "EXTRA_TOOLS names 'rebar3', which is no tool of provision.sh (erlang elixir gleam odin firefox jq)" "$W/err" && ok "EXTRA_TOOLS with a name that has no pin is refused" || bad "EXTRA_TOOLS=erlang rebar3: $(cat "$W/out" "$W/err")"
+[ $? -eq 2 ] && grep -q "EXTRA_TOOLS names 'rebar3', which is no tool of provision.sh (erlang elixir gleam odin firefox jq zig)" "$W/err" && ok "EXTRA_TOOLS with a name that has no pin is refused" || bad "EXTRA_TOOLS=erlang rebar3: $(cat "$W/out" "$W/err")"
 sh "$P" bundle "$W/node.conf" check >"$W/out" 2>"$W/err"
 [ $? -eq 2 ] && grep -q "EXTRA_TOOLS names 'rebar3'" "$W/err" && ok "a bundle of such a config is refused too" || bad "bundle with an unknown EXTRA_TOOLS name: $(head -2 "$W/err")"
 xconf 'elixir gleam'
@@ -4095,7 +4095,7 @@ run "$W/r0" check
 conf
 echo 'EXTRA_TOOLS=firefox chrome' >>"$W/node.conf"
 run "$W/r0" check
-[ $? -eq 2 ] && grep -qx "node config: $W/node.conf: EXTRA_TOOLS names 'chrome', which is no tool of provision.sh (erlang elixir gleam odin firefox jq)" "$W/err" && ok "EXTRA_TOOLS with a name provision.sh has no pin for is refused, and the names it has are listed, firefox among them" || bad "unknown extra tool: $(cat "$W/out" "$W/err" | tail -3)"
+[ $? -eq 2 ] && grep -qx "node config: $W/node.conf: EXTRA_TOOLS names 'chrome', which is no tool of provision.sh (erlang elixir gleam odin firefox jq zig)" "$W/err" && ok "EXTRA_TOOLS with a name provision.sh has no pin for is refused, and the names it has are listed, firefox among them" || bad "unknown extra tool: $(cat "$W/out" "$W/err" | tail -3)"
 sh "$P" bundle "$W/node.conf" check >/dev/null 2>"$W/err"
 [ $? -eq 2 ] && grep -q "EXTRA_TOOLS names 'chrome'" "$W/err" && ok "a bundle of such a config is refused too" || bad "bundle with an unknown extra tool: $(cat "$W/err")"
 # One key names every optional tool: a config with the key EXTRA_ARCHIVES is refused.
@@ -4481,6 +4481,270 @@ NODE_TEST_EXTRA_ARCHIVE_PINS="jq 1.8.2 $jq_served $jq_url bin jq" NODE_TEST=1 NO
 grep -qx "changed: archive:jq: jq 1.8.2 installed in $JD, linked in /usr/local/bin" "$W/out" && [ "$(readlink "$RK/usr/local/bin/jq")" = "$JD/jq" ] && [ -x "$RK$JD/jq" ] && [ ! -s "$W/jq-tar.log" ] && ok "real download, the pin's SHA-256: the file is the binary, executable, linked; no tar runs on it" || bad "jq matching SHA-256: $(jqlines) tar: $(cat "$W/jq-tar.log")"
 grep '^| `EXTRA_TOOLS` |' "$here/README.md" | grep -q '`jq`' && ok "README: EXTRA_TOOLS names jq" || bad "README EXTRA_TOOLS row: $(grep '^| `EXTRA_TOOLS`' "$here/README.md")"
 conf
+
+# 6zd. zig, an EXTRA_TOOLS pin for a bench node: the release tarball of Zig 0.16.0 for
+# x86_64-linux, its SHA-256 the `shasum` of ziglang.org's download index, unpacked whole (the
+# binary reads lib/ beside it) into /usr/local/zig-0.16.0 and linked as /usr/local/bin/zig. zig
+# has no `--version`: `zig version` prints the release.
+zig_url=https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz
+zig_sha=70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
+ZD=/usr/local/zig-0.16.0
+[ "$(sed -n "/^EXTRA_ARCHIVE_PINS='/,/'\$/p" "$P" | sed "s/^EXTRA_ARCHIVE_PINS='//; s/'\$//" | grep '^zig ')" = "zig 0.16.0 $zig_sha $zig_url 1 zig" ] && ok "the zig pin: release 0.16.0, the SHA-256 of the download index, one leading directory stripped" || bad "zig pin: $(grep '^zig ' "$P")"
+RZ=$W/rzig
+mkdir -p "$RZ"
+conf
+echo 'EXTRA_TOOLS=zig' >>"$W/node.conf"
+run "$RZ" check
+[ $? -eq 1 ] && grep -qx "drift: archive:zig: /usr/local/bin/zig is 'missing', want a link to $ZD/zig" "$W/out" && grep -qx "drift: archive:zig: $ZD/zig says 'missing', want 0.16.0" "$W/out" && ok "EXTRA_TOOLS=zig: check names the missing link and binary" || bad "zig check: $(grep zig "$W/out" "$W/err")"
+: >"$RZ/.calls"
+run "$RZ" apply
+st=$?
+[ $st -eq 0 ] && grep -qx "changed: archive:zig: zig 0.16.0 installed in $ZD, linked in /usr/local/bin" "$W/out" && grep -qx "fetch $zig_url" "$RZ/.calls" && grep -qx xz "$RZ/.state/packages" && ok "apply fetches the pinned zig, links it, and installs xz, which unpacks it" || bad "zig apply: exit $st $(grep zig "$W/out" "$W/err" "$RZ/.calls")"
+[ "$(readlink "$RZ/usr/local/bin/zig")" = "$ZD/zig" ] && [ "$("$RZ$ZD/zig" version)" = 0.16.0 ] && ! "$RZ$ZD/zig" --version >/dev/null 2>&1 && ok "/usr/local/bin/zig links to the pinned binary, which answers zig version, as zig does, and not --version" || bad "zig link: '$(readlink "$RZ/usr/local/bin/zig")'"
+run "$RZ" check
+[ $? -eq 0 ] && grep -q '^0 drift$' "$W/out" && ok "EXTRA_TOOLS=zig: 0 drift after one apply" || bad "zig check after apply: $(cat "$W/out")"
+mkdir -p "$W/zp/usr/bin"
+printf '#!/bin/sh\n[ "$1" = version ] && echo 0.16.0\n' >"$W/zp/usr/bin/zig"
+chmod 755 "$W/zp/usr/bin/zig"
+[ "$(sh "$here/toolchains.sh" "$W/zp" "$W/norust" 2>/dev/null | grep '^tool zig')" = "tool zig 0.16.0" ] && ok "toolchains.sh: tool zig 0.16.0, read from zig version" || bad "tool zig line: '$(sh "$here/toolchains.sh" "$W/zp" "$W/norust" 2>/dev/null | grep '^tool zig')'"
+
+# 6ze. ROLE=bench: a node whose jobs are timed. Its config forms, then a bare node of 8 CPUs on
+# the root volume (STORE_KIND=ebs) with BENCH_CPUS=1-7: perf's paranoia, one thread per core, the
+# CPUs of the jobs' slice and of the system's slices, the timers that wake, the tools, the pool's
+# slots and device. A build node's files keep their bytes.
+bconf() {
+  conf
+  printf 'ROLE=bench\nDEVICES=bench\nSTORE_KIND=ebs\nBENCH_CPUS=1-7\nEXTRA_PACKAGES=perf6.18\n' >>"$W/node.conf"
+}
+mkdir -p "$W/r0"
+for bad_b in 'ROLE=Bench:ROLE must be build or bench' 'ROLE=builder:ROLE must be build or bench' 'STORE_KIND=nvme:STORE_KIND must be instance or ebs' 'DEVICES=Bench:DEVICES must be devices' 'DEVICES=bench,,gpu:DEVICES must be devices' 'DEVICES=gpu=x:DEVICES must be devices' 'DEVICES=bench gpu:DEVICES must be devices' 'DEVICES=a=:DEVICES must be devices' 'DEVICES=,bench:DEVICES must be devices' 'PERF_PARANOID=2:PERF_PARANOID must be -1, 0 or 1' 'PERF_PARANOID=x:PERF_PARANOID must be -1, 0 or 1' 'BENCH_CPUS=7-1:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=1,1:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=1-3,2:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=a:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=1-:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=-1:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=1-2-3:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=1,,2:BENCH_CPUS must be a CPU list' 'BENCH_CPUS=12345:BENCH_CPUS must be a CPU list' 'DEVICES=:ROLE=bench needs DEVICES'; do
+  bconf
+  echo "${bad_b%%:*}" >>"$W/node.conf"
+  run "$W/r0" check
+  [ $? -eq 2 ] && grep -q "${bad_b#*:}" "$W/err" && ok "bench config: ${bad_b%%:*} is refused" || bad "bench config: ${bad_b%%:*} is accepted ($(cat "$W/err"))"
+done
+for good_b in 'BENCH_CPUS=1-7' 'BENCH_CPUS=0,2-3' 'BENCH_CPUS=3' 'BENCH_CPUS=' 'DEVICES=bench,gpu=2' 'PERF_PARANOID=-1' 'PERF_PARANOID=0' 'STORE_KIND=instance'; do
+  bconf
+  echo "$good_b" >>"$W/node.conf"
+  sh -c '. "$1/conf.sh"; conf_read "$2" BUILD_USER' sh "$here" "$W/node.conf" >"$W/out" 2>"$W/err"
+  [ $? -eq 0 ] && ok "bench config: $good_b is accepted" || bad "bench config: $good_b is refused ($(cat "$W/err"))"
+done
+conf
+echo 'BENCH_CPUS=1-7' >>"$W/node.conf"
+run "$W/r0" check
+[ $? -eq 2 ] && grep -q "BENCH_CPUS is a key of ROLE=bench, and ROLE is 'build'" "$W/err" && ok "BENCH_CPUS on a build node is refused" || bad "BENCH_CPUS on a build node: $(cat "$W/err")"
+[ "$(sh -c '. "$1/conf.sh"; conf_cpus 0,2-4,9' sh "$here" | tr '\n' ' ')" = '0 2 3 4 9 ' ] && ok "conf_cpus expands a CPU list" || bad "conf_cpus: $(sh -c '. "$1/conf.sh"; conf_cpus 0,2-4,9' sh "$here")"
+[ "$(sh -c '. "$1/conf.sh"; conf_read "$1/node.conf.example" BUILD_USER && echo "[$ROLE][$STORE_KIND][$DEVICES][$BENCH_CPUS][$PERF_PARANOID]"' sh "$here" 2>&1)" = '[build][instance][][][1]' ] && ok "example: ROLE, STORE_KIND, DEVICES, BENCH_CPUS and PERF_PARANOID with their defaults" || bad "example bench keys: $(grep 'ROLE\|STORE_KIND\|DEVICES\|BENCH_CPUS\|PERF_PARANOID' "$here/node.conf.example")"
+# A build node: no device, no slice, no bench file, and the unit's lines as before.
+RN=$W/rbuild
+mkdir -p "$RN"
+conf
+run "$RN" apply
+grep -A1 '^OOMPolicy=continue$' "$RN/etc/systemd/system/slot-node.service" | tail -n 1 | grep -qx 'LimitNOFILE=65536' && ! grep -q '^Slice=\|--devices' "$RN/etc/systemd/system/slot-node.service" && [ ! -e "$RN/etc/systemd/system/slot-bench.slice" ] && [ ! -e "$RN/etc/sysctl.d/60-slot-bench.conf" ] && ok "a build node: slot-node.service has no Slice and no --devices, and no bench file is written" || bad "build node unit: $(grep -n 'OOMPolicy\|Slice\|ExecStart=' "$RN/etc/systemd/system/slot-node.service")"
+[ -e "$RN/.state/enabled/slot-toolchains-manifest.timer" ] && [ -e "$RN/.state/active/slot-docker-prune.timer" ] && ok "a build node enables and starts its two timers" || bad "build node timers: $(ls "$RN/.state/enabled" "$RN/.state/active" | tr '\n' ' ')"
+NODE_TEST=1 NODE_ROOT=$RN sh "$P" check "$W/node.conf" --canary >"$W/out" 2>"$W/err"
+grep -q 'bench' "$W/out" && bad "a build node has bench lines: $(grep bench "$W/out")" || ok "a build node: check --canary has no bench line"
+echo 'DEVICES=gpu=2' >>"$W/node.conf"
+run "$RN" apply
+grep -q '^ExecStart=.* --tree-view [^ ]*/view --devices gpu=2$' "$RN/etc/systemd/system/slot-node.service" && ok "DEVICES on a build node: slot serve --devices gpu=2" || bad "DEVICES: $(grep ExecStart= "$RN/etc/systemd/system/slot-node.service")"
+conf
+printf 'STORE_KIND=instance\n' >>"$W/node.conf"
+run "$W/r0" check
+grep -q '^drift: storage: ' "$W/out" && ok "STORE_KIND=instance: the instance store array is checked" || bad "instance store: $(grep storage "$W/out")"
+# A bare bench node.
+RB=$W/rbench
+mkdir -p "$RB"
+echo 8 >"$RB/.state-nproc"
+bconf
+run "$RB" check
+st=$?
+blines() { cat "$W/out" "$W/err" | grep 'bench' | head -20; }
+[ $st -eq 1 ] && grep -qx "drift: bench: kernel.perf_event_paranoid is '2', want 1 (over 1 perf counts no CPU event of a job)" "$W/out" && grep -qx 'drift: bench: smt: /sys/devices/system/cpu/smt/active cannot be read: one thread per core is not known' "$W/out" && grep -qx "drift: bench: cpus: system.slice runs on 'every CPU', want 0" "$W/out" && grep -qx "drift: bench: cpus: user.slice runs on 'every CPU', want 0" "$W/out" && grep -qx "drift: bench: cpus: slot-bench.slice runs on 'every CPU', want 1-7" "$W/out" && ok "check on a bare bench node names the paranoia, the threads per core and the CPUs of three slices" || bad "bare bench check: exit $st $(blines)"
+[ "$(grep -c '^drift: bench: tools: no ' "$W/out")" -eq 3 ] && grep -q '^drift: bench: tools: no perf on the PATH of a job: the perf package of the kernel.s series in EXTRA_PACKAGES' "$W/out" && ok "check names perf, valgrind and strip missing, perf with the package to name" || bad "bench tools: $(grep tools "$W/out")"
+! grep -q '^drift: storage: ' "$W/out" && ok "STORE_KIND=ebs: no array and no job tmp filesystem are checked" || bad "ebs storage: $(grep storage "$W/out")"
+mkdir -p "$RB/usr/bin" "$RB/.state/enabled" "$RB/.state/active"
+printf '#!/bin/sh\n[ "$1" != --version ] || { echo "perf version 6.18.65"; exit 0; }\n[ "$1" = stat ] || exit 1\ncat "%s/perf-stat" >&2\n' "$W" >"$RB/usr/bin/perf"
+printf '#!/bin/sh\necho valgrind-3.19.0\n' >"$RB/usr/bin/valgrind"
+printf '#!/bin/sh\necho "GNU strip (GNU Binutils) 2.41"\n' >"$RB/usr/bin/strip"
+chmod 755 "$RB/usr/bin/perf" "$RB/usr/bin/valgrind" "$RB/usr/bin/strip"
+echo 0 >"$RB/.state/smt-active"
+for u in dnf-makecache.timer slot-docker-prune.timer; do : >"$RB/.state/enabled/$u" && : >"$RB/.state/active/$u"; done
+: >"$RB/.calls"
+run "$RB" apply
+st=$?
+[ $st -eq 0 ] && grep -qx 'changed: bench: kernel.perf_event_paranoid is 1 (sysctl -p /etc/sysctl.d/60-slot-bench.conf)' "$W/out" && [ "$(cat "$RB/etc/sysctl.d/60-slot-bench.conf")" = kernel.perf_event_paranoid=1 ] && ok "apply writes the paranoia file and loads it" || bad "bench apply: exit $st $(blines)"
+grep -qx 'systemctl set-property system.slice AllowedCPUs=0' "$RB/.calls" && grep -qx 'systemctl set-property user.slice AllowedCPUs=0' "$RB/.calls" && grep -qx 'systemctl set-property slot-bench.slice AllowedCPUs=1-7' "$RB/.calls" && ok "apply puts the system and the users on CPU 0 and the jobs' slice on 1-7" || bad "bench cpus: $(grep set-property "$RB/.calls")"
+grep -qx 'Slice=slot-bench.slice' "$RB/etc/systemd/system/slot-node.service" && grep -qx 'AllowedCPUs=1-7' "$RB/etc/systemd/system/slot-bench.slice" && [ "$(cat "$RB/.state/slice/slot-node.service")" = slot-bench.slice ] && ok "slot-node.service runs in slot-bench.slice, whose unit names the CPUs 1-7" || bad "bench slice: $(grep Slice "$RB/etc/systemd/system/slot-node.service") $(cat "$RB/etc/systemd/system/slot-bench.slice")"
+grep -q '^ExecStart=.* --tokens 7 .* --devices bench$' "$RB/etc/systemd/system/slot-node.service" && ok "the pool has one slot per CPU of BENCH_CPUS (7) and the device bench" || bad "bench serve args: $(grep ExecStart= "$RB/etc/systemd/system/slot-node.service")"
+grep -qx 'changed: bench: quiet: dnf-makecache.timer stopped and disabled' "$W/out" && grep -qx 'changed: bench: quiet: slot-docker-prune.timer stopped and disabled' "$W/out" && [ ! -e "$RB/.state/enabled/slot-toolchains-manifest.timer" ] && [ ! -e "$RB/.state/active/slot-toolchains-manifest.timer" ] && [ ! -e "$RB/.state/active/dnf-makecache.timer" ] && ok "apply stops the timers that wake and does not start the toolchain manifest's" || bad "bench quiet: $(grep quiet "$W/out") $(ls "$RB/.state/enabled" "$RB/.state/active" | tr '\n' ' ')"
+grep -qx valgrind "$RB/.state/packages" && grep -qx binutils "$RB/.state/packages" && grep -qx perf6.18 "$RB/.state/packages" && ok "apply installs valgrind, binutils and the perf package of EXTRA_PACKAGES" || bad "bench packages: $(tr '\n' ' ' <"$RB/.state/packages")"
+run "$RB" check
+[ $? -eq 0 ] && grep -q '^0 drift$' "$W/out" && ok "a bench node after one apply: 0 drift" || bad "bench check after apply: $(cat "$W/out")"
+: >"$RB/.calls"
+run "$RB" apply
+! grep -q '^changed: bench' "$W/out" && ! grep -q 'set-property\|disable --now' "$RB/.calls" && ok "a second apply changes nothing of the bench" || bad "second bench apply: $(blines)"
+echo 1 >"$RB/.state/smt-active"
+run "$RB" check
+grep -qx 'drift: bench: smt: two threads share each core (/sys/devices/system/cpu/smt/active is 1)' "$W/out" && ok "check names a node with two threads per core" || bad "smt 1: $(blines)"
+run "$RB" apply
+st=$?
+[ $st -eq 1 ] && grep -qx 'failed: bench: smt: one thread per core is set at the launch, not here: a type without SMT, or THREADS_PER_CORE=1 of launch.sh' "$W/err" && ok "apply cannot change the threads per core: a failed line that names the launch, exit 1" || bad "smt apply: exit $st $(blines)"
+echo 0 >"$RB/.state/smt-active"
+echo system.slice >"$RB/.state/slice/slot-node.service"
+run "$RB" check
+grep -qx 'drift: bench: cpus: slot-node.service runs in system.slice, not slot-bench.slice: it moves at its restart, when no job runs' "$W/out" && ok "check names a slot-node that still runs in the system's slice" || bad "slice drift: $(blines)"
+echo slot-bench.slice >"$RB/.state/slice/slot-node.service"
+echo 2 >"$RB/.state/sysctl/kernel.perf_event_paranoid"
+: >"$RB/.state-sysctl-stays"
+run "$RB" apply
+st=$?
+[ $st -eq 1 ] && grep -qx "failed: bench: kernel.perf_event_paranoid is still '2' after sysctl -p /etc/sysctl.d/60-slot-bench.conf" "$W/err" && ok "a paranoia the load does not change is a failed line" || bad "paranoia stays: exit $st $(blines)"
+rm -f "$RB/.state-sysctl-stays"
+run "$RB" apply
+bconf
+echo 'BENCH_CPUS=1-9' >>"$W/node.conf"
+run "$RB" check
+grep -qx 'drift: bench: cpus: BENCH_CPUS 1-9 names CPU 9, and the node has 8 (0-7)' "$W/out" && ok "check names a BENCH_CPUS beyond the node's CPUs" || bad "cpus beyond: $(blines)"
+bconf
+echo 'BENCH_CPUS=0-7' >>"$W/node.conf"
+run "$RB" check
+grep -qx 'drift: bench: cpus: BENCH_CPUS 0-7 takes every CPU of the node, and the system needs one' "$W/out" && ok "check names a BENCH_CPUS that leaves the system no CPU" || bad "cpus all: $(blines)"
+RB2=$W/rbench2
+mkdir -p "$RB2"
+echo 8 >"$RB2/.state-nproc"
+bconf
+echo 'TOKENS=3' >>"$W/node.conf"
+run "$RB2" apply
+grep -q '^ExecStart=.* --tokens 3 ' "$RB2/etc/systemd/system/slot-node.service" && ok "TOKENS wins over the CPUs of BENCH_CPUS" || bad "bench TOKENS: $(grep ExecStart= "$RB2/etc/systemd/system/slot-node.service")"
+# check --canary: the facts, the tools, and whether perf counts the hardware events.
+bconf
+printf 'AMD EPYC 9R14\nno cpufreq: the clock is the host'"'"'s\n6.18.65-1.amzn2023.x86_64\n' >"$RB/.state/bench-facts"
+printf '1234567,,cycles,812345,100.00,,\n2345678,,instructions,812345,100.00,1.90,insn per cycle\n3456,,cache-misses,812345,100.00,,\n4567,,branch-misses,812345,100.00,,\n' >"$W/perf-stat"
+NODE_TEST=1 NODE_ROOT=$RB sh "$P" check "$W/node.conf" --canary >"$W/out" 2>"$W/err"
+grep -qx "canary: bench: cpu 'AMD EPYC 9R14', 8 CPUs, smt active '0', no cpufreq: the clock is the host's, kernel 6.18.65-1.amzn2023.x86_64" "$W/out" && grep -qx "canary: bench: tools: perf 'perf version 6.18.65', valgrind 'valgrind-3.19.0', strip 'GNU strip (GNU Binutils) 2.41'" "$W/out" && ok "check --canary prints the bench facts and the tools' releases" || bad "bench facts: $(blines)"
+grep -qx 'canary: ok: bench: pmu: perf counts the hardware events of a job (cycles 1234567, instructions 2345678, cache-misses 3456, branch-misses 4567, for true)' "$W/out" && ! grep -q '^drift: bench' "$W/out" && ok "check --canary: perf counts the four hardware events, one ok line" || bad "pmu counted: $(blines)"
+printf '<not supported>,,cycles:u,0,100.00,,\n<not supported>,,instructions:u,0,100.00,,\n<not supported>,,cache-misses:u,0,100.00,,\n<not supported>,,branch-misses:u,0,100.00,,\n' >"$W/perf-stat"
+NODE_TEST=1 NODE_ROOT=$RB sh "$P" check "$W/node.conf" --canary >"$W/out" 2>"$W/err"
+grep -qx 'canary: bench: pmu: no hardware counters for a job (cycles <not supported>, instructions <not supported>, cache-misses <not supported>, branch-misses <not supported>): a timed job reports wall time, peak memory and allocations without them' "$W/out" && ! grep -q '^drift: bench' "$W/out" && ok "check --canary: a node without hardware counters is reported, not drift" || bad "pmu not supported: $(blines)"
+printf 'Error: perf stat failed\n' >"$W/perf-stat"
+NODE_TEST=1 NODE_ROOT=$RB sh "$P" check "$W/node.conf" --canary >"$W/out" 2>"$W/err"
+grep -qx 'drift: bench: canary: pmu: perf stat gave no count for cycles,instructions,cache-misses,branch-misses: Error: perf stat failed' "$W/out" && ok "check --canary: a perf that gives no count is drift" || bad "pmu no answer: $(blines)"
+for k in ROLE DEVICES STORE_KIND BENCH_CPUS PERF_PARANOID; do
+  grep -q "^| \`$k\`" "$here/README.md" || grep -q "^| .*\`$k\`.* |" "$here/README.md" || bad "README has no row for $k"
+done
+grep -q '^## A bench node' "$here/README.md" && ok "README has the section A bench node" || bad "README has no section A bench node"
+conf
+
+# 6zf. launch.sh: the EC2 instance of a node from a values file. plan prints the run-instances
+# command and its SHA-256 and calls nothing; check reads; apply is the one mode that changes AWS,
+# and only with the plan's SHA-256 in the approval file. The `aws` on PATH is a stub: it logs each
+# call and answers from files under $W/l (instances.json, attributes, volumes.json).
+LS=$here/launch.sh
+L=$W/l
+mkdir -p "$L/bin"
+cat >"$L/bin/aws" <<EOF
+#!/bin/sh
+L=$L
+EOF
+cat >>"$L/bin/aws" <<'EOF'
+echo "$*" >>"$L/calls"
+case "$1 $2" in
+  'ec2 describe-instances') cat "$L/instances.json" 2>/dev/null || echo '{"Reservations":[]}' ;;
+  'ec2 describe-volumes') cat "$L/volumes.json" ;;
+  'ec2 describe-instance-attribute')
+    case "$*" in
+      *instanceInitiatedShutdownBehavior*) printf '{"InstanceInitiatedShutdownBehavior":{"Value":"%s"}}\n' "$(cat "$L/shutdown" 2>/dev/null || echo stop)" ;;
+      *disableApiTermination*) printf '{"DisableApiTermination":{"Value":%s}}\n' "$(cat "$L/protection" 2>/dev/null || echo true)" ;;
+    esac
+    ;;
+  'ec2 run-instances')
+    cp "$L/launched.json" "$L/instances.json"
+    echo '{"Instances":[{"InstanceId":"i-0123456789abcdef0"}]}'
+    ;;
+  *)
+    echo "aws stub: no answer for $*" >&2
+    exit 2
+    ;;
+esac
+EOF
+chmod 755 "$L/bin/aws"
+cat >"$W/launch.conf" <<EOF
+REGION=eu-central-1
+INSTANCE_TYPE=m7a.2xlarge
+AMI_ID=ami-0123456789abcdef0
+SUBNET_ID=subnet-0123456789abcdef0
+SECURITY_GROUP_ID=sg-0123456789abcdef0
+INSTANCE_PROFILE=slot-node-bench-1
+CPU_CORES=8
+THREADS_PER_CORE=1
+TENANCY=default
+ROOT_GB=50
+TAG_NAME=slot-bench-1
+TAG_PURPOSE=slot-bench-node
+APPROVAL_FILE=$W/launch-approval
+EOF
+# The instance as run-instances makes it from those values.
+inst() {
+  printf '{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef0","State":{"Name":"running"},"InstanceType":"%s","ImageId":"ami-0123456789abcdef0","SubnetId":"subnet-0123456789abcdef0","SecurityGroups":[{"GroupId":"sg-0123456789abcdef0"}],"Placement":{"Tenancy":"default"},"CpuOptions":{"CoreCount":8,"ThreadsPerCore":%s},"IamInstanceProfile":{"Arn":"arn:aws:iam::111122223333:instance-profile/slot-node-bench-1"},"MetadataOptions":{"HttpTokens":"required","HttpPutResponseHopLimit":1},"BlockDeviceMappings":[{"DeviceName":"/dev/xvda","Ebs":{"VolumeId":"vol-0123456789abcdef0","DeleteOnTermination":true}}],"Tags":[{"Key":"Name","Value":"slot-bench-1"},{"Key":"purpose","Value":"slot-bench-node"}]}]}]}\n' "${1:-m7a.2xlarge}" "${2:-1}"
+}
+inst >"$L/launched.json"
+echo '{"Volumes":[{"Size":50,"VolumeType":"gp3","Encrypted":true}]}' >"$L/volumes.json"
+launch() {
+  : >"$L/calls"
+  PATH=$L/bin:$PATH sh "$LS" "$@" >"$W/out" 2>"$W/err"
+}
+want_plan="aws ec2 run-instances --region eu-central-1 --count 1 --instance-type m7a.2xlarge --image-id ami-0123456789abcdef0 --subnet-id subnet-0123456789abcdef0 --security-group-ids sg-0123456789abcdef0 --placement Tenancy=default --cpu-options CoreCount=8,ThreadsPerCore=1 --iam-instance-profile Name=slot-node-bench-1 --block-device-mappings 'DeviceName=/dev/xvda,Ebs={VolumeSize=50,VolumeType=gp3,Encrypted=true,DeleteOnTermination=true}' --metadata-options HttpEndpoint=enabled,HttpTokens=required,HttpPutResponseHopLimit=1 --instance-initiated-shutdown-behavior stop --disable-api-termination --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=slot-bench-1},{Key=purpose,Value=slot-bench-node}]' 'ResourceType=volume,Tags=[{Key=Name,Value=slot-bench-1},{Key=purpose,Value=slot-bench-node}]'"
+want_sum=$(printf '%s\n' "$want_plan" | sha256sum | cut -d' ' -f1)
+launch plan "$W/launch.conf"
+st=$?
+[ $st -eq 0 ] && [ ! -s "$L/calls" ] && ok "launch.sh plan calls no aws command" || bad "plan: exit $st calls $(cat "$L/calls") $(cat "$W/err")"
+[ "$(sed -n 1p "$W/out")" = "$want_plan" ] && [ "$(sed -n 2p "$W/out")" = "plan sha256 $want_sum" ] && [ "$(wc -l <"$W/out")" -eq 2 ] && ok "plan prints the run-instances command of the values and its SHA-256" || bad "plan: $(cat "$W/out")"
+grep -v '^CPU_CORES=\|^THREADS_PER_CORE=\|^INSTANCE_PROFILE=' "$W/launch.conf" >"$W/launch2.conf"
+launch plan "$W/launch2.conf"
+! grep -q -- '--cpu-options\|--iam-instance-profile' "$W/out" && ok "plan without CPU options and profile names neither" || bad "plan without options: $(cat "$W/out")"
+for bad_l in 'TENANCY=host' 'THREADS_PER_CORE=3' 'CPU_CORES=' 'AMI_ID=ami-$(id)' 'AMI_ID=img-0123' 'SECURITY_GROUP_ID=sg-1 sg-2' 'APPROVAL_FILE=approval' 'SHUTDOWN_BEHAVIOR=hibernate' 'TERMINATION_PROTECTION=yes' 'ROOT_GB=50G' 'TAG_NAME=a;b' 'REGION=' 'COUNT=2' 'ROOT_DEVICE=/dev/../x' 'INSTANCE_TYPE=M7a.2xlarge'; do
+  cp "$W/launch.conf" "$W/launch3.conf"
+  echo "$bad_l" >>"$W/launch3.conf"
+  launch plan "$W/launch3.conf"
+  [ $? -eq 2 ] && [ ! -s "$L/calls" ] && [ -s "$W/err" ] && ok "launch.sh refuses $bad_l" || bad "launch.sh accepts $bad_l: $(cat "$W/out" "$W/err")"
+done
+rm -f "$L/instances.json" "$W/launch-approval"
+launch check "$W/launch.conf"
+st=$?
+[ $st -eq 1 ] && grep -qx 'drift: launch: no instance tagged Name=slot-bench-1 in eu-central-1 (launch.sh apply launches it, with the owner'"'"'s approval)' "$W/out" && ok "check without an instance: one drift line, exit 1" || bad "check without instance: exit $st $(cat "$W/out" "$W/err")"
+grep -q 'run-instances\|start-\|stop-\|terminate-\|modify-\|create-' "$L/calls" && bad "check changes the account: $(cat "$L/calls")" || ok "check only reads"
+launch apply "$W/launch.conf"
+st=$?
+[ $st -eq 3 ] && ! grep -q run-instances "$L/calls" && grep -q "launch: no approval for this plan: $W/launch-approval has no line '$want_sum'" "$W/err" && ok "apply without the approval file launches nothing: exit 3" || bad "apply without approval: exit $st $(cat "$L/calls" "$W/err")"
+echo 0000000000000000000000000000000000000000000000000000000000000000 >"$W/launch-approval"
+launch apply "$W/launch.conf"
+st=$?
+[ $st -eq 3 ] && ! grep -q run-instances "$L/calls" && ok "apply with the SHA-256 of another plan launches nothing: exit 3" || bad "apply with another approval: exit $st $(cat "$L/calls" "$W/err")"
+printf 'approved by the owner for the plan below\n%s\n' "$want_sum" >"$W/launch-approval"
+launch apply "$W/launch.conf"
+st=$?
+[ $st -eq 0 ] && [ "$(grep -c '^ec2 run-instances ' "$L/calls")" -eq 1 ] && grep -qx 'changed: launch: i-0123456789abcdef0 launched (m7a.2xlarge, ami-0123456789abcdef0, tag Name=slot-bench-1, plan sha256 '"$want_sum"')' "$W/out" && grep -qx '0 drift' "$W/out" && ok "apply with the plan's SHA-256 launches one instance and checks it: 0 drift" || bad "apply approved: exit $st $(cat "$W/out" "$W/err" "$L/calls")"
+[ "aws $(grep '^ec2 run-instances ' "$L/calls")" = "$(echo "$want_plan" | tr -d "'") --output json" ] && ok "apply runs the arguments of plan, each one word" || bad "run-instances args: $(grep run-instances "$L/calls")"
+launch apply "$W/launch.conf"
+st=$?
+[ $st -eq 0 ] && ! grep -q run-instances "$L/calls" && grep -qx '0 drift' "$W/out" && ok "a second apply launches nothing" || bad "second apply: exit $st $(cat "$W/out" "$L/calls")"
+inst c6id.4xlarge 2 >"$L/instances.json"
+echo terminate >"$L/shutdown"
+echo false >"$L/protection"
+echo '{"Volumes":[{"Size":30,"VolumeType":"gp3","Encrypted":false}]}' >"$L/volumes.json"
+launch check "$W/launch.conf"
+st=$?
+[ $st -eq 1 ] && grep -qx "drift: launch: i-0123456789abcdef0: the type is 'c6id.4xlarge', want m7a.2xlarge" "$W/out" && grep -qx "drift: launch: i-0123456789abcdef0: the CPU options is '8 cores, 2 per core', want 8 cores, 1 per core" "$W/out" && grep -qx "drift: launch: i-0123456789abcdef0: the shutdown behaviour is 'terminate', want stop" "$W/out" && grep -qx "drift: launch: i-0123456789abcdef0: the termination protection is 'off', want on" "$W/out" && grep -qx "drift: launch: i-0123456789abcdef0: the root volume vol-0123456789abcdef0 is '30 GB gp3, encrypted false', want 50 GB gp3, encrypted true" "$W/out" && grep -qx '5 drift' "$W/out" && ok "check names each difference of the instance" || bad "launch drift: exit $st $(cat "$W/out" "$W/err")"
+launch apply "$W/launch.conf"
+st=$?
+[ $st -eq 1 ] && ! grep -q run-instances "$L/calls" && grep -q '^failed: launch: i-0123456789abcdef0 has the tag Name=slot-bench-1: apply launches no second instance and changes none' "$W/err" && ok "apply with a drifting instance launches and changes nothing: failed line, exit 1" || bad "apply on drift: exit $st $(cat "$W/err" "$L/calls")"
+inst >"$L/instances.json"
+sed 's/"Reservations":\[{/"Reservations":[{"Instances":[{"InstanceId":"i-0fedcba9876543210"}]},{/' "$L/instances.json" >"$L/two.json" && mv "$L/two.json" "$L/instances.json"
+launch apply "$W/launch.conf"
+st=$?
+[ $st -eq 1 ] && ! grep -q run-instances "$L/calls" && grep -q '^drift: launch: more than one instance tagged Name=slot-bench-1' "$W/out" && ok "two instances with the tag: apply launches none" || bad "two instances: exit $st $(cat "$W/out" "$L/calls")"
+grep -q 'APPROVAL_FILE' "$here/README.md" && grep -q 'launch.sh apply' "$here/README.md" && ok "README names launch.sh apply and its approval file" || bad "README lacks launch.sh"
+rm -f "$L/shutdown" "$L/protection"
 
 # 7. Nothing private in the repository's node files: no home of a real user, no cloud ids, no
 # addresses but loopback and the metadata service.

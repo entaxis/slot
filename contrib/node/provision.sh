@@ -218,15 +218,21 @@ ERLANG_BUILD_PACKAGES='gcc gcc-c++ make perl openssl-devel ncurses-devel'
 # installs): a single file, so its strip field is `bin`, and the downloaded file is the binary. Its
 # SHA-256 is the line of jq-linux-amd64 in the release's sha256sum.txt, equal to the digest of the
 # file as downloaded. `jq --version` prints `jq-1.8.2`. The distribution's jq (EXTRA_PACKAGES)
-# stays in /usr/bin, after /usr/local/bin on a job's PATH.
+# stays in /usr/bin, after /usr/local/bin on a job's PATH. zig is the release tarball of Zig for
+# x86_64-linux (a bench node's compiler); its SHA-256 is the `shasum` of that tarball in
+# ziglang.org/download/index.json, equal to the digest of the file as downloaded (2026-12-07). The
+# binary reads its standard library from lib/ beside its real path, so the tree is unpacked whole.
+# zig has no `--version`: `zig version` prints the bare release. xz unpacks the tarball.
 EXTRA_ARCHIVE_PINS='elixir 1.20.4-otp-29 7863c546cda13fecc949e562e326042451dacf8fd8698a36783cb71eeb223b46 https://github.com/elixir-lang/elixir/releases/download/v1.20.4/elixir-otp-29.zip zip bin/elixir bin/elixirc bin/mix bin/iex
 gleam 1.19.0 6083148cb404460810afe35e7878527e58fd2512dd79a76b47d59723815753be https://github.com/gleam-lang/gleam/releases/download/v1.19.0/gleam-v1.19.0-x86_64-unknown-linux-musl.tar.gz 0 gleam
 odin dev-2026-09 167c3e1d7056419dad2e04bb3bd98715b7ff286d4c125f3c5a5ee337c6254283 https://github.com/odin-lang/Odin/releases/download/dev-2026-09/odin-linux-amd64-dev-2026-09.tar.gz 1 odin
 firefox 159.0 54536fcd120af484d4c56272a5a1cf4af57b9c713d1a3b1e775da192dd541fcd https://archive.mozilla.org/pub/firefox/releases/159.0/linux-x86_64/en-US/firefox-159.0.tar.xz 1 firefox
-jq 1.8.2 b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64 bin jq'
+jq 1.8.2 b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64 bin jq
+zig 0.16.0 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00 https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz 1 zig'
 # The packages a tool of EXTRA_TOOLS loads at run time, one line per tool: the name, then the
 # packages, installed with the base packages on a node that names the tool.
-EXTRA_TOOL_PACKAGES='firefox gtk3 alsa-lib libX11-xcb dbus-libs xz'
+EXTRA_TOOL_PACKAGES='firefox gtk3 alsa-lib libX11-xcb dbus-libs xz
+zig xz'
 pins() {
   echo "$TOOL_PINS" | while read -r _ pv _ _ _ pb; do for b in $pb; do echo "$b $pv"; done; done
   echo "$SOURCE_PINS" | while read -r _ pv _ _ _ _ pb; do for b in $pb; do echo "$b $pv"; done; done
@@ -250,6 +256,18 @@ LIBEXEC=/usr/local/libexec
 NO_CREDENTIAL_TOOLS='glab gh'
 # The node's kernel.core_pattern, in a file that sorts after systemd's 50-coredump.conf.
 CORE_SYSCTL=/etc/sysctl.d/60-slot-core.conf
+# ROLE=bench: a node whose jobs are timed. The sysctl file of perf's paranoia; the packages of
+# the tools a timed job measures with besides perf, whose package is named for the kernel's series
+# (EXTRA_PACKAGES); the slice the pool's jobs run in, on the CPUs of BENCH_CPUS; and the timers
+# that would wake on the measured node. The timers of Amazon Linux 2023 among them are the ones
+# such an image enables; one the node does not have is not touched. slot's own two timers are not
+# started on a bench node: the docker prune and the toolchain manifest of the parity check.
+BENCH_SYSCTL=/etc/sysctl.d/60-slot-bench.conf
+BENCH_PACKAGES='valgrind binutils'
+BENCH_SLICE=slot-bench.slice
+BENCH_QUIET='dnf-makecache.timer fstrim.timer logrotate.timer systemd-tmpfiles-clean.timer unbound-anchor.timer sysstat-collect.timer sysstat-summary.timer slot-docker-prune.timer slot-toolchains-manifest.timer'
+BENCH_TOOLS='perf valgrind strip'
+BENCH_EVENTS='cycles instructions cache-misses branch-misses'
 # Where the daemon of the pool answers which CPU limit it holds: the loopback address of `slot
 # serve` when the unit names no --http.
 CPU_LIMIT_URL=http://127.0.0.1:7411/api/cpu-limit
@@ -357,6 +375,14 @@ if [ -z "$WANT_PROFILE" ]; then
     *) WANT_PROFILE=slot-node-$NODE_NAME ;;
   esac
 fi
+# A bench node with BENCH_CPUS has the slice of its jobs as a unit file.
+[ -z "$BENCH_CPUS" ] || UNITS="$UNITS $BENCH_SLICE"
+# A unit that a bench node keeps stopped: one of BENCH_QUIET, on a node with ROLE=bench.
+quiet_unit() {
+  [ "$ROLE" = bench ] || return 1
+  case " $BENCH_QUIET " in *" $1 "*) return 0 ;; esac
+  return 1
+}
 
 ndrift=0
 nchanged=0
@@ -813,6 +839,7 @@ a_start() {
     unit_defs "$1" | grep '^Environment=' >"$S/procenv/$1"
     [ "$1" = slot-node.service ] && "$R$STORE/bin/slot" --version >"$S/running-version/$1" 2>/dev/null
     [ "$1" = slot-node.service ] && mkdir -p "$S/running-target" && q_slot_target "$R$STORE/bin/slot" >"$S/running-target/$1"
+    mkdir -p "$S/slice" && sed -n 's/^Slice=//p' "$R/etc/systemd/system/$1" | head -n 1 >"$S/slice/$1"
     return 0
   else
     systemctl start "$1"
@@ -1028,13 +1055,41 @@ root_name() {
 
 # ---- expected content ----
 
+# The slots of the pool: TOKENS, else one per CPU of BENCH_CPUS, else one per CPU found.
 tokens() {
-  if [ -n "$TOKENS" ]; then echo "$TOKENS"; else q_nproc; fi
+  if [ -n "$TOKENS" ]; then
+    echo "$TOKENS"
+  elif [ -n "$BENCH_CPUS" ]; then
+    conf_cpus "$BENCH_CPUS" | wc -l | tr -d ' '
+  else
+    q_nproc
+  fi
 }
 # --tree-view: a cargo job sees its tree and target directory at one path per repository, so a
-# second tree of a repository is served from the compile cache (docs/design.md § 28).
+# second tree of a repository is served from the compile cache (docs/design.md § 28). --devices:
+# the devices a job may need here (DEVICES); a bench node has `bench`, one unit, so the jobs that
+# need it run one after the other.
 serve_args() {
-  echo "$STORE/bin/slot serve --tokens $(tokens) --min-free-disk $MIN_FREE_DISK --cache-budget $WORKSPACE_BUDGET_GB --cache-idle $WORKSPACE_IDLE --same-path-root $H --tree-view $STORE/view"
+  echo "$STORE/bin/slot serve --tokens $(tokens) --min-free-disk $MIN_FREE_DISK --cache-budget $WORKSPACE_BUDGET_GB --cache-idle $WORKSPACE_IDLE --same-path-root $H --tree-view $STORE/view${DEVICES:+ --devices $DEVICES}"
+}
+# The line that puts slot-node.service into the slice of BENCH_CPUS, with the newline before it;
+# nothing without BENCH_CPUS, so the unit of a build node keeps its bytes.
+bench_slice_line() {
+  [ -z "$BENCH_CPUS" ] || printf '\nSlice=%s' "$BENCH_SLICE"
+}
+# The CPU numbers of the list $1 as a list: ascending ranges (`0`, `1-7`, `0,8-15`).
+cpus_text() {
+  conf_cpus "$1" | awk 'NR == 1 { lo = $1; hi = $1; next }
+    $1 == hi + 1 { hi = $1; next }
+    { out = out (out == "" ? "" : ",") (lo == hi ? lo : lo "-" hi); lo = $1; hi = $1 }
+    END { if (NR) print out (out == "" ? "" : ",") (lo == hi ? lo : lo "-" hi) }'
+}
+# The CPUs of a node of $1 CPUs that BENCH_CPUS leaves to the system, as a list; nothing when it
+# leaves none.
+cpus_rest() {
+  cr_b=" $(conf_cpus "$BENCH_CPUS" | tr '\n' ' ')"
+  cr_l=$(awk -v n="$1" -v b="$cr_b" 'BEGIN { for (c = 0; c < n; c++) if (index(b, " " c " ") == 0) printf "%s%d", (s++ ? "," : ""), c }')
+  [ -z "$cr_l" ] || cpus_text "$cr_l"
 }
 go_env() {
   [ -n "$GO_PRIVATE" ] && printf ' GOPRIVATE=%s GONOSUMDB=%s' "$GO_PRIVATE" "$GO_PRIVATE"
@@ -1077,7 +1132,7 @@ ExecStartPre=-+/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh $LIBEX
 ExecStart=$(serve_args)
 ExecReload=/bin/kill -HUP \$MAINPID
 KillMode=control-group
-OOMPolicy=continue
+OOMPolicy=continue$(bench_slice_line)
 LimitNOFILE=65536
 LimitCORE=0:infinity
 Restart=always
@@ -1218,6 +1273,16 @@ AccuracySec=5
 
 [Install]
 WantedBy=timers.target
+EOF
+      ;;
+    # ROLE=bench with BENCH_CPUS: the slice of slot-node.service, whose jobs run on those CPUs
+    # alone; p_bench sets the other CPUs for system.slice and user.slice.
+    slot-bench.slice)
+      cat <<EOF
+[Unit]
+Description=slot bench jobs on the CPUs $BENCH_CPUS
+[Slice]
+AllowedCPUs=$BENCH_CPUS
 EOF
       ;;
   esac
@@ -1483,9 +1548,13 @@ want_file() {
 
 # ---- parts ----
 
+# The packages of the tools a bench node measures with (BENCH_PACKAGES), on a node with ROLE=bench.
+bench_packages() {
+  [ "$ROLE" != bench ] || echo "$BENCH_PACKAGES"
+}
 p_packages() {
   missing=
-  for p in $BASE_PACKAGES $EXTRA_PACKAGES $(extra_tool_packages) $(clang_packages); do q_pkg "$p" || missing="$missing $p"; done
+  for p in $BASE_PACKAGES $EXTRA_PACKAGES $(extra_tool_packages) $(clang_packages) $(bench_packages); do q_pkg "$p" || missing="$missing $p"; done
   [ -z "$missing" ] && return 0
   drift packages "not installed:$missing"
   fixing || return 0
@@ -1653,7 +1722,11 @@ storage_tmp() {
   }
 }
 
+# STORE_KIND=ebs: a type without instance storage. STORE is a directory of the root volume
+# (p_dirs makes it) and STORE/tmp a directory in it: no array, no job tmp filesystem, nothing to
+# rebuild after a stop and start.
 p_storage() {
+  [ "$STORE_KIND" != ebs ] || return 0
   m=$(q_mount "$STORE")
   case $m in
     *" xfs") ;;
@@ -1835,6 +1908,7 @@ p_units() {
   fi
   if fixing && [ -n "$units_changed" ]; then a_daemon_reload; fi
   for u in $ENABLED; do
+    quiet_unit "$u" && continue
     q_enabled "$u" && continue
     drift "unit:$u" "not enabled"
     if fixing; then a_enable "$u" && changed "unit:$u" "enabled"; fi
@@ -2362,6 +2436,9 @@ archive_fetch() {
       elif [ "$fn" = jq ]; then
         # Like jq: `--version` prints `jq-<version>`.
         printf '#!/bin/sh\necho jq-%s\n' "$fv" >"$fd/tree/$b"
+      elif [ "$fn" = zig ]; then
+        # Like zig: no `--version`; `version` prints the bare release.
+        printf '#!/bin/sh\n[ "$*" = version ] || exit 1\necho %s\n' "$fv" >"$fd/tree/$b"
       elif [ "$fn" = odin ]; then
         # Like odin: no `--version`; `version` prints the release with the commit of the build.
         printf '#!/bin/sh\n[ "$*" = version ] || exit 1\necho "odin version %s-nightly:0000000"\n' "$fv" >"$fd/tree/$b"
@@ -2414,6 +2491,7 @@ archive_version() {
     elixir) as_user "$2" --version | sed -n 's/^Elixir \([^ ]*\) (compiled with Erlang\/OTP \([0-9]*\)).*/\1-otp-\2/p' ;;
     odin) as_user "$2" version | head -n 1 | awk '{ print $NF }' | sed 's/-nightly:.*//' ;;
     jq) as_user "$2" --version | sed 's/^jq-//' ;;
+    zig) as_user "$2" version ;;
     helm) as_user "$2" version --template '{{.Version}}' ;;
     yarn) as_user env YARN_IGNORE_PATH=1 "$2" --version ;;
     firefox) as_user env MOZ_HEADLESS=1 "$2" --version ;;
@@ -3956,6 +4034,7 @@ drain_bound() {
 p_services() {
   started=
   for u in slot-storage.service slot-imds-root-only.service slot-imds-containers.service docker.service slot-docker-prune.timer slot-toolchains-manifest.timer sccache-node.service slot-node.service; do
+    quiet_unit "$u" && continue
     q_active "$u" && continue
     drift "unit:$u" "not active"
     fixing || continue
@@ -4255,6 +4334,234 @@ p_run_limit() {
   fi
 }
 
+# ---- ROLE=bench: a node whose jobs are timed ----
+#
+# What the node can do for a timed job, and what it cannot: one thread per core is a property of
+# the instance's launch (launch.sh), so a node with two threads per core is a failed line, not a
+# change. perf counts a job's CPU events only with kernel.perf_event_paranoid at 1 or under
+# (PERF_PARANOID); whether the hypervisor gives the guest hardware counters at all is read by
+# `check --canary`, and a node without them is reported, not drift. The jobs run on BENCH_CPUS
+# in BENCH_SLICE, the system (system.slice, user.slice) on the other CPUs; the timers of
+# BENCH_QUIET are stopped. The pool's slots are one per CPU of BENCH_CPUS (TOKENS wins), and
+# DEVICES gives the pool the device a timed job needs, one unit, so timed jobs run one at a time.
+#
+# kernel.<name> as the kernel has it. NODE_TEST=1: the file sysctl/<name>, and without it the
+# kernel's default paranoia, 2.
+q_sysctl() {
+  if [ -n "$T" ]; then
+    cat "$S/sysctl/$1" 2>/dev/null || { [ "$1" != kernel.perf_event_paranoid ] || echo 2; }
+  else
+    sysctl -n "$1" 2>/dev/null
+  fi
+}
+# Loads the sysctl file $1. NODE_TEST=1: its lines become the files q_sysctl reads, unless
+# $R/.state-sysctl-stays exists.
+a_sysctl_file() {
+  if [ -n "$T" ]; then
+    calls "sysctl -q -p $1"
+    [ -e "$R/.state-sysctl-stays" ] && return 0
+    mkdir -p "$S/sysctl"
+    while IFS='=' read -r sf_k sf_v; do
+      [ -n "$sf_k" ] && echo "$sf_v" >"$S/sysctl/$sf_k"
+    done <"$R$1"
+  else
+    sysctl -q -p "$1"
+  fi
+}
+# Whether two threads share a core: the kernel's smt/active (0 or 1). NODE_TEST=1: the file
+# smt-active.
+q_smt() {
+  if [ -n "$T" ]; then cat "$S/smt-active" 2>/dev/null; else cat /sys/devices/system/cpu/smt/active 2>/dev/null; fi
+}
+# The CPUs unit $1 may run on (AllowedCPUs; empty: every CPU). NODE_TEST=1: the file
+# allowed-cpus/<unit>.
+q_allowed_cpus() {
+  if [ -n "$T" ]; then
+    cat "$S/allowed-cpus/$1" 2>/dev/null
+  else
+    systemctl show -p AllowedCPUs --value "$1" 2>/dev/null
+  fi
+}
+# Sets AllowedCPUs of unit $1 to the list $2; systemd keeps it in /etc/systemd/system.control.
+# NODE_TEST=1: the file q_allowed_cpus reads, unless $R/.state-set-property-fails exists.
+a_allowed_cpus() {
+  if [ -n "$T" ]; then
+    calls "systemctl set-property $1 AllowedCPUs=$2"
+    [ -e "$R/.state-set-property-fails" ] && return 1
+    mkdir -p "$S/allowed-cpus" && echo "$2" >"$S/allowed-cpus/$1"
+  else
+    systemctl set-property "$1" "AllowedCPUs=$2"
+  fi
+}
+# The slice the running unit $1 is in. NODE_TEST=1: what a_start recorded from its unit file.
+q_unit_slice() {
+  if [ -n "$T" ]; then
+    us_s=$(cat "$S/slice/$1" 2>/dev/null)
+    echo "${us_s:-system.slice}"
+  else
+    systemctl show -p Slice --value "$1" 2>/dev/null
+  fi
+}
+# Stops unit $1 and keeps it from starting: disabled, and masked where disabling leaves it
+# enabled (a static timer).
+a_quiet() {
+  if [ -n "$T" ]; then
+    calls "systemctl disable --now $1"
+    rm -f "$S/enabled/$1" "$S/active/$1"
+  else
+    systemctl disable --now -q "$1" 2>/dev/null
+    if systemctl is-enabled -q "$1" 2>/dev/null; then systemctl mask --now -q "$1" 2>/dev/null; fi
+    ! systemctl is-enabled -q "$1" 2>/dev/null && ! systemctl is-active -q "$1" 2>/dev/null
+  fi
+}
+# The path of tool $1 on the PATH of a job; nothing when there is none. NODE_TEST=1: in the
+# test root's /usr/local/bin or /usr/bin.
+bench_tool() {
+  if [ -n "$T" ]; then
+    for bt_d in /usr/local/bin /usr/bin; do
+      [ -x "$R$bt_d/$1" ] && echo "$R$bt_d/$1" && return 0
+    done
+    return 0
+  fi
+  as_user sh -c 'command -v "$1"' sh "$1" 2>/dev/null
+}
+# The CPU model, the clock control and the kernel, for the facts line. NODE_TEST=1: the file
+# bench-facts holds the three, one per line.
+q_bench_facts() {
+  if [ -n "$T" ]; then
+    cat "$S/bench-facts" 2>/dev/null
+    return 0
+  fi
+  sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -n 1
+  if [ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]; then
+    echo "cpufreq governor $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)"
+  else
+    echo "no cpufreq: the clock is the host's"
+  fi
+  uname -r
+}
+p_bench() {
+  [ "$ROLE" = bench ] || return 0
+  want_file bench "$BENCH_SYSCTL" 644 root:root gen_bench_sysctl
+  bn_p=$(q_sysctl kernel.perf_event_paranoid)
+  if [ "$bn_p" != "$PERF_PARANOID" ]; then
+    drift bench "kernel.perf_event_paranoid is '${bn_p:-unknown}', want $PERF_PARANOID (over 1 perf counts no CPU event of a job)"
+    if fixing && [ -f "$R$BENCH_SYSCTL" ]; then
+      a_sysctl_file "$BENCH_SYSCTL"
+      bn_p=$(q_sysctl kernel.perf_event_paranoid)
+      if [ "$bn_p" = "$PERF_PARANOID" ]; then
+        changed bench "kernel.perf_event_paranoid is $bn_p (sysctl -p $BENCH_SYSCTL)"
+      else
+        failed bench "kernel.perf_event_paranoid is still '${bn_p:-unknown}' after sysctl -p $BENCH_SYSCTL"
+      fi
+    fi
+  fi
+  case $(q_smt) in
+    0) ;;
+    1)
+      drift bench "smt: two threads share each core (/sys/devices/system/cpu/smt/active is 1)"
+      fixing && failed bench "smt: one thread per core is set at the launch, not here: a type without SMT, or THREADS_PER_CORE=1 of launch.sh"
+      ;;
+    *)
+      drift bench "smt: /sys/devices/system/cpu/smt/active cannot be read: one thread per core is not known"
+      fixing && failed bench "smt: /sys/devices/system/cpu/smt/active cannot be read"
+      ;;
+  esac
+  if [ -n "$BENCH_CPUS" ]; then
+    bn_n=$(q_nproc)
+    bn_last=$(conf_cpus "$BENCH_CPUS" | tail -n 1)
+    bn_rest=$(cpus_rest "$bn_n")
+    if [ "$bn_last" -ge "$bn_n" ]; then
+      drift bench "cpus: BENCH_CPUS $BENCH_CPUS names CPU $bn_last, and the node has $bn_n (0-$((bn_n - 1)))"
+      fixing && failed bench "cpus: BENCH_CPUS $BENCH_CPUS names a CPU the node does not have: nothing was set"
+    elif [ -z "$bn_rest" ]; then
+      drift bench "cpus: BENCH_CPUS $BENCH_CPUS takes every CPU of the node, and the system needs one"
+      fixing && failed bench "cpus: BENCH_CPUS $BENCH_CPUS leaves no CPU to the system: nothing was set"
+    else
+      for bn_u in system.slice user.slice "$BENCH_SLICE"; do
+        bn_w=$bn_rest
+        [ "$bn_u" != "$BENCH_SLICE" ] || bn_w=$(cpus_text "$BENCH_CPUS")
+        bn_g=$(q_allowed_cpus "$bn_u" | tr " " ",")
+        [ -z "$bn_g" ] || [ "$(cpus_text "$bn_g" 2>/dev/null)" != "$bn_w" ] || continue
+        drift bench "cpus: $bn_u runs on '${bn_g:-every CPU}', want $bn_w"
+        fixing || continue
+        if a_allowed_cpus "$bn_u" "$bn_w" >/dev/null; then
+          changed bench "cpus: $bn_u runs on $bn_w (systemctl set-property)"
+        else
+          failed bench "cpus: systemctl set-property $bn_u AllowedCPUs=$bn_w"
+        fi
+      done
+      if q_active slot-node.service; then
+        bn_s=$(q_unit_slice slot-node.service)
+        [ "$bn_s" = "$BENCH_SLICE" ] || drift bench "cpus: slot-node.service runs in ${bn_s:-no slice}, not $BENCH_SLICE: it moves at its restart, when no job runs"
+      fi
+    fi
+  fi
+  for bn_u in $BENCH_QUIET; do
+    q_enabled "$bn_u" || q_active "$bn_u" || continue
+    drift bench "quiet: $bn_u is enabled or running: its runs would land beside a timed job"
+    fixing || continue
+    if a_quiet "$bn_u"; then
+      changed bench "quiet: $bn_u stopped and disabled"
+    else
+      failed bench "quiet: systemctl disable --now $bn_u (and mask) left it enabled or running"
+    fi
+  done
+  for bn_t in $BENCH_TOOLS; do
+    [ -z "$(bench_tool "$bn_t")" ] || continue
+    case $bn_t in
+      perf) bn_w="the perf package of the kernel's series in EXTRA_PACKAGES (Amazon Linux 2023: perf6.18 for kernel 6.18, perf for 6.1)" ;;
+      strip) bn_w="the package binutils, which ROLE=bench installs" ;;
+      *) bn_w="the package $bn_t, which ROLE=bench installs" ;;
+    esac
+    drift bench "tools: no $bn_t on the PATH of a job: $bn_w"
+    fixing && failed bench "tools: no $bn_t on the PATH of a job after the packages: $bn_w"
+  done
+}
+gen_bench_sysctl() { echo "kernel.perf_event_paranoid=$PERF_PARANOID"; }
+
+# check --canary on a bench node: one line of facts (CPU model, CPUs, threads per core, clock
+# control, kernel), one with the releases of the tools, and whether perf counts the hardware
+# events of BENCH_EVENTS for a job. Without hardware counters a timed job reports wall time,
+# peak memory and allocations: that line is no drift. A perf that gives no answer is.
+p_bench_canary() {
+  [ "$ROLE" = bench ] && [ -n "$canary" ] && [ "$mode" = check ] || return 0
+  bc_f=$(q_bench_facts)
+  bc_model=$(echo "$bc_f" | sed -n 1p)
+  bc_clock=$(echo "$bc_f" | sed -n 2p)
+  bc_kernel=$(echo "$bc_f" | sed -n 3p)
+  echo "canary: bench: cpu '${bc_model:-unknown}', $(q_nproc) CPUs, smt active '$(q_smt)', ${bc_clock:-clock unknown}, kernel ${bc_kernel:-unknown}"
+  bc_v=
+  for bc_t in $BENCH_TOOLS zig; do
+    bc_p=$(bench_tool "$bc_t")
+    [ -n "$bc_p" ] || continue
+    if [ "$bc_t" = zig ]; then
+      bc_o=$(as_user "$bc_p" version 2>/dev/null </dev/null | head -n 1)
+    else
+      bc_o=$(as_user "$bc_p" --version 2>/dev/null </dev/null | head -n 1)
+    fi
+    bc_v="$bc_v${bc_v:+, }$bc_t '${bc_o:-no version}'"
+  done
+  echo "canary: bench: tools: ${bc_v:-none}"
+  bc_p=$(bench_tool perf)
+  if [ -z "$bc_p" ]; then
+    drift bench "canary: pmu: no perf on the PATH of a job: nothing was counted"
+    return 0
+  fi
+  bc_o=$(as_user "$bc_p" stat -x, -e "$(echo $BENCH_EVENTS | tr ' ' ',')" true 2>&1 >/dev/null </dev/null)
+  bc_c=$(echo "$bc_o" | awk -F, -v ev=" $BENCH_EVENTS " '{ e = $3; sub(/:.*/, "", e) } index(ev, " " e " ") { print e " " $1 }')
+  if [ "$(echo "$bc_c" | grep -c .)" -ne "$(echo $BENCH_EVENTS | wc -w)" ]; then
+    drift bench "canary: pmu: perf stat gave no count for $(echo $BENCH_EVENTS | tr ' ' ','): $(echo "$bc_o" | grep -v '^[[:space:]]*$' | head -n 1)"
+    return 0
+  fi
+  bc_l=$(echo "$bc_c" | tr '\n' ',' | sed 's/,$//; s/,/, /g')
+  if echo "$bc_c" | awk '$2 !~ /^[0-9]+$/ { bad = 1 } END { exit !bad }'; then
+    echo "canary: bench: pmu: no hardware counters for a job ($bc_l): a timed job reports wall time, peak memory and allocations without them"
+  else
+    echo "canary: ok: bench: pmu: perf counts the hardware events of a job ($bc_l, for true)"
+  fi
+}
+
 case $mode in
   check | apply)
     p_packages
@@ -4290,6 +4597,7 @@ case $mode in
     [ -n "$imds_open" ] || p_clang
     [ -n "$imds_open" ] || p_keys
     p_services
+    p_bench
     p_core_load
     p_cpu_limit
     p_run_limit
@@ -4300,6 +4608,7 @@ case $mode in
     p_musl_canary
     p_firefox_canary
     p_drain_canary
+    p_bench_canary
     [ -n "$imds_open" ] || p_source_tools
     if [ "$mode" = check ]; then
       echo "$ndrift drift"

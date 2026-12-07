@@ -49,7 +49,12 @@ version parity report, not an integrity check: it runs as the build user, and a 
 that user can alter what the node reports. Every download `provision.sh` makes is checked against
 a pinned SHA-256 before anything is unpacked or run, and `provision.sh check` names a running unit
 whose definition or slot binary is not the one on disk. Names, keys and paths come from a config
-file outside the repository.
+file outside the repository. A node whose jobs are timed, a bench node, is set up by the same
+script with `ROLE=bench` (perf counters, one thread per core, the jobs on CPUs of their own, the
+timers off, one timed job at a time through the device `bench`), and `launch.sh` makes its
+instance from a values file, launching only a plan its owner approved: the
+[README](https://github.com/beyond10x/slot/blob/main/contrib/node/README.md#a-bench-node) of
+`contrib/node/`.
 
 ## Use it from the workstation
 

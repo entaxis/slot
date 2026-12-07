@@ -2,7 +2,9 @@
 
 Scripts that bring a cloud machine to the state a slot build node needs, and report where a
 running node differs from it. Written for Amazon Linux 2023 on an instance type with NVMe
-instance storage (the `c6id` family); POSIX sh.
+instance storage (the `c6id` family), or on the root volume of a type without it
+(`STORE_KIND=ebs`); POSIX sh. A bench node, whose jobs are timed, is a node of `ROLE=bench`
+(A bench node, below).
 
 A node starts as a bare Amazon Linux 2023 image. `provision.sh apply` makes it complete: nothing
 is copied from the workstation to a node ahead of jobs.
@@ -12,10 +14,11 @@ is copied from the workstation to a node ahead of jobs.
 | `provision.sh` | on the node, as root | storage, packages, build user, units, keys, slot release, rustup and rust toolchains, pinned tools and archives (go, node); `check` and `apply` |
 | `push.sh` | on the workstation, as the build user | `check`: compares the workstation's rust, go and node versions and the pinned tools' releases with the node's; copies nothing |
 | `role.sh` | where the node's owner has the AWS CLI | the node's own IAM role and instance profile, and the instance's metadata options; `plan`, `check` and `apply` |
+| `launch.sh` | where the node's owner has the AWS CLI and jq | the node's EC2 instance from a values file: `plan` prints the `run-instances` command, `check` reads the instance, `apply` launches it only with the owner's approval of that plan |
 | `conf.sh` | sourced by both | reads the config file |
 | `toolchains.sh` | on both sides | one line per rust toolchain, the go and node versions and the version of each C tool of the machine it runs on |
 | `toolchains-refresh.sh` | on the workstation, as a user unit | every 60 s: writes this host's `toolchains.sh` lines and fetches the node's into `~/.local/state/slot` |
-| `test.sh` | in `task check` | tests of `provision.sh`, `push.sh` and `toolchains.sh` under a temporary root |
+| `test.sh` | in `task check` | tests of `provision.sh`, `push.sh` and `toolchains.sh` under a temporary root, and of `role.sh` and `launch.sh` against a stand-in `aws` |
 
 ## The config file
 
@@ -44,12 +47,17 @@ missing required key, an unknown key or a malformed value stops both scripts wit
 | `STORE`, `DISK_MODEL`, `NODE_NAME` | provision | instance store mount (default `/srv/slot`), its disk model, the name in messages and in the node's instance profile (`slot-node-<NODE_NAME>`) |
 | `INSTANCE_PROFILE` | provision | the instance profile jobs may have docker under, when it is not `slot-node-<NODE_NAME>`; `none` for a node outside EC2 |
 | `EXTRA_PACKAGES` | provision | dnf packages besides the base set: JDKs, maven, llvm, database and browser libraries and the like (`node.conf.example`) |
-| `EXTRA_TOOLS` | provision | tools installed from pins only on a node that names them: `erlang`, `elixir` (only beside `erlang`), `gleam`, `odin`, `firefox` (with the packages it loads), `jq` (a pinned release ahead of the package); a name with no pin is refused; empty: none of them is installed or checked. `erlang` is built from source and needs `ncurses-devel` in `EXTRA_PACKAGES` |
+| `EXTRA_TOOLS` | provision | tools installed from pins only on a node that names them: `erlang`, `elixir` (only beside `erlang`), `gleam`, `odin`, `firefox` (with the packages it loads), `jq` (a pinned release ahead of the package), `zig` (a bench node's compiler); a name with no pin is refused; empty: none of them is installed or checked. `erlang` is built from source and needs `ncurses-devel` in `EXTRA_PACKAGES` |
 | `CLANG_VERSION` | provision | the major release of the `clang` on a job's PATH (`20`): the packages `clang<major>` and `clang<major>-libs`, and `clang`, `clang++` and `clang-cpp` in `/usr/local/bin` as links to `/usr/bin/clang-<major>` and the like; digits only; empty: the distribution's `clang` is left alone. Taken out of the config, the links stay as they are |
 | `RUST_TOOLCHAINS` | provision | exact rustup toolchain names, space separated (`1.99.1 stable`); empty: rust is left alone |
 | `RUST_COMPONENTS`, `RUST_TARGETS` | provision | components (default `clippy rustfmt`) and targets (default none): a bare name goes to every toolchain, `<toolchain>:<name>,<name>` to that toolchain only (`1.97:x86_64-unknown-linux-musl`, `1.99.1:rust-src`); a prefix must be a word of `RUST_TOOLCHAINS`; `apply` removes from a toolchain every non-host target, and every clippy, rustfmt, rust-src or llvm-tools component, that no entry names for it (with `RUST_TARGETS` empty, all non-host targets); `check` names each one and compares the lists with the workstation's per toolchain |
 | `NODE_SSH`, `NODE_HOST`, `NODE_RUN_DIR` | push | the ssh command, the node's name for `SLOT_HOST` and a checkout to run the check job from |
 | `PUSH_HOST` | none | read by no script now; accepted so that an older config file still loads |
+| `ROLE` | provision | `build` (the default) or `bench`, a node whose jobs are timed (A bench node, below); `bench` needs `DEVICES` |
+| `DEVICES` | provision | the devices of the node's pool as `slot serve --devices` takes them (`bench`, `gpu=2,bench`): a job that names one with `slot --needs` goes only to a node that has it and holds one unit while it runs; empty: no `--devices`, and the daemon counts the node's GPUs itself. Needs a `SLOT_VERSION` of 0.49.0 or later |
+| `STORE_KIND` | provision | `instance` (the default): `STORE` is an array of the NVMe instance store disks, mounted at boot; `ebs`: `STORE` is a directory of the root volume, for a type without instance storage (no array, no job tmp filesystem, `DISK_MODEL` and `TMP_GB` unused, nothing lost at a stop) |
+| `BENCH_CPUS` | provision | `ROLE=bench` only: the CPUs the pool's jobs run on (`1-7`), in the slice `slot-bench.slice`; `system.slice` and `user.slice` get the other CPUs, at least one; the pool has one slot per CPU of the list unless `TOKENS` names a number; empty: no CPU is set aside |
+| `PERF_PARANOID` | provision | `ROLE=bench` only: `kernel.perf_event_paranoid` of the node, `-1`, `0` or `1` (default `1`; the kernel's 2 refuses a job's CPU counters) |
 
 ## A new node, or a node after a stop and start
 
@@ -182,6 +190,106 @@ a role that reads parameters under one path only, or reads another service, pass
 `--canary` also times an aborted process, reads the load average, compiles one C file with
 `musl-gcc -static` and, with `firefox` in `EXTRA_TOOLS`, starts Firefox headless (What check
 compares, below).
+
+## A bench node
+
+A node whose jobs are timed: runs are compared, so a timed job runs alone, on CPUs the system does
+not use, with nothing else waking on the node. `ROLE=bench` in the config file adds these parts
+(drift lines `bench`):
+
+- `kernel.perf_event_paranoid` is `PERF_PARANOID` (default 1), from
+  `/etc/sysctl.d/60-slot-bench.conf`; at the kernel's 2, perf counts no CPU event of a job. `check`
+  reads the running value, `apply` writes the file and loads it.
+- One thread per core. `check` reads `/sys/devices/system/cpu/smt/active`: `1` is drift, and an
+  `apply` prints a failed line and exits 1, because the launch sets it, not the node: a type
+  without SMT (`m7a`) or `THREADS_PER_CORE=1` of `launch.sh`.
+- `BENCH_CPUS` (`1-7`): `slot-node.service` runs in `slot-bench.slice`, whose unit allows those
+  CPUs, and `apply` sets the other CPUs for `system.slice` and `user.slice` (`systemctl
+  set-property`, kept in `/etc/systemd/system.control`). `check` reads `AllowedCPUs` of the three
+  slices and the slice `slot-node.service` runs in; a node with fewer CPUs than the list names,
+  or a list that leaves the system none, is drift that `apply` does not change. The pool has one
+  slot per CPU of the list, unless `TOKENS` names a number. A slot-node that started in another
+  slice moves at its restart, which waits for an empty pool as every restart does.
+- Timers that wake on the node are stopped and disabled, or masked where disabling leaves them
+  enabled: `dnf-makecache.timer`, `fstrim.timer`, `logrotate.timer`,
+  `systemd-tmpfiles-clean.timer`, `unbound-anchor.timer`, `sysstat-collect.timer`,
+  `sysstat-summary.timer`, and slot's own `slot-docker-prune.timer` and
+  `slot-toolchains-manifest.timer`, which a bench node neither enables nor starts. A timer the
+  node does not have is not touched. The distribution's names are the timers such an image has;
+  they were not read from a running bench node.
+- The tools: `valgrind` and `binutils` (`strip`) are installed; perf is the package of the
+  kernel's series, named in `EXTRA_PACKAGES` (Amazon Linux 2023's repository, read on
+  2026-12-07: `perf` for kernel 6.1, `perf6.12`, `perf6.18`). An exact `name-version-release`
+  there pins a release (`valgrind-3.19.0-1.amzn2023.0.2` was the one valgrind of that
+  repository). `check` names each of `perf`, `valgrind` and `strip` that is not on the PATH of a
+  job. A bench that compiles with zig names `zig` in `EXTRA_TOOLS`.
+- `check --canary` prints two lines of facts, `canary: bench: cpu '<model>', <n> CPUs, smt active
+  '<0|1>', <cpufreq governor, or no cpufreq: the clock is the host's>, kernel <release>` and
+  `canary: bench: tools: perf '…', valgrind '…', strip '…', zig '…'`, and runs `perf stat -x, -e
+  cycles,instructions,cache-misses,branch-misses true` as the build user. Four counts are
+  `canary: ok: bench: pmu: …`; `<not supported>` for any of them is the line `canary: bench: pmu:
+  no hardware counters for a job (…)`, which is no drift: a timed job then reports wall time,
+  peak memory and allocations. A perf that prints no count is drift.
+
+A bench node of a type without instance storage has `STORE_KIND=ebs`. The run-time limit of the
+pool holds for timed jobs too (`RUN_LIMIT`, default `10m`): a longer run names `slot --timeout`,
+up to `RUN_LIMIT_MAX`, or the config raises both.
+
+What is not built: a node that powers itself off when idle, and a poweroff that survives a stop
+and start; a lease is still a logind `ScheduleShutdown` (A change of instance size, step 9).
+
+### One timed job at a time
+
+`DEVICES=bench` gives the node's pool the device `bench`, one unit (`slot serve --devices
+bench`). A timed job names it: `slot --needs bench --tokens 7 <command>`. The workstation's
+daemon hands a job that needs `bench` only to a node that advertises it, and sends `--needs bench`
+on to the node's daemon, where the job holds the one unit while it runs: a second timed job waits
+there with `waiting: device bench: in use by job N`. `--tokens` equal to the node's slots keeps
+every other job of that pool queued while a timed job runs. In the workstation's `cluster.toml`
+the node has `spill = false`, is not `default_node` and names no `repositories`, so the daemon
+hands it no other job. slot has no cap of jobs per node: the device orders the jobs that name it,
+and the slots hold the rest.
+
+### The instance: launch.sh
+
+`launch.sh` makes the node's EC2 instance from a values file, where the node's owner has the AWS
+CLI and jq. It never runs on the node, and only `apply` changes the account.
+
+| command | does |
+|---|---|
+| `launch.sh plan VALUES` | prints the `aws ec2 run-instances` command of the values and `plan sha256 <hex>`, the SHA-256 of that line; calls nothing |
+| `launch.sh check VALUES` | reads the instance tagged `Name=TAG_NAME` that is not terminated: one `drift: launch:` line per difference (type, image, subnet, security group, tenancy, CPU options, instance profile, metadata options, purpose tag, root volume, shutdown behaviour, termination protection), exit 1; no instance, or two, is drift too |
+| `launch.sh apply VALUES` | with no instance of the tag: runs the command of `plan`, only when `APPROVAL_FILE` has a line that is the plan's SHA-256 (else exit 3, nothing called but the read), then checks. With one: launches nothing and changes nothing; drift is a failed line, exit 1 |
+
+The approval file is the owner's yes to one plan: the operator of the node's owner writes the
+SHA-256 that `plan` printed into `APPROVAL_FILE` after the owner approved that plan, and no
+session writes it on its own. A plan that changed in any value has another SHA-256, and `apply`
+refuses it. `apply` starts, stops, changes and ends no instance, and makes no IAM role (`role.sh`
+does, with its own `apply`). Every key is one line `KEY=value`; an unknown key or a value of
+another form stops each mode with exit 2.
+
+| key | meaning |
+|---|---|
+| `REGION` | the region of every call (`eu-central-1`) |
+| `INSTANCE_TYPE`, `AMI_ID` | the type (`m7a.2xlarge`) and the image (`ami-…`) |
+| `SUBNET_ID`, `SECURITY_GROUP_ID` | the subnet and the one security group |
+| `INSTANCE_PROFILE` | the instance profile; empty: none |
+| `CPU_CORES`, `THREADS_PER_CORE` | `--cpu-options`, both or neither (`8` and `1` on a type with SMT); empty: the type's default, not compared |
+| `TENANCY` | `default` (shared, the default) or `dedicated` |
+| `ROOT_DEVICE`, `ROOT_GB`, `ROOT_TYPE` | the root volume: device (default `/dev/xvda`), size in GB, type (`gp3`, the default); always encrypted and deleted with the instance |
+| `SHUTDOWN_BEHAVIOR` | `stop` (the default: a poweroff keeps the instance) or `terminate` |
+| `TERMINATION_PROTECTION` | `on` (the default) or `off` |
+| `TAG_NAME`, `TAG_PURPOSE` | the tags `Name` (how `check` finds the instance) and `purpose`, on the instance and its volume |
+| `APPROVAL_FILE` | the absolute path of the approval file |
+
+The metadata service always wants a token and answers over one hop (`HttpTokens=required`, hop
+limit 1), as `role.sh` sets it. The values file and the node's config file of a bench node live
+beside the bench that uses them, outside this repository.
+
+A new bench node: `launch.sh plan`, the owner's approval and the file; `launch.sh apply` and
+`check` with 0 drift; `provision.sh bundle CONF apply` through the root channel, and `check CONF
+--canary` with 0 drift and its `pmu` line; then `slot nodes add <name> --spill false` with the
+deadline and the price, and no repositories.
 
 ## Synced workspaces
 
@@ -691,9 +799,9 @@ carries the workstation's `~/.sdkman/candidates/java/current` should not name it
 a node's `java` is `/usr/bin/java`, and its JDKs are under `/usr/lib/jvm`.
 
 `EXTRA_TOOLS` names tools that only some consumers need, space separated: `erlang`, `elixir`,
-`gleam`, `odin`, `firefox` and `jq` (a consumer's tasks call `gleam`, `elixir`, `mix`, `erl` and
-`odin` by name, its browser tests start `firefox`, and Amazon Linux 2023 packages none of them; a
-consumer pins `jq` at a release the package is not). A node whose config has no `EXTRA_TOOLS` gets none of
+`gleam`, `odin`, `firefox`, `jq` and `zig` (a consumer's tasks call `gleam`, `elixir`, `mix`, `erl`,
+`odin` and `zig` by name, its browser tests start `firefox`, and Amazon Linux 2023 packages none of
+them; a consumer pins `jq` at a release the package is not). A node whose config has no `EXTRA_TOOLS` gets none of
 them and nothing of them is checked; a tool taken out of the key stays as it is. A name without a
 pin is refused, and so is `elixir` without `erlang`. Each tool is pinned in `provision.sh` by
 version and SHA-256, the download is checked before anything of it is unpacked, and each binary
@@ -743,10 +851,16 @@ is a link in `/usr/local/bin`, which is on the PATH of every job:
   A job's PATH has `/usr/local/bin` ahead of `/usr/bin`, so the pin wins over the package `jq`
   of `EXTRA_PACKAGES`. A consumer that pins another release needs that release's line here: the
   pin is in `provision.sh`, the config names the tool.
+- `zig`: Zig 0.16.0, the release tarball `zig-x86_64-linux-0.16.0.tar.xz` of ziglang.org (the
+  SHA-256 is its `shasum` in `ziglang.org/download/index.json`, `70e49664…3d00`, equal to the
+  digest of the file as downloaded on 2026-12-07), unpacked whole into `/usr/local/zig-0.16.0`:
+  the binary reads its standard library from `lib/` beside its real path. `xz` unpacks it and is
+  installed with it. zig has no `--version`: its check reads `0.16.0` from `zig version`, and
+  `toolchains.sh` prints `tool zig 0.16.0` from the same command.
 
-`elixir`, `gleam`, `odin`, `firefox` and `jq` are archive pins like go and node
+`elixir`, `gleam`, `odin`, `firefox`, `jq` and `zig` are archive pins like go and node
 (`EXTRA_ARCHIVE_PINS`, drift lines `archive:elixir`, `archive:gleam`, `archive:odin`,
-`archive:firefox`, `archive:jq`). `toolchains.sh` prints one `tool` line for each of the other
+`archive:firefox`, `archive:jq`, `archive:zig`). `toolchains.sh` prints one `tool` line for each of the other
 four on a machine that has it (firefox's line is above; jq has none): `tool erlang 29.0.6` (the OTP release, which `erl`
 reads from its `releases/<major>/OTP_VERSION`), `tool elixir 1.20.4-otp-29`, `tool gleam 1.19.0`
 and `tool odin dev-2026-09-nightly:a2fb372`, so `push.sh check` names a release that differs

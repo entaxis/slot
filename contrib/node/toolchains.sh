@@ -11,8 +11,9 @@
 #   tool sdc-aep-<version> <16 hex digits of the SHA-256 of ~/.cache/sdc/aep/<version>/…/aep>
 #   tool groovy-all-<version> <16 hex digits of the SHA-256 of
 #        ~/.sdkman/candidates/groovy/<version>/embeddable/groovy-all-<version>.jar>
-#   tool <erlang|elixir|gleam|odin> <version>: the OTP release (29.0.6), `<release>-otp-<the OTP
-#        major it was compiled with>`, the release, and the last word of `odin version`
+#   tool <erlang|elixir|gleam|odin|zig> <version>: the OTP release (29.0.6), `<release>-otp-<the OTP
+#        major it was compiled with>`, the release, the last word of `odin version`, and what
+#        `zig version` prints
 #   c <tool> <first line of its --version>, or `c <tool> missing`
 # Run with prefix "" on the workstation and on the node: each prints what its own machine has.
 # push.sh check compares the rust, go, node and tool lines; the C tools are for reading.
@@ -139,7 +140,8 @@ done
 #           precompiled archive. It runs `erl` from the caller's PATH; without one: `missing`.
 #   gleam   the last word of `gleam --version`.
 #   odin    the last word of `odin version` (`dev-2026-09-nightly:a2fb372`: release and commit).
-for n in erl elixir gleam odin; do
+#   zig     `zig version` (`0.16.0`): zig has no `--version`.
+for n in erl elixir gleam odin zig; do
   pb=$([ -n "$P" ] || command -v "$n" 2>/dev/null)
   case $pb in /* | "") ;; *) pb=$(pwd)/$pb ;; esac
   for b in "$pb" "$P/usr/local/bin/$n" "$P/usr/bin/$n" "$HOME/.local/bin/$n"; do
@@ -148,6 +150,7 @@ for n in erl elixir gleam odin; do
       erl) bv=$(cd / && "$b" -noshell -eval '{ok,V}=file:read_file(filename:join([code:root_dir(),"releases",erlang:system_info(otp_release),"OTP_VERSION"])), io:put_chars(V), halt().' 2>/dev/null </dev/null | head -n 1) ;;
       elixir) bv=$(cd / && "$b" --version 2>/dev/null </dev/null | sed -n 's/^Elixir \([^ ]*\) (compiled with Erlang\/OTP \([0-9]*\)).*/\1-otp-\2/p' | head -n 1) ;;
       odin) bv=$(cd / && "$b" version 2>/dev/null </dev/null | head -n 1 | awk '{ print $NF }') ;;
+      zig) bv=$(cd / && "$b" version 2>/dev/null </dev/null | head -n 1) ;;
       *) bv=$(cd / && "$b" --version 2>/dev/null </dev/null | head -n 1 | awk '{ print $NF }') ;;
     esac
     [ "$n" != erl ] || n=erlang
