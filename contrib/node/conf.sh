@@ -11,7 +11,7 @@ GO_PRIVATE TOKENS MIN_FREE_DISK WORKSPACE_BUDGET_GB WORKSPACE_IDLE SCCACHE_GB TM
 NODE_SSH PUSH_HOST NODE_HOST NODE_RUN_DIR RUST_TOOLCHAINS RUST_COMPONENTS RUST_TARGETS
 EXTRA_TOOLS
 INSTANCE_PROFILE CPU_LIMIT CPU_PRESSURE DRAIN_MAX RUN_LIMIT RUN_LIMIT_MAX GO_ROOT
-SLOT_TARGET CLANG_VERSION'
+SLOT_TARGET CLANG_VERSION ROLE DEVICES STORE_KIND BENCH_CPUS PERF_PARANOID IDLE_POWEROFF MAX_UP'
 
 conf_fail() {
   echo "node config: $*" >&2
@@ -41,6 +41,19 @@ conf_seconds() {
     h) cs_n=$((cs_n * 3600)) ;;
   esac
   echo "$cs_n"
+}
+
+# The CPU numbers of the CPU list $1 (`1-7`, `0,2-3`), one per line in ascending order. Nothing
+# printed and status 1: no such list (a range that runs backwards, a CPU named twice, a number
+# of more than 4 digits).
+conf_cpus() {
+  case $1 in '' | *[!0-9,-]* | ,* | *, | *,,* | -* | *- | *--* | *,-* | *-,*) return 1 ;; esac
+  echo "$1" | tr ',' '\n' | awk -F- '
+    NF > 2 || length($1) > 4 || length($NF) > 4 { bad = 1; exit }
+    { lo = $1 + 0; hi = $NF + 0; if (hi < lo || lo <= last) { bad = 1; exit }
+      for (c = lo; c <= hi; c++) out = out c "\n"; last = hi }
+    BEGIN { last = -1 }
+    END { if (bad) exit 1; printf "%s", out }'
 }
 
 conf_read() {
@@ -116,6 +129,13 @@ conf_read() {
   GO_ROOT=${CONF_GO_ROOT:-}
   SLOT_TARGET=${CONF_SLOT_TARGET:-x86_64-unknown-linux-gnu}
   CLANG_VERSION=${CONF_CLANG_VERSION:-}
+  ROLE=${CONF_ROLE:-build}
+  DEVICES=${CONF_DEVICES:-}
+  STORE_KIND=${CONF_STORE_KIND:-instance}
+  BENCH_CPUS=${CONF_BENCH_CPUS:-}
+  PERF_PARANOID=${CONF_PERF_PARANOID:-1}
+  IDLE_POWEROFF=${CONF_IDLE_POWEROFF:-}
+  MAX_UP=${CONF_MAX_UP:-}
   conf_check_forms "$cf"
 }
 
@@ -300,6 +320,76 @@ conf_check_forms() {
       return 2
       ;;
   esac
+  # ROLE: build (the default) or bench, a node that runs one timed job at a time (README, A bench
+  # node). STORE_KIND: instance (an array of NVMe instance store disks, the default) or ebs (a
+  # directory on the root volume, for a type without instance storage).
+  case $ROLE in
+    build | bench) ;;
+    *)
+      conf_fail "$1: ROLE must be build or bench, not '$ROLE'"
+      return 2
+      ;;
+  esac
+  case $STORE_KIND in
+    instance | ebs) ;;
+    *)
+      conf_fail "$1: STORE_KIND must be instance or ebs, not '$STORE_KIND'"
+      return 2
+      ;;
+  esac
+  # DEVICES: what `slot serve --devices` takes, names of lower-case letters, digits, - and _, each
+  # with =<units> or without (one unit), separated by commas.
+  for cc_d in $(echo "$DEVICES" | tr ',' ' '); do
+    case ${cc_d%%=*} in '' | *[!a-z0-9_-]*) cc_d=\* ;; esac
+    case $cc_d in *=*) case ${cc_d#*=} in '' | *[!0-9]*) cc_d=\* ;; esac ;; esac
+    [ "$cc_d" != \* ] || {
+      conf_fail "$1: DEVICES must be devices as slot serve --devices takes them (bench, or gpu=2,bench), not '$DEVICES'"
+      return 2
+    }
+  done
+  case $DEVICES in ,* | *, | *,,* | *' '*)
+    conf_fail "$1: DEVICES must be devices as slot serve --devices takes them (bench, or gpu=2,bench), not '$DEVICES'"
+    return 2
+    ;;
+  esac
+  case $PERF_PARANOID in
+    1) ;;
+    *)
+      conf_fail "$1: PERF_PARANOID must be 1 (kernel.perf_event_paranoid: 2, the kernel's default, refuses CPU counters to a job, and 0 or -1 open the kernel's and every CPU's events to every user), not '$PERF_PARANOID'"
+      return 2
+      ;;
+  esac
+  if [ -n "$BENCH_CPUS" ]; then
+    conf_cpus "$BENCH_CPUS" >/dev/null || {
+      conf_fail "$1: BENCH_CPUS must be a CPU list such as 1-7 or 2,4-7 (ascending ranges of CPU numbers), not '$BENCH_CPUS'"
+      return 2
+    }
+  fi
+  # IDLE_POWEROFF: the node powers off after that long without a job of its pool, from 5m;
+  # MAX_UP: it powers off that long after each boot, from 1h. A duration or off (empty: off).
+  if [ -n "$IDLE_POWEROFF" ] && [ "$IDLE_POWEROFF" != off ]; then
+    cc_s=$(conf_seconds "$IDLE_POWEROFF") && [ "$cc_s" -ge 300 ] || {
+      conf_fail "$1: IDLE_POWEROFF must be a duration of at least 5m (seconds, or a number with s, m or h), or off, not '$IDLE_POWEROFF'"
+      return 2
+    }
+  fi
+  if [ -n "$MAX_UP" ] && [ "$MAX_UP" != off ]; then
+    cc_s=$(conf_seconds "$MAX_UP") && [ "$cc_s" -ge 3600 ] || {
+      conf_fail "$1: MAX_UP must be a duration of at least 1h (seconds, or a number with s, m or h), or off, not '$MAX_UP'"
+      return 2
+    }
+  fi
+  if [ "$ROLE" = bench ]; then
+    [ -n "$DEVICES" ] || {
+      conf_fail "$1: ROLE=bench needs DEVICES (bench): the device is the queue that runs the timed jobs one at a time"
+      return 2
+    }
+  else
+    [ -z "$BENCH_CPUS" ] || {
+      conf_fail "$1: BENCH_CPUS is a key of ROLE=bench, and ROLE is '$ROLE'"
+      return 2
+    }
+  fi
   # EXTRA_TOOLS: names of tools that provision.sh has a pin for; provision.sh, which knows the
   # pins, refuses a name it has none for.
   case $EXTRA_TOOLS in *[!a-z0-9\ -]*)

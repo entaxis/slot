@@ -2,6 +2,54 @@
 
 ## Unreleased
 
+- After review: `launch.sh` refuses a plan whose SHA-256 is not 64 hex digits (an empty one
+  matched any blank line of the approval file), takes a required `ACCOUNT_ID` that `check` and
+  `apply` compare with the caller's identity and that the plan's SHA-256 covers, passes the
+  plan's client token to `run-instances` so two applies launch one instance, reports an instance
+  not yet listed after its launch as a note, and refuses `SHUTDOWN_BEHAVIOR=terminate` unless
+  `NODE_CONF` shows no `IDLE_POWEROFF` or `MAX_UP`. A node that goes back from `ROLE=bench` to
+  `build` gets every CPU for its slices, loses the bench files and gets its stopped timers back.
+  `PERF_PARANOID` takes 1 only. A `path:` line of the allow list asks git without the caller's
+  `GIT_*` variables, admits a worktree only when its git directory's `gitdir` names it back, and
+  admits nothing when any configuration git reads there names a remote.
+- `IDLE_POWEROFF` and `MAX_UP` in a node's config: the node powers itself off after that long
+  without a job of its pool, and that long after each boot. Both are timers of the node
+  (`slot-idle-poweroff.timer`, which runs `provision.sh idle` every minute, and
+  `slot-max-up.timer`), so they hold after a stop and start; a daemon that gives no answer
+  counts as busy, and on a node already up longer than `MAX_UP` the cap starts at the next boot
+  instead of at once. Taken out of the config, `apply` removes the timer.
+- Fixed on the first bench node: with `STORE_KIND=ebs`, `check` named every bind as drift and
+  each `apply` bound it again, because the mount table names a bind's root with its path on the
+  root volume (`/srv/slot/state`), not within an instance store (`/state`). The node's CPUs are
+  the kernel's online CPUs, not those of the provisioning run's affinity: once `system.slice`
+  was on CPU 0, `check` counted 1 CPU of 8 and `apply` set a CPU limit of 1.0. A bench node no
+  longer installs the home pins (ess releases, Playwright browsers, runbook's aep, groovy) or
+  builds aep, which it does not need and could not build.
+- The allow list of remote mode (`remote-allow-origins`) takes a repository that has no remote
+  by its path: a line `path:/abs/repo` names the checkout at that path and each linked worktree
+  of it, compared after links are resolved. It admits only a checkout git answers for that has no
+  remote in its own configuration; one with a remote is judged by its remotes alone, a folder
+  without git stays here, and the deny lists still apply. Before, such a repository could reach
+  no node at all. A job reads the tree's commit from `SLOT_GIT_HEAD` and `SLOT_GIT_DIRTY`.
+- A bench node: a node whose jobs are timed, `ROLE=bench` in its config file
+  (`contrib/node/README.md`, A bench node). `provision.sh` sets `kernel.perf_event_paranoid` to
+  `PERF_PARANOID` (default 1), requires one thread per core (`smt/active` 0; a failed line
+  otherwise, since the launch sets it), runs the pool's jobs on `BENCH_CPUS` in
+  `slot-bench.slice` and the system and users on the other CPUs, stops the timers that would wake
+  beside a timed job (and does not start its own docker prune and toolchain manifest timers),
+  installs valgrind and binutils, and names perf, valgrind or strip missing from a job's PATH.
+  `check --canary` prints the CPU model, threads per core, clock control and kernel, the tools'
+  releases, and whether perf counts cycles, instructions, cache misses and branch misses for a
+  job; a node without hardware counters is reported, not drift. `DEVICES` passes `--devices` to
+  the node's `slot serve`: with `DEVICES=bench` the timed jobs (`slot --needs bench`) run one at a
+  time. `STORE_KIND=ebs` keeps `STORE` on the root volume of a type without instance storage.
+- `contrib/node/launch.sh`: the EC2 instance of a node from a values file. `plan` prints the
+  `aws ec2 run-instances` command and its SHA-256 and calls nothing; `check` reads the instance
+  with the tag and names each difference; `apply` is the one mode that changes AWS, launches
+  only when no instance has the tag, and only when the approval file the values name holds the
+  plan's SHA-256, which the node owner's operator writes after the owner approved that plan.
+- A node with `zig` in `EXTRA_TOOLS` installs Zig 0.16.0 from its release tarball (SHA-256 of
+  ziglang.org's download index), with `xz`; `toolchains.sh` prints `tool zig <release>`.
 - A build node's default rust toolchain is an exact release, `RUST_STABLE` in
   `contrib/node/provision.sh` (1.100.1), when its config names `stable`. The default was
   `stable`, which a node installs at the release of the day it installs it, so nodes could run

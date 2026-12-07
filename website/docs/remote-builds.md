@@ -49,7 +49,12 @@ version parity report, not an integrity check: it runs as the build user, and a 
 that user can alter what the node reports. Every download `provision.sh` makes is checked against
 a pinned SHA-256 before anything is unpacked or run, and `provision.sh check` names a running unit
 whose definition or slot binary is not the one on disk. Names, keys and paths come from a config
-file outside the repository.
+file outside the repository. A node whose jobs are timed, a bench node, is set up by the same
+script with `ROLE=bench` (perf counters, one thread per core, the jobs on CPUs of their own, the
+timers off, one timed job at a time through the device `bench`), and `launch.sh` makes its
+instance from a values file, launching only a plan its owner approved: the
+[README](https://github.com/beyond10x/slot/blob/main/contrib/node/README.md#a-bench-node) of
+`contrib/node/`.
 
 ## Use it from the workstation
 
@@ -360,6 +365,24 @@ hands to a node, and every other root of the job's workspace ([Workspace roots](
 a root that is refused keeps the whole job here (`never sync: no allowed remote (root
 /srv/u/specs)`). An empty file allows nothing. A file that cannot be read keeps every job here.
 Without the file nothing changes.
+
+A repository that has no remote at all is allowed by its path, on a line of its own:
+
+```text
+path:/srv/u/bench-tool
+```
+
+The line names the checkout at that path (its top is the path and its git directory is
+`<path>/.git`) and each linked worktree of it (its git directory is an entry of
+`<path>/.git/worktrees/` whose `gitdir` file names the worktree's own `.git`), compared after
+links are resolved; git is asked without the caller's `GIT_DIR` and the like, so a folder whose
+`.git` file, or whose caller, points into the repository is neither. It allows only a checkout
+that has no remote in any configuration git reads there (its own, an included file, a
+worktree's, the user's and the system's): a repository with a remote is judged by its remotes
+alone, and a folder without git stays here. The deny lists still apply. A `path:` line
+without an absolute path allows nothing. The tree reaches the node as any other does; a job that
+needs its commit reads it from [`SLOT_GIT_HEAD` and `SLOT_GIT_DIRTY`](#git-state-of-the-job), set
+on the caller's machine.
 
 ### Remove a tree from a node
 
