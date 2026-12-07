@@ -18,8 +18,17 @@
 //! every tree `.slot.toml` declares; a refused tree runs here with
 //! `local_reason` `never sync: no allowed remote (<tree>)`. Without the
 //! file nothing changes. A file that cannot be read keeps every job here.
+//!
+//! A repository that has no remote at all is allowed by its path: a line
+//! `path:/abs/repo` names the checkout at that path, and each linked
+//! worktree of it (its git common directory is `/abs/repo/.git`). Both are
+//! compared after links are resolved. Such a line allows only a checkout
+//! git answers for and that has no remote in its own configuration: one
+//! with a remote is judged by its remotes alone. The deny lists still
+//! apply. A `path:` line that is not an absolute path allows nothing.
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use crate::git_deps;
 use crate::never_sync::REASON_PREFIX;
@@ -41,25 +50,61 @@ pub fn path_from(cluster: Option<&Path>) -> Result<PathBuf, String> {
     crate::never_sync::file_from(cluster, "allow_origins_file", default_path)
 }
 
-/// The parsed list: patterns, in lower case.
+/// The parsed list: patterns, in lower case, and the repositories of
+/// `path:` lines.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct List {
     patterns: Vec<String>,
+    paths: Vec<PathBuf>,
+}
+
+/// The path of a `path:` line (`path:`, any case, white space around the
+/// `:`); `None` for another line.
+fn path_entry(line: &str) -> Option<&str> {
+    let (key, rest) = git_deps::uncommented(line).split_once(':')?;
+    key.trim().eq_ignore_ascii_case("path").then(|| rest.trim())
 }
 
 impl List {
     /// Parses the file's text: each line that is not empty or a comment is
-    /// a pattern, with an `origin:` before it taken off.
+    /// a pattern, with an `origin:` before it taken off, or a `path:` line,
+    /// whose path keeps its case. A `path:` line without an absolute path
+    /// is dropped: it allows nothing.
     pub fn parse(text: &str) -> Self {
-        let patterns = text
-            .lines()
-            .filter_map(|line| {
-                let p =
-                    git_deps::origin_pattern(line).unwrap_or_else(|| git_deps::uncommented(line));
-                (!p.is_empty()).then(|| p.to_lowercase())
-            })
-            .collect();
-        Self { patterns }
+        let mut list = Self::default();
+        for line in text.lines() {
+            if let Some(p) = path_entry(line) {
+                if p.starts_with('/') {
+                    list.paths.push(crate::never_sync::lexical(Path::new(p)));
+                }
+                continue;
+            }
+            let p = git_deps::origin_pattern(line).unwrap_or_else(|| git_deps::uncommented(line));
+            if !p.is_empty() {
+                list.patterns.push(p.to_lowercase());
+            }
+        }
+        list
+    }
+
+    /// Whether a `path:` line names the checkout at `tree`: the checkout at
+    /// that path, or a linked worktree of it (git's common directory is
+    /// `<path>/.git`), each compared after links are resolved. A folder git
+    /// does not answer for is none.
+    pub fn names_tree(&self, tree: &Path) -> bool {
+        if self.paths.is_empty() {
+            return false;
+        }
+        let Some(common) = common_dir(tree) else {
+            return false;
+        };
+        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let tree = real(tree);
+        let common = real(&common);
+        self.paths.iter().any(|p| {
+            let p = real(p);
+            tree == p || common == p.join(".git")
+        })
     }
 
     /// The list at `path`; `None` when there is no file.
@@ -99,10 +144,30 @@ pub fn check_with(
         return Some(NO_ALLOWED_REMOTE.into());
     };
     let urls = git_deps::local_remote_urls(tree);
-    if !urls.iter().any(|u| list.allows(u)) {
+    let by_path = urls.is_empty() && list.names_tree(tree);
+    if !by_path && !urls.iter().any(|u| list.allows(u)) {
         return Some(NO_ALLOWED_REMOTE.into());
     }
     git_deps::remote_denied(tree, deny, lk)
+}
+
+/// git's common directory of the checkout at `dir`, absolute; `None` where
+/// git does not answer (no checkout).
+fn common_dir(dir: &Path) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .env("LC_ALL", "C")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then(|| PathBuf::from(s))
 }
 
 /// [`check_with`] against the lists this machine configures: `None` when
@@ -226,6 +291,100 @@ mod tests {
         let folder = root.join("folder");
         std::fs::create_dir(&folder).unwrap();
         assert_eq!(check_with(&list, Some(&folder), &none, &lk), reason);
+    }
+
+    #[test]
+    fn a_path_line_names_a_repository_and_keeps_its_case() {
+        let list = List::parse(
+            "*git.example.org[:/]team/*\npath:/srv/Work/zig # bench\n  PATH : /srv/b/./c/\npath:rel/x\npath:\n",
+        );
+        assert_eq!(list.patterns, ["*git.example.org[:/]team/*"]);
+        assert_eq!(
+            list.paths,
+            [PathBuf::from("/srv/Work/zig"), PathBuf::from("/srv/b/c")]
+        );
+        assert!(!list.allows("path:/srv/Work/zig"), "a path is no pattern");
+    }
+
+    fn commit(dir: &Path) {
+        git(
+            dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.org",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_path_line_allows_a_repository_without_a_remote_and_its_worktrees_only() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let none = git_deps::DenyLists::default();
+        let lk = lookup();
+        let reason = Some(NO_ALLOWED_REMOTE.to_string());
+        let local = checkout(&root, "local", &[]);
+        commit(&local);
+        git(
+            &local,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                root.join("wt").to_str().unwrap(),
+            ],
+        );
+        let other = checkout(&root, "other", &[]);
+        let remote = checkout(&root, "remote", &["https://elsewhere.example/x/y.git"]);
+        std::os::unix::fs::symlink(&local, root.join("alias")).unwrap();
+        let folder = root.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let list = List::parse(&format!(
+            "path:{}\npath:{}\npath:{}\n",
+            local.display(),
+            remote.display(),
+            folder.display()
+        ));
+        assert_eq!(check_with(&list, Some(&local), &none, &lk), None);
+        assert_eq!(
+            check_with(&list, Some(&root.join("wt")), &none, &lk),
+            None,
+            "a linked worktree of the named repository"
+        );
+        assert_eq!(check_with(&list, Some(&other), &none, &lk), reason);
+        assert_eq!(
+            check_with(&list, Some(&remote), &none, &lk),
+            reason,
+            "a repository with a remote is judged by its remotes"
+        );
+        assert_eq!(
+            check_with(&list, Some(&folder), &none, &lk),
+            reason,
+            "a folder git does not answer for"
+        );
+        let by_alias = List::parse(&format!("path:{}\n", root.join("alias").display()));
+        assert_eq!(
+            check_with(&by_alias, Some(&local), &none, &lk),
+            None,
+            "the path is compared after links are resolved"
+        );
+        assert_eq!(
+            check_with(
+                &List::parse("path:relative/local\n"),
+                Some(&local),
+                &none,
+                &lk
+            ),
+            reason
+        );
     }
 
     #[test]

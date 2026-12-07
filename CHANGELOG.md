@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The allow list of remote mode (`remote-allow-origins`) takes a repository that has no remote
+  by its path: a line `path:/abs/repo` names the checkout at that path and each linked worktree
+  of it, compared after links are resolved. It admits only a checkout git answers for that has no
+  remote in its own configuration; one with a remote is judged by its remotes alone, a folder
+  without git stays here, and the deny lists still apply. Before, such a repository could reach
+  no node at all. A job reads the tree's commit from `SLOT_GIT_HEAD` and `SLOT_GIT_DIRTY`.
 - A bench node: a node whose jobs are timed, `ROLE=bench` in its config file
   (`contrib/node/README.md`, A bench node). `provision.sh` sets `kernel.perf_event_paranoid` to
   `PERF_PARANOID` (default 1), requires one thread per core (`smt/active` 0; a failed line

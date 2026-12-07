@@ -366,6 +366,20 @@ a root that is refused keeps the whole job here (`never sync: no allowed remote 
 /srv/u/specs)`). An empty file allows nothing. A file that cannot be read keeps every job here.
 Without the file nothing changes.
 
+A repository that has no remote at all is allowed by its path, on a line of its own:
+
+```text
+path:/srv/u/bench-tool
+```
+
+The line names the checkout at that path and each linked worktree of it (git's common directory
+is `<path>/.git`), compared after links are resolved. It allows only a checkout git answers for
+and that has no remote in its own configuration: a repository with a remote is judged by its
+remotes alone, and a folder without git stays here. The deny lists still apply. A `path:` line
+without an absolute path allows nothing. The tree reaches the node as any other does; a job that
+needs its commit reads it from [`SLOT_GIT_HEAD` and `SLOT_GIT_DIRTY`](#git-state-of-the-job), set
+on the caller's machine.
+
 ### Remove a tree from a node
 
 A tree that reached a node by mistake is removed there with one command:
