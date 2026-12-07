@@ -618,8 +618,22 @@ q_imds() {
       ip6tables -w -C OUTPUT -d fd00:ec2::254/128 -j SLOT-IMDS 2>/dev/null
   fi
 }
+# The CPUs of the machine: the kernel's online CPUs, not those the calling process may use. A
+# provisioning run of a bench node runs in system.slice, which apply restricts to the CPUs
+# BENCH_CPUS leaves over, and `nproc` counts only the CPUs of its own affinity. NODE_TEST=1: the
+# file .state-cpu-online (the form of /sys/devices/system/cpu/online), else .state-nproc, else 2.
 q_nproc() {
-  if [ -n "$T" ]; then cat "$R/.state-nproc" 2>/dev/null || echo 2; else nproc; fi
+  if [ -n "$T" ]; then
+    if [ -e "$R/.state-cpu-online" ]; then
+      conf_cpus "$(cat "$R/.state-cpu-online")" | wc -l | tr -d ' '
+    else
+      cat "$R/.state-nproc" 2>/dev/null || echo 2
+    fi
+  elif qn_o=$(cat /sys/devices/system/cpu/online 2>/dev/null) && qn_n=$(conf_cpus "$qn_o" | wc -l) && [ "$qn_n" -gt 0 ]; then
+    echo "$qn_n" | tr -d ' '
+  else
+    getconf _NPROCESSORS_ONLN 2>/dev/null || nproc --all
+  fi
 }
 q_owner() { stat -c %U "$R$1" 2>/dev/null; }
 # kernel.core_pattern as the kernel has it. NODE_TEST=1: the file core-pattern, and without it
@@ -1789,13 +1803,18 @@ bind_pairs() {
   echo "/state .local/state"
   for m in $MIRROR_DIRS; do echo "/home/$m $m"; done
 }
+# The root a bind of STORE$1 shows in the mount table (findmnt FSROOT): $1 within the instance
+# store's own filesystem, or STORE$1 within the root volume's (STORE_KIND=ebs).
+bind_root() {
+  if [ "$STORE_KIND" = ebs ]; then echo "$STORE$1"; else echo "$1"; fi
+}
 p_binds() {
   bt=$(mktemp) || return 1
   bind_pairs | while read -r src dst; do
     t=$H/$dst
     got=$(q_mount "$t")
     case $got in
-      "$src "*) ;;
+      "$(bind_root "$src") "*) ;;
       *)
         echo "$t ${got:-not mounted}"
         ;;
@@ -1808,7 +1827,7 @@ p_binds() {
     if fixing; then
       bind_pairs | while read -r src dst; do
         t=$H/$dst
-        case $(q_mount "$t") in "$src "*) continue ;; esac
+        case $(q_mount "$t") in "$(bind_root "$src") "*) continue ;; esac
         if ! no_link "$STORE$src" || ! no_link "$t"; then
           echo "failed: binds: $STORE$src or $t has a symbolic link in it; not mounted" >&2
           continue
@@ -1816,7 +1835,7 @@ p_binds() {
         [ -d "$R$STORE$src" ] || as_user mkdir -p "$R$STORE$src"
         [ -d "$R$t" ] || as_user mkdir -p "$R$t"
         if [ -n "$T" ]; then
-          st_add mounts "$src xfs $t"
+          st_add mounts "$(bind_root "$src") xfs $t"
         else
           mount --bind "$STORE$src" "$t" || {
             echo "failed: binds: mount --bind $STORE$src $t" >&2
@@ -4589,8 +4608,8 @@ case $mode in
     [ -z "$T" ] || [ -z "${NODE_TEST_DASH_PIN:-}" ] || DASH_PIN=$NODE_TEST_DASH_PIN
     p_dash
     [ -z "$T" ] || [ -z "${NODE_TEST_HOME_PINS:-}" ] || HOME_PINS=$NODE_TEST_HOME_PINS
-    [ -n "$imds_open" ] || p_home_pins
-    [ -n "$imds_open" ] || p_groovy_current
+    [ -n "$imds_open" ] || [ "$ROLE" = bench ] || p_home_pins
+    [ -n "$imds_open" ] || [ "$ROLE" = bench ] || p_groovy_current
     [ -z "$T" ] || [ -z "${NODE_TEST_ERLANG_PIN:-}" ] || ERLANG_PIN=$NODE_TEST_ERLANG_PIN
     [ -z "$T" ] || [ -z "${NODE_TEST_EXTRA_ARCHIVE_PINS:-}" ] || EXTRA_ARCHIVE_PINS=$NODE_TEST_EXTRA_ARCHIVE_PINS
     [ -n "$imds_open" ] || p_extra_tools
@@ -4609,7 +4628,7 @@ case $mode in
     p_firefox_canary
     p_drain_canary
     p_bench_canary
-    [ -n "$imds_open" ] || p_source_tools
+    [ -n "$imds_open" ] || [ "$ROLE" = bench ] || p_source_tools
     if [ "$mode" = check ]; then
       echo "$ndrift drift"
       [ "$ndrift" -eq 0 ] || exit 1

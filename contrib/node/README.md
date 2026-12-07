@@ -231,12 +231,21 @@ not use, with nothing else waking on the node. `ROLE=bench` in the config file a
   no hardware counters for a job (…)`, which is no drift: a timed job then reports wall time,
   peak memory and allocations. A perf that prints no count is drift.
 
-A bench node of a type without instance storage has `STORE_KIND=ebs`. The run-time limit of the
-pool holds for timed jobs too (`RUN_LIMIT`, default `10m`): a longer run names `slot --timeout`,
-up to `RUN_LIMIT_MAX`, or the config raises both.
+A bench node of a type without instance storage has `STORE_KIND=ebs`: the binds of the mirror
+directories then come from `STORE` on the root volume, and the mount table names their root
+with that path (`/srv/slot/state`, where an instance store names `/state`); `check` compares
+that. The run-time limit of the pool holds for timed jobs too (`RUN_LIMIT`, default `10m`): a
+longer run names `slot --timeout`, up to `RUN_LIMIT_MAX`, or the config raises both.
 
-What is not built: a node that powers itself off when idle, and a poweroff that survives a stop
-and start; a lease is still a logind `ScheduleShutdown` (A change of instance size, step 9).
+The node's CPUs are always the kernel's online CPUs (`/sys/devices/system/cpu/online`), not the
+CPUs the provisioning run may use: once `system.slice` is on the CPUs `BENCH_CPUS` leaves over,
+a run there (Systems Manager's agent runs there) sees only those, and `nproc` counts them. The
+slots, the default CPU limit and the CPU checks all use the online count.
+
+A bench node installs none of `HOME_PINS` (the ess releases by path, `@types/node`, the
+Playwright browsers, runbook's aep, groovy) and does not build aep from `SOURCE_PINS`: a timed
+job needs none of them, and their builds need toolchains a bench node does not have. The tools
+of `TOOL_PINS` (sccache among them) are installed as on a build node.
 
 ### One timed job at a time
 

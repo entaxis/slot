@@ -4746,6 +4746,64 @@ st=$?
 grep -q 'APPROVAL_FILE' "$here/README.md" && grep -q 'launch.sh apply' "$here/README.md" && ok "README names launch.sh apply and its approval file" || bad "README lacks launch.sh"
 rm -f "$L/shutdown" "$L/protection"
 
+# 6zg. What the first bench node showed: the binds of a store on the root volume, the CPUs of a
+# node whose provisioning runs in a slice restricted to CPU 0, and the pins a bench node does not
+# need.
+# A bind of STORE/state shows in the mount table with the root of its source: /state within an
+# instance store of its own, /srv/slot/state within the root volume (STORE_KIND=ebs).
+RE=$W/rebs
+mkdir -p "$RE/.state"
+bconf
+printf '/srv/slot/state xfs /var/lib/builder/.local/state\n/srv/slot/home/.local/state/worktree xfs /var/lib/builder/.local/state/worktree\n/srv/slot/home/.cache xfs /var/lib/builder/.cache\n/srv/slot/home/work xfs /var/lib/builder/work\n' >"$RE/.state/mounts"
+run "$RE" check
+! grep -q '^drift: binds' "$W/out" && ok "STORE_KIND=ebs: binds whose root is STORE/<dir> on the root volume are no drift" || bad "ebs binds: $(grep binds "$W/out")"
+printf '/state xfs /var/lib/builder/.local/state\n' >"$RE/.state/mounts"
+run "$RE" check
+grep -qx 'drift: binds: /var/lib/builder/.local/state is /state xfs (want /srv/slot/state)' "$W/out" && ok "STORE_KIND=ebs: a bind with an instance store's root is drift" || bad "ebs wrong bind: $(grep binds "$W/out")"
+RE2=$W/rebs2
+mkdir -p "$RE2"
+bconf
+run "$RE2" apply
+grep -qx '/srv/slot/state xfs /var/lib/builder/.local/state' "$RE2/.state/mounts" && ok "STORE_KIND=ebs: apply binds STORE/state, which the mount table names with its path on the root volume" || bad "ebs bind apply: $(cat "$RE2/.state/mounts")"
+run "$RE2" apply
+! grep -q '^changed: binds' "$W/out" && [ "$(grep -c ' /var/lib/builder/.local/state$' "$RE2/.state/mounts")" -eq 1 ] && ok "STORE_KIND=ebs: a second apply binds nothing again" || bad "ebs second apply: $(grep binds "$W/out") $(grep -c ' /var/lib/builder/.local/state$' "$RE2/.state/mounts")"
+conf
+run "$RE2" check
+grep -q '^drift: binds: /var/lib/builder/.local/state is /srv/slot/state xfs (want /srv/slot/state)' "$W/out" && ok "STORE_KIND=instance: a bind with the root volume's root is drift" || bad "instance bind: $(grep binds "$W/out")"
+# The node's CPUs are the kernel's online CPUs (/sys/devices/system/cpu/online), not the CPUs the
+# provisioning run may use: after apply puts system.slice on CPU 0, a run there sees one CPU.
+grep -A12 '^q_nproc() {' "$P" | grep -q '/sys/devices/system/cpu/online' && ! grep -A12 '^q_nproc() {' "$P" | grep -q 'else nproc' && ok "q_nproc reads the online CPUs of the machine, not the affinity of its process" || bad "q_nproc: $(grep -A12 '^q_nproc() {' "$P")"
+RC=$W/rcpus
+mkdir -p "$RC/usr/bin" "$RC/.state"
+echo 0-7 >"$RC/.state-cpu-online"
+for t in perf valgrind strip; do cp "$RB/usr/bin/$t" "$RC/usr/bin/$t"; done
+echo 0 >"$RC/.state/smt-active"
+bconf
+: >"$RC/.calls"
+run "$RC" apply
+st=$?
+[ $st -eq 0 ] && grep -q '^ExecStart=.* --tokens 7 ' "$RC/etc/systemd/system/slot-node.service" && grep -qx 'slot cpu-limit 6.4 --pressure 20' "$RC/.calls" && ok "a node of the online CPUs 0-7: 7 slots and a CPU limit of 6.4" || bad "online CPUs: exit $st $(grep ExecStart= "$RC/etc/systemd/system/slot-node.service") $(grep cpu-limit "$RC/.calls")"
+run "$RC" check
+[ $? -eq 0 ] && ! grep -q 'names CPU' "$W/out" && ok "after apply restricted system.slice, check still counts 8 CPUs: 0 drift" || bad "cpus after apply: $(cat "$W/out")"
+echo 0-3,5 >"$RC/.state-cpu-online"
+conf
+run "$RC" apply
+grep -q '^ExecStart=.* --tokens 5 ' "$RC/etc/systemd/system/slot-node.service" && ok "online CPUs 0-3,5 are 5 CPUs" || bad "0-3,5: $(grep ExecStart= "$RC/etc/systemd/system/slot-node.service")"
+# A bench node installs none of the home pins (ess releases by path, @types/node, the Playwright
+# browsers, runbook's aep, groovy) and does not build aep: a timed job needs none of them.
+RH=$W/rhome
+mkdir -p "$RH/usr/bin"
+for t in perf valgrind strip; do cp "$RB/usr/bin/$t" "$RH/usr/bin/$t"; done
+mkdir -p "$RH/.state" && echo 0 >"$RH/.state/smt-active"
+echo 8 >"$RH/.state-nproc"
+bconf
+: >"$RH/.calls"
+run "$RH" apply
+st=$?
+[ $st -eq 0 ] && ! grep -q '^changed: home\|^changed: tool:aep\|home:\|tool:aep' "$W/out" "$W/err" && ! grep -q 'chrome-headless-shell\|groovy-binary\|ess-0.97.4\|undici-types' "$RH/.calls" && [ ! -e "$RH/var/lib/builder/.cache/ms-playwright" ] && ok "ROLE=bench: no home pin and no aep build" || bad "bench home pins: exit $st $(grep 'home\|aep' "$W/out" "$W/err" "$RH/.calls" | head -5)"
+run "$RH" check
+[ $? -eq 0 ] && ok "ROLE=bench without home pins: 0 drift" || bad "bench home check: $(cat "$W/out")"
+
 # 7. Nothing private in the repository's node files: no home of a real user, no cloud ids, no
 # addresses but loopback and the metadata service.
 leaks=$(grep -nE '/home/[a-z]|\b(i|vol|subnet|sg|vpc|ami)-0?[0-9a-f]{8,}\b|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,}|\b[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b' \

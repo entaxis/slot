@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Fixed on the first bench node: with `STORE_KIND=ebs`, `check` named every bind as drift and
+  each `apply` bound it again, because the mount table names a bind's root with its path on the
+  root volume (`/srv/slot/state`), not within an instance store (`/state`). The node's CPUs are
+  the kernel's online CPUs, not those of the provisioning run's affinity: once `system.slice`
+  was on CPU 0, `check` counted 1 CPU of 8 and `apply` set a CPU limit of 1.0. A bench node no
+  longer installs the home pins (ess releases, Playwright browsers, runbook's aep, groovy) or
+  builds aep, which it does not need and could not build.
 - The allow list of remote mode (`remote-allow-origins`) takes a repository that has no remote
   by its path: a line `path:/abs/repo` names the checkout at that path and each linked worktree
   of it, compared after links are resolved. It admits only a checkout git answers for that has no
