@@ -242,12 +242,24 @@ it lacks: `check` names each one (`rust:<name>: component rustfmt missing`) and 
 `rustup component add` or `rustup target add` for those only. A failed download is a `failed:`
 line and exit status 1.
 
-The default toolchain is `stable` when `RUST_TOOLCHAINS` has it, as on the workstation: without
-it rustup makes the first toolchain it installs the default (1.85.0), and a job that names none
-(`cargo` with no `+<toolchain>` and no `rust-toolchain.toml`) ran that one. `check` reads
-`default_toolchain` in `STORE/rustup/settings.toml` and names a difference
-(`rust:default: the default toolchain is '…', want stable-x86_64-unknown-linux-gnu`); `apply` runs
-`rustup default stable` (a first run on a node reads the rustup output for what it did).
+When `RUST_TOOLCHAINS` has `stable`, the default toolchain is one exact release,
+`RUST_STABLE` in `provision.sh` (1.100.1): a job that names no toolchain (`cargo` with no
+`+<toolchain>` and no `rust-toolchain.toml`) runs it. It is the release a consumer's committed order of the
+toolchain's symbols is made with (2026-12-07); that consumer's test fails under any other rustc.
+`stable` on a node is the release of the day it was installed, so two nodes, or one node before
+and after a new install, could run different releases, and rustup refuses a toolchain of its own
+named `stable`, so the default is the release by its number.
+`apply` installs `RUST_STABLE` like a name of `RUST_TOOLCHAINS` (minimal profile, the components
+and targets, those of `stable:` entries when `RUST_TOOLCHAINS` does not name the release itself)
+and runs `rustup default <RUST_STABLE>`. `check` reads the first line of its `rustc --version`
+(`drift: rust:1.100.1: rustc says '…', want rustc 1.100.1`; `apply` then sets no default and
+prints a `failed:` line) and `default_toolchain` in `STORE/rustup/settings.toml`
+(`rust:default: the default toolchain is '…', want 1.100.1-x86_64-unknown-linux-gnu`). Without
+`stable` in `RUST_TOOLCHAINS` the default is left to rustup, which makes the first toolchain it
+installs the default (1.85.0). A job that names `+stable` or `channel = "stable"` still runs the
+node's `stable`; `push.sh check` names it when its commit differs from the workstation's.
+A consumer that regenerates its symbol order under another release needs a new `RUST_STABLE`
+and a bundle with it.
 
 The metadata service is closed first: `apply` starts `slot-imds-root-only.service` and reads the
 firewall back before it installs a key, rustup, a pinned tool or anything else the build user
@@ -486,6 +498,12 @@ calls `yarn`). yarn 1 runs the script that `yarn-path` of a `.yarnrc` names and 
 script's version, so `check` and `toolchains.sh` read `yarn --version` with `YARN_IGNORE_PATH=1`:
 the release that is installed answers. `toolchains.sh` prints one `tool <name> <version>` line
 for each tool it finds (the list is below), and `push.sh check` compares those lines both ways.
+`codespec` 0.14.0 is an archive of the same kind, the release the workstation runs: the release
+asset `codespec-0.14.0-x86_64-unknown-linux-gnu.tar.gz` of `github.com/beyond10x/codespec`, its
+SHA-256 `5bbb303f…9dea6`, unpacked whole into `/usr/local/codespec-0.14.0`, with `codespec` and
+each of its 19 adapters (`codespec-<read|write|run>-<lang>`) linked into `/usr/local/bin`, as the
+workstation links them into its `~/.local/bin`: a consumer passes the directory of
+`command -v codespec-write-go` as the adapter directory. `check` reads `codespec --version`.
 `zstd` and `python3` are base packages. An older directory of a former pin stays until someone
 removes it. Other releases are not installed: a consumer fetches its own (`GOTOOLCHAIN=auto`).
 The pins: go 1.27.1 and node v22.23.3 (the `tar.gz`, not the `tar.xz`).

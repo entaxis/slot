@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- A build node's default rust toolchain is an exact release, `RUST_STABLE` in
+  `contrib/node/provision.sh` (1.100.1), when its config names `stable`. The default was
+  `stable`, which a node installs at the release of the day it installs it, so nodes could run
+  different releases. A consumer's test that keeps the order of the toolchain's symbols passes
+  only under the release that order was made with, 1.100.1 on 2026-12-07. `apply` installs the
+  release with the minimal profile and the configured components and targets, and makes it the
+  default; `check` reads its `rustc --version` and the default of the rustup home, and a rustc
+  of another release is drift that `apply` does not make the default.
+- A build node installs codespec 0.14.0 from its release archive (`ARCHIVE_PINS`, SHA-256
+  checked), unpacked whole into `/usr/local/codespec-0.14.0` with `codespec` and its 19 adapters
+  linked into `/usr/local/bin`, as the workstation links them. A copy installed on a node by
+  hand was in no pin.
+
 ## 0.56.1 — 2026-12-06
 
 - A tree's sync without `SLOT_SYNC_IGNORED` (or with `0`) leaves out what git ignores by git's
