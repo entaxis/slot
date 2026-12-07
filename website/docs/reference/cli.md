@@ -391,7 +391,7 @@ slot nodes add [OPTIONS] --ssh <SSH> <NAME>
 - `--slot-path`: Path of `slot` on the node; `slot` when absent
 - `--deadline`: End of the node's lease, RFC 3339
 - `--price-per-hour-cents`: Price per hour, cents
-- `--spill`: `false`: the daemon never hands a queued local job to the node
+- `--spill`: `false`: the daemon never hands the node a queued local job that needs no device; a job that needs a device the node advertises still goes to it
 - `--repository`: A repository whose jobs go to the node; repeat for more
 - `--default`: Make the node `default_node`: the node of every repository no entry lists (default `false`)
 - `--cluster-file`: The host configuration file (env `SLOT_CLUSTER_FILE`)

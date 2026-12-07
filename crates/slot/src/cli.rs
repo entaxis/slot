@@ -1099,7 +1099,9 @@ pub struct NodeAddArgs {
     /// Price per hour, cents.
     #[arg(long)]
     pub price_per_hour_cents: Option<u32>,
-    /// `false`: the daemon never hands a queued local job to the node.
+    /// `false`: the daemon never hands the node a queued local job that
+    /// needs no device; a job that needs a device the node advertises
+    /// still goes to it.
     #[arg(long, value_name = "true|false")]
     pub spill: Option<bool>,
     /// A repository whose jobs go to the node; repeat for more.

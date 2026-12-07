@@ -67,8 +67,9 @@ pub struct RemoteNodeTable {
     /// The node's machine type.
     #[serde(default)]
     pub machine_type: Option<String>,
-    /// Whether the daemon hands queued local jobs to the node; `true`
-    /// when absent.
+    /// Whether the daemon hands queued local jobs that need no device to
+    /// the node; `true` when absent. A job that needs a device the node
+    /// advertises goes to it either way.
     #[serde(default)]
     pub spill: Option<bool>,
     /// Repositories whose jobs go to the node (`slot nodes route`), by the
