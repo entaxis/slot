@@ -372,10 +372,14 @@ A repository that has no remote at all is allowed by its path, on a line of its 
 path:/srv/u/bench-tool
 ```
 
-The line names the checkout at that path and each linked worktree of it (git's common directory
-is `<path>/.git`), compared after links are resolved. It allows only a checkout git answers for
-and that has no remote in its own configuration: a repository with a remote is judged by its
-remotes alone, and a folder without git stays here. The deny lists still apply. A `path:` line
+The line names the checkout at that path (its top is the path and its git directory is
+`<path>/.git`) and each linked worktree of it (its git directory is an entry of
+`<path>/.git/worktrees/` whose `gitdir` file names the worktree's own `.git`), compared after
+links are resolved; git is asked without the caller's `GIT_DIR` and the like, so a folder whose
+`.git` file, or whose caller, points into the repository is neither. It allows only a checkout
+that has no remote in any configuration git reads there (its own, an included file, a
+worktree's, the user's and the system's): a repository with a remote is judged by its remotes
+alone, and a folder without git stays here. The deny lists still apply. A `path:` line
 without an absolute path allows nothing. The tree reaches the node as any other does; a job that
 needs its commit reads it from [`SLOT_GIT_HEAD` and `SLOT_GIT_DIRTY`](#git-state-of-the-job), set
 on the caller's machine.

@@ -91,19 +91,36 @@ impl List {
     /// that path, or a linked worktree of it (git's common directory is
     /// `<path>/.git`), each compared after links are resolved. A folder git
     /// does not answer for is none.
+    ///
+    /// The checkout is the one git finds at `tree` with no `GIT_*` variable
+    /// of the caller ([`git`]): its top and its git directory. It is the
+    /// named repository when its top is the path and its git directory is
+    /// `<path>/.git` itself; a linked worktree of it when its git directory
+    /// is `<path>/.git/worktrees/<name>` and that entry's `gitdir` file
+    /// names `<top>/.git`. A folder whose `.git` file points into the
+    /// repository from elsewhere is neither.
     pub fn names_tree(&self, tree: &Path) -> bool {
         if self.paths.is_empty() {
             return false;
         }
-        let Some(common) = common_dir(tree) else {
+        let (Some(top), Some(dir)) = (
+            git(tree, &["rev-parse", "--show-toplevel"]),
+            git(tree, &["rev-parse", "--absolute-git-dir"]),
+        ) else {
             return false;
         };
         let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-        let tree = real(tree);
-        let common = real(&common);
+        let top = real(Path::new(&top));
+        let dir = real(Path::new(&dir));
         self.paths.iter().any(|p| {
             let p = real(p);
-            tree == p || common == p.join(".git")
+            let main = p.join(".git");
+            if dir == main {
+                return top == p;
+            }
+            dir.parent() == Some(main.join("worktrees").as_path())
+                && std::fs::read_to_string(dir.join("gitdir"))
+                    .is_ok_and(|g| real(Path::new(g.trim())) == real(&top.join(".git")))
         })
     }
 
@@ -144,30 +161,67 @@ pub fn check_with(
         return Some(NO_ALLOWED_REMOTE.into());
     };
     let urls = git_deps::local_remote_urls(tree);
-    let by_path = urls.is_empty() && list.names_tree(tree);
+    let by_path = urls.is_empty() && list.names_tree(tree) && !has_any_remote(tree);
     if !by_path && !urls.iter().any(|u| list.allows(u)) {
         return Some(NO_ALLOWED_REMOTE.into());
     }
     git_deps::remote_denied(tree, deny, lk)
 }
 
-/// git's common directory of the checkout at `dir`, absolute; `None` where
-/// git does not answer (no checkout).
-fn common_dir(dir: &Path) -> Option<PathBuf> {
-    let out = Command::new("git")
-        .env("LC_ALL", "C")
-        .arg("-C")
+/// The variables that steer git to another repository or another config
+/// than the one at the directory it is given; none of the caller's reach
+/// the git calls of a `path:` decision.
+const GIT_STEERING: [&str; 9] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_NAMESPACE",
+];
+
+/// `git -C <dir> <args>` without [`GIT_STEERING`] and without the caller's
+/// `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`.
+fn git_command(dir: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new("git");
+    c.env("LC_ALL", "C");
+    for k in GIT_STEERING {
+        c.env_remove(k);
+    }
+    for (k, _) in std::env::vars_os() {
+        let k = k.to_string_lossy();
+        if k.starts_with("GIT_CONFIG_KEY_") || k.starts_with("GIT_CONFIG_VALUE_") {
+            c.env_remove(k.as_ref());
+        }
+    }
+    c.arg("-C")
         .arg(dir)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .args(args)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stderr(Stdio::null());
+    c
+}
+
+/// The trimmed output of [`git_command`]; `None` where git fails or prints
+/// nothing.
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = git_command(dir, args).output().ok()?;
     if !out.status.success() {
         return None;
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty()).then(|| PathBuf::from(s))
+    (!s.is_empty()).then_some(s)
+}
+
+/// Whether any configuration git reads at `dir` names a remote: the
+/// repository's own, a file it includes, a worktree's `config.worktree`,
+/// and the user's and the system's. A `path:` line admits only a
+/// repository that has none.
+fn has_any_remote(dir: &Path) -> bool {
+    git(dir, &["config", "--get-regexp", r"^remote\..*\.url$"]).is_some()
 }
 
 /// [`check_with`] against the lists this machine configures: `None` when
@@ -384,6 +438,99 @@ mod tests {
                 &lk
             ),
             reason
+        );
+    }
+
+    #[test]
+    fn a_path_line_does_not_admit_a_folder_whose_git_file_points_into_the_repository() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let none = git_deps::DenyLists::default();
+        let lk = lookup();
+        let reason = Some(NO_ALLOWED_REMOTE.to_string());
+        let local = checkout(&root, "local", &[]);
+        commit(&local);
+        git(
+            &local,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                root.join("wt").to_str().unwrap(),
+            ],
+        );
+        let list = List::parse(&format!("path:{}\n", local.display()));
+        let fake = root.join("fake");
+        std::fs::create_dir(&fake).unwrap();
+        std::fs::write(
+            fake.join(".git"),
+            format!("gitdir: {}\n", local.join(".git").display()),
+        )
+        .unwrap();
+        assert_eq!(
+            check_with(&list, Some(&fake), &none, &lk),
+            reason,
+            "a .git file naming the repository's git directory"
+        );
+        let fake_wt = root.join("fake-wt");
+        std::fs::create_dir(&fake_wt).unwrap();
+        std::fs::write(
+            fake_wt.join(".git"),
+            format!("gitdir: {}\n", local.join(".git/worktrees/wt").display()),
+        )
+        .unwrap();
+        assert_eq!(
+            check_with(&list, Some(&fake_wt), &none, &lk),
+            reason,
+            "a .git file naming a worktree entry that names another tree"
+        );
+        assert_eq!(check_with(&list, Some(&root.join("wt")), &none, &lk), None);
+    }
+
+    #[test]
+    fn the_git_calls_of_a_path_line_drop_the_callers_git_variables() {
+        let c = git_command(Path::new("/"), &["rev-parse"]);
+        let removed: Vec<String> = c
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for k in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_CONFIG_PARAMETERS",
+        ] {
+            assert!(
+                removed.iter().any(|r| r == k),
+                "{k} reaches git: {removed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_line_does_not_admit_a_repository_whose_included_config_names_a_remote() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let none = git_deps::DenyLists::default();
+        let lk = lookup();
+        let inc = checkout(&root, "inc", &[]);
+        let extra = root.join("extra.config");
+        std::fs::write(
+            &extra,
+            "[remote \"o\"]\n\turl = https://elsewhere.example/x/y.git\n",
+        )
+        .unwrap();
+        git(&inc, &["config", "include.path", extra.to_str().unwrap()]);
+        assert!(
+            git_deps::local_remote_urls(&inc).is_empty(),
+            "the remote is not in the repository's own file"
+        );
+        let list = List::parse(&format!("path:{}\n", inc.display()));
+        assert_eq!(
+            check_with(&list, Some(&inc), &none, &lk),
+            Some(NO_ALLOWED_REMOTE.to_string())
         );
     }
 
