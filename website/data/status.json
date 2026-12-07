@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
-  "asOf": "2026-12-06",
-  "source": "CHANGELOG.md 0.1.0 to 0.56.1 and docs/design.md sections 10 to 26",
+  "asOf": "2026-12-07",
+  "source": "CHANGELOG.md 0.1.0 to 0.57.0 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -406,7 +406,7 @@
       "area": "Remote",
       "label": "Only allowed remotes reach a node",
       "status": "shipped",
-      "detail": "With remote-allow-origins a tree reaches a node only when one of its remotes is on the list; slot nodes forget removes a tree that reached a node (0.42.0).",
+      "detail": "With remote-allow-origins a tree reaches a node only when one of its remotes is on the list; slot nodes forget removes a tree that reached a node (0.42.0). A repository with no remote is allowed by its path, a line path:/abs/repo for it and its linked worktrees (0.57.0).",
       "href": "/docs/remote-builds#only-trees-with-an-allowed-remote"
     },
     {
@@ -422,6 +422,13 @@
       "status": "shipped",
       "detail": "The node-mode wrapper, its helpers and the build node's provisioning scripts are in the release archive under contrib/; the client's sync filters replace a host rsync wrapper (0.44.0).",
       "href": "/docs/agent-integration#build-nodes-the-node-mode-wrapper"
+    },
+    {
+      "area": "Remote",
+      "label": "A bench node for timed jobs",
+      "status": "shipped",
+      "detail": "ROLE=bench provisions a node whose jobs are timed: perf counters, one thread per core, the jobs on CPUs of their own, the timers off, one timed job at a time through the device bench; launch.sh launches its instance only from an approved plan, and IDLE_POWEROFF and MAX_UP power a node off (0.57.0).",
+      "href": "/docs/remote-builds#set-up-the-server"
     }
   ]
 }
