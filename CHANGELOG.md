@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.58.0 — 2026-12-08
+
 - Fixed: a node with `spill = false` took no job that needs a device either, so with a bench
   node registered as the docs say, `slot --needs bench …` was refused with `this host has no
   bench … and no build node that takes jobs has it; not queued` (0.56.1, 0.57.0). A job that
