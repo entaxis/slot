@@ -285,8 +285,9 @@ on to the node's daemon, where the job holds the one unit while it runs: a secon
 there with `waiting: device bench: in use by job N`. `--tokens` equal to the node's slots keeps
 every other job of that pool queued while a timed job runs. In the workstation's `cluster.toml`
 the node has `spill = false`, is not `default_node` and names no `repositories`, so the daemon
-hands it no other job. slot has no cap of jobs per node: the device orders the jobs that name it,
-and the slots hold the rest.
+hands it no other job: `spill = false` keeps off only the jobs that need no device, and a job that
+needs `bench` still goes to it. slot has no cap of jobs per node: the device orders the jobs that
+name it, and the slots hold the rest.
 
 ### The instance: launch.sh
 

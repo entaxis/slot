@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Fixed: a node with `spill = false` took no job that needs a device either, so with a bench
+  node registered as the docs say, `slot --needs bench …` was refused with `this host has no
+  bench … and no build node that takes jobs has it; not queued` (0.56.1, 0.57.0). A job that
+  needs a device now goes to a node that advertises it whatever the node's `spill`; `spill =
+  false` keeps off only the queued local jobs that need no device. Every other rule of handing a
+  job to a node (room, deadline, holds, the wait of `spill_after_s`, the device count) is as before.
+
 ## 0.57.0 — 2026-12-07
 
 - After review: `launch.sh` refuses a plan whose SHA-256 is not 64 hex digits (an empty one

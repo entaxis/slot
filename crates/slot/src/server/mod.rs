@@ -3567,7 +3567,7 @@ impl Server {
     /// ([`spill::local_reason`]), else, for a job that needs a device no
     /// node advertises while nodes take jobs, `needs <device>`.
     fn local_reason_of(&self, req: &Request) -> String {
-        let spills = self.remotes.spills();
+        let spills = self.remotes.spills_for(&req.needs);
         let r = spill::local_reason(req, spills);
         if r.is_empty()
             && spills

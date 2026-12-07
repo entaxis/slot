@@ -1051,8 +1051,9 @@ in `/dev/dri` (`renderD*`) when it starts. A node advertises its devices in its 
 
 - The job goes to this machine's daemon whatever `SLOT_HOST` says (the node-mode wrapper passes
   it on too), and the daemon places it: here when this host has the device, else on a node of
-  the [host configuration file](#hand-queued-jobs-to-a-node) that advertises it. It is never
-  handed to a node without the device, however much room that node has.
+  the [host configuration file](#hand-queued-jobs-to-a-node) that advertises it, one with
+  `spill = false` included. It is never handed to a node without the device, however much room
+  that node has.
 - While it runs it holds one unit of each device it needs. With `gpu` (one unit) a second job
   that needs the GPU waits, outside the queue for slots, until the first ended; jobs that need
   no device start meanwhile. `gpu=2` lets two share it. The node's daemon does the same for the
@@ -1268,7 +1269,8 @@ ssh = "ssh -o BatchMode=yes build-1.example"
 spill = true
 ```
 
-- `spill` (default `true`): `false` keeps the node out of it.
+- `spill` (default `true`): `false` keeps the node out of it for a job that needs no device; a
+  job that needs a device the node advertises still goes to it (a bench node).
 - `spill_after_s` (default 0): seconds a job waits in the local queue first.
 - `spill_sync_ignored` (default `true`): a handed job whose caller set no `SLOT_SYNC_IGNORED`
   gets `SLOT_SYNC_IGNORED=1`, so its sync sends what git ignores, as a job of the node route

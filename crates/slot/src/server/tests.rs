@@ -898,6 +898,51 @@ fn a_job_that_needs_a_device_no_host_has_is_refused() {
     assert!(r.info.contains("needs gpu"), "{r:?}");
 }
 
+/// A bench node of the cluster file has `spill = false` and the device
+/// `bench`. A job that needs `bench`, which this host lacks, has a place
+/// there and may go to it; a job that needs nothing may go to no node. The
+/// server is not run, so no node is polled.
+#[test]
+fn a_job_that_needs_the_device_of_a_node_with_spill_false_is_not_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let file = root.join("cluster.toml");
+    std::fs::write(
+        &file,
+        "[remote.bench-1]\nssh = \"ssh bench-1\"\nspill = false\n",
+    )
+    .unwrap();
+    let mut cfg = config(&root, 2);
+    cfg.cluster_file = Some(file);
+    cfg.devices = crate::devices::parse("gpu=1").unwrap();
+    let server = Server::new(cfg).unwrap();
+    let job = |needs: &[&str]| Request {
+        needs: needs.iter().map(|n| (*n).to_string()).collect(),
+        env: vec!["HOME=/nonexistent".into()],
+        ..sh(&root, "true")
+    };
+    assert_eq!(server.no_place(&job(&["bench"])), None, "joining");
+    {
+        let mut g = server.remotes.nodes.lock().unwrap();
+        g[0].row.state = crate::types::NodeState::Ready;
+        g[0].row.slots = 8;
+        g[0].row.devices = crate::devices::parse("bench=1").unwrap();
+    }
+    assert_eq!(server.no_place(&job(&["bench"])), None);
+    assert_eq!(server.local_reason_of(&job(&["bench"])), "");
+    let fpga = server
+        .no_place(&job(&["fpga"]))
+        .expect("no host has an fpga");
+    assert!(
+        fpga.contains("no build node that takes jobs has it"),
+        "{fpga}"
+    );
+    assert!(
+        !server.remotes.spills_for(&[]),
+        "a job that needs nothing stays"
+    );
+}
+
 #[test]
 fn client_disconnect_kills_job_and_returns_token() {
     let f = start(1);

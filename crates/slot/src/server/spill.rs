@@ -302,7 +302,7 @@ pub enum Ran {
 impl Server {
     /// Whether job `id` of `req` may go to a remote node; marks it so.
     pub(super) fn spill_eligible(&self, id: i64, req: &Request) -> bool {
-        let ok = self.remotes.spills() && refusal(req).is_none();
+        let ok = self.remotes.spills_for(&req.needs) && refusal(req).is_none();
         if ok && let Some(l) = self.inner.lock().expect("server lock").active.get_mut(&id) {
             l.spillable = true;
         }
@@ -469,29 +469,35 @@ impl Server {
 }
 
 impl Remotes {
-    /// Whether a node that takes spilled jobs and has every device of
-    /// `needs` has room at `now`.
+    /// Whether a node that takes a job of `needs` ([`takes`]) and has every
+    /// device of `needs` has room at `now`.
     pub fn has_room(&self, now: i64, needs: &[String]) -> bool {
         let g = self.nodes.lock().expect("nodes lock");
         g.iter()
-            .filter(|e| e.conf.table.spill != Some(false))
+            .filter(|e| takes(e, needs))
             .filter(|e| crate::devices::covers(&e.row.devices, needs))
             .any(|e| room(&e.row, &e.handed, now) > 0)
     }
 
-    /// Whether any node takes spilled jobs.
+    /// Whether any node takes spilled jobs that need no device.
     pub fn spills(&self) -> bool {
-        let g = self.nodes.lock().expect("nodes lock");
-        g.iter().any(|e| e.conf.table.spill != Some(false))
+        self.spills_for(&[])
     }
 
-    /// Whether a node that takes spilled jobs advertises every device of
-    /// `needs`; with `joining`, a node that has not answered yet counts too,
-    /// since its devices are not known yet.
+    /// Whether any node takes a queued local job that needs the devices
+    /// `needs` ([`takes`]), whether or not it has them.
+    pub fn spills_for(&self, needs: &[String]) -> bool {
+        let g = self.nodes.lock().expect("nodes lock");
+        g.iter().any(|e| takes(e, needs))
+    }
+
+    /// Whether a node that takes a job of `needs` ([`takes`]) advertises
+    /// every device of `needs`; with `joining`, a node that has not answered
+    /// yet counts too, since its devices are not known yet.
     pub fn with_devices(&self, needs: &[String], joining: bool) -> bool {
         let g = self.nodes.lock().expect("nodes lock");
         g.iter()
-            .filter(|e| e.conf.table.spill != Some(false))
+            .filter(|e| takes(e, needs))
             .any(|e| match e.row.state {
                 NodeState::Joining => joining,
                 NodeState::Gone => false,
@@ -520,7 +526,7 @@ impl Remotes {
             .map(|a| a.node);
         let best = g
             .iter_mut()
-            .filter(|e| e.conf.table.spill != Some(false))
+            .filter(|e| takes(e, needs))
             .filter(|e| crate::devices::covers(&e.row.devices, needs))
             .filter_map(|e| {
                 e.handed.retain(|&t| now - t < HANDED_MS);
@@ -644,6 +650,14 @@ pub enum Elsewhere {
     Moves(String),
     /// It stays where it waits, for this reason.
     Stays(String),
+}
+
+/// Whether node `e` takes a queued local job that needs the devices
+/// `needs`: a node with `spill = false` takes only a job that needs a
+/// device (a bench node), every other node any job. Whether it has the
+/// devices is the caller's check.
+fn takes(e: &super::nodes::Entry, needs: &[String]) -> bool {
+    e.conf.table.spill != Some(false) || !needs.is_empty()
 }
 
 /// Every job the nodes ran or run, as their last answers show them.
@@ -946,6 +960,64 @@ mod tests {
         assert!(!r.has_room(1_000, &gpu), "the GPU node is full");
         assert!(r.has_room(1_000, &[]));
         assert_eq!(r.take(1_000, &[]).map(|t| t.name).as_deref(), Some("plain"));
+    }
+
+    /// A bench node has `spill = false` and the device `bench`: a job that
+    /// needs `bench` goes to it, a job that needs nothing never does, not
+    /// even while the node that spills is full, and a job that needs a
+    /// device it lacks does not either.
+    #[test]
+    fn a_node_with_spill_false_takes_only_the_jobs_that_need_its_device() {
+        let file = "[remote.plain]\nssh = \"ssh plain\"\n\
+            [remote.bench-1]\nssh = \"ssh bench-1\"\nspill = false\n";
+        let (nodes, _) = crate::hostconfig::parse_all(file).unwrap();
+        let r = Remotes::new(nodes, "endpoint");
+        let at = |name: &str| {
+            let g = r.nodes.lock().unwrap();
+            g.iter().position(|e| e.conf.name == name).unwrap()
+        };
+        let (plain, bench_1) = (at("plain"), at("bench-1"));
+        let bench = vec!["bench".to_string()];
+        let gpu = vec!["gpu".to_string()];
+        assert!(r.with_devices(&bench, true), "a joining node may have it");
+        ready(&r, plain, 1, 0);
+        ready(&r, bench_1, 8, 0);
+        r.nodes.lock().unwrap()[bench_1].row.devices = crate::devices::parse("bench=1").unwrap();
+        assert!(r.with_devices(&bench, false));
+        assert!(r.spills_for(&bench));
+        assert!(r.has_room(1_000, &bench));
+        assert_eq!(
+            r.take(1_000, &bench).map(|t| t.name).as_deref(),
+            Some("bench-1")
+        );
+        assert!(!r.with_devices(&gpu, false));
+        assert_eq!(r.take(1_000, &gpu), None, "bench-1 has no GPU");
+        let mut got = Vec::new();
+        while let Some(t) = r.take(1_000, &[]) {
+            got.push(t.name);
+        }
+        assert_eq!(
+            got,
+            ["plain"],
+            "a job that needs nothing never goes to bench-1"
+        );
+        assert!(!r.has_room(1_000, &[]), "plain is full, bench-1 has room");
+    }
+
+    /// With the bench node the only node, a job that needs nothing has no
+    /// node to go to.
+    #[test]
+    fn a_job_that_needs_nothing_never_goes_to_a_node_with_spill_false() {
+        let file = "[remote.bench-1]\nssh = \"ssh bench-1\"\nspill = false\n";
+        let (nodes, _) = crate::hostconfig::parse_all(file).unwrap();
+        let r = Remotes::new(nodes, "endpoint");
+        ready(&r, 0, 8, 0);
+        r.nodes.lock().unwrap()[0].row.devices = crate::devices::parse("bench=1").unwrap();
+        assert!(!r.spills());
+        assert!(!r.spills_for(&[]));
+        assert!(r.spills_for(&["bench".to_string()]));
+        assert!(!r.has_room(1_000, &[]));
+        assert_eq!(r.take(1_000, &[]), None);
     }
 
     /// Two nodes that both take repository `r`: node A held at its mark (a
