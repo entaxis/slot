@@ -116,13 +116,13 @@ yarn 1.22.22 c17d3797fb9a9115bf375e31bfd30058cac6bc9c3b8807a3d8cb2094794b51ca ht
 yq v4.30.8 2e07c9b81699a6823dafc36a9c01aef5025179c069fedd42b1c6983545386771 https://github.com/mikefarah/yq/releases/download/v4.30.8/yq_linux_amd64.tar.gz 0 yq_linux_amd64:yq
 helm v3.8.1 d643f48fe28eeb47ff68a1a7a26fc5142f348d02c8bc38d699674016716f61cd https://get.helm.sh/helm-v3.8.1-linux-amd64.tar.gz 1 helm
 codespec 0.14.0 5bbb303f6658b585dde5dc26dc784031ffeeed8bcceae6850dae9f9b9639dea6 https://github.com/beyond10x/codespec/releases/download/0.14.0/codespec-0.14.0-x86_64-unknown-linux-gnu.tar.gz 0 codespec codespec-read-go codespec-write-go codespec-run-go codespec-read-rust codespec-write-rust codespec-run-rust codespec-write-c codespec-run-c codespec-write-cir codespec-run-cir codespec-read-elixir codespec-write-elixir codespec-run-elixir codespec-read-gleam codespec-write-gleam codespec-run-gleam codespec-read-odin codespec-write-odin codespec-run-odin'
-# The rustc release of the default toolchain when RUST_TOOLCHAINS has stable: the release the
-# workstation's `stable` answers (`rustc 1.100.0 (0ef1bc386 2026-11-09)`), installed by rustup as
-# one more toolchain. `stable` on a node is the release of the day it was installed, which can be
-# later than the workstation's (1.100.1 on 2026-12-07); a test that keeps the order of the
-# toolchain's symbols then fails on the node. rustup refuses a toolchain of its own named
-# `stable`, so the default is this release by its number.
-RUST_STABLE=1.100.0
+# The rustc release of the default toolchain when RUST_TOOLCHAINS has stable, installed by rustup
+# as one more toolchain: `rustc 1.100.1 (20ddd0171 2026-11-25)`, the release a consumer's
+# committed order of the toolchain's symbols is made with (2026-12-07), whose test fails under
+# any other rustc. `stable` on a node is the release of the day it was installed, so two nodes,
+# or one node before and after a new install, can run different releases. rustup refuses a
+# toolchain of its own named `stable`, so the default is this release by its number.
+RUST_STABLE=1.100.1
 RUSTUP_VERSION=1.29.3
 RUSTUP_SHA256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
 RUSTUP_URL=https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-gnu/rustup-init

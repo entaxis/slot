@@ -3,10 +3,10 @@
 ## Unreleased
 
 - A build node's default rust toolchain is an exact release, `RUST_STABLE` in
-  `contrib/node/provision.sh` (1.100.0, the release of the workstation's `stable`), when its
-  config names `stable`. The default was `stable`, which a node installs at the release of the
-  day it installs it: a node ran 1.100.1 on 2026-12-07, and a consumer's test that keeps the order
-  of the toolchain's symbols failed there and passed on the workstation. `apply` installs the
+  `contrib/node/provision.sh` (1.100.1), when its config names `stable`. The default was
+  `stable`, which a node installs at the release of the day it installs it, so nodes could run
+  different releases. A consumer's test that keeps the order of the toolchain's symbols passes
+  only under the release that order was made with, 1.100.1 on 2026-12-07. `apply` installs the
   release with the minimal profile and the configured components and targets, and makes it the
   default; `check` reads its `rustc --version` and the default of the rustup home, and a rustc
   of another release is drift that `apply` does not make the default.

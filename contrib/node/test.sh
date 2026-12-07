@@ -1438,6 +1438,7 @@ run "$R2" check
 grep -qx 'drift: rustup: missing' "$W/out" && ok "check names a missing rustup" || bad "rustup drift: $(grep rust "$W/out")"
 rs=$(sed -n 's/^RUST_STABLE=//p' "$P")
 case $rs in [0-9]*.[0-9]*.[0-9]*) ok "RUST_STABLE pins an exact release ($rs)" ;; *) bad "RUST_STABLE is '$rs', want an exact release" ;; esac
+grep -qF "\`RUST_STABLE\` in \`provision.sh\` ($rs)" "$here/README.md" && grep -qF "want rustc $rs\`" "$here/README.md" && ok "README names the release RUST_STABLE pins" || bad "README does not name RUST_STABLE $rs"
 grep -qx 'drift: rust:1.99.1: missing' "$W/out" && grep -qx 'drift: rust:stable: missing' "$W/out" && grep -qx "drift: rust:$rs: missing" "$W/out" && ok "check names each missing toolchain, RUST_STABLE with them" || bad "toolchain drift: $(grep rust "$W/out")"
 : >"$R2/.state-tool-fetch-fails"
 run "$R2" apply

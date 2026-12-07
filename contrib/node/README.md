@@ -242,22 +242,24 @@ it lacks: `check` names each one (`rust:<name>: component rustfmt missing`) and 
 `rustup component add` or `rustup target add` for those only. A failed download is a `failed:`
 line and exit status 1.
 
-When `RUST_TOOLCHAINS` has `stable`, the default toolchain is the exact release of the
-workstation's `stable`, `RUST_STABLE` in `provision.sh` (1.100.0): a job that names no toolchain
-(`cargo` with no `+<toolchain>` and no `rust-toolchain.toml`) runs it. `stable` on a node is the
-release of the day it was installed and can be later than the workstation's (1.100.1 on
-2026-12-07, which failed a test that keeps the order of the toolchain's symbols), and rustup
-refuses a toolchain of its own named `stable`, so the default is the release by its number.
+When `RUST_TOOLCHAINS` has `stable`, the default toolchain is one exact release,
+`RUST_STABLE` in `provision.sh` (1.100.1): a job that names no toolchain (`cargo` with no
+`+<toolchain>` and no `rust-toolchain.toml`) runs it. It is the release a consumer's committed order of the
+toolchain's symbols is made with (2026-12-07); that consumer's test fails under any other rustc.
+`stable` on a node is the release of the day it was installed, so two nodes, or one node before
+and after a new install, could run different releases, and rustup refuses a toolchain of its own
+named `stable`, so the default is the release by its number.
 `apply` installs `RUST_STABLE` like a name of `RUST_TOOLCHAINS` (minimal profile, the components
 and targets, those of `stable:` entries when `RUST_TOOLCHAINS` does not name the release itself)
 and runs `rustup default <RUST_STABLE>`. `check` reads the first line of its `rustc --version`
-(`drift: rust:1.100.0: rustc says '…', want rustc 1.100.0`; `apply` then sets no default and
+(`drift: rust:1.100.1: rustc says '…', want rustc 1.100.1`; `apply` then sets no default and
 prints a `failed:` line) and `default_toolchain` in `STORE/rustup/settings.toml`
-(`rust:default: the default toolchain is '…', want 1.100.0-x86_64-unknown-linux-gnu`). Without
+(`rust:default: the default toolchain is '…', want 1.100.1-x86_64-unknown-linux-gnu`). Without
 `stable` in `RUST_TOOLCHAINS` the default is left to rustup, which makes the first toolchain it
 installs the default (1.85.0). A job that names `+stable` or `channel = "stable"` still runs the
 node's `stable`; `push.sh check` names it when its commit differs from the workstation's.
-Moving the workstation's `stable` needs a new `RUST_STABLE` and a bundle with it.
+A consumer that regenerates its symbol order under another release needs a new `RUST_STABLE`
+and a bundle with it.
 
 The metadata service is closed first: `apply` starts `slot-imds-root-only.service` and reads the
 firewall back before it installs a key, rustup, a pinned tool or anything else the build user
