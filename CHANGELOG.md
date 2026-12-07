@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.57.0 — 2026-12-07
+
 - After review: `launch.sh` refuses a plan whose SHA-256 is not 64 hex digits (an empty one
   matched any blank line of the approval file), takes a required `ACCOUNT_ID` that `check` and
   `apply` compare with the caller's identity and that the plan's SHA-256 covers, passes the
