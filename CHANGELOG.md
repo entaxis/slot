@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.59.0 — 2026-12-08
+
 - Fixed: a job that needs a device, run with the `SLOT_HOST` and `SLOT_SPILLED` a node-mode
   wrapper sets (a wrapper older than 0.58.0, or a device named only in `.slot.toml`'s `[needs]`,
   which the wrapper does not see), went to this machine's daemon with `SLOT_SPILLED` and was
