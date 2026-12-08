@@ -1050,7 +1050,8 @@ in `/dev/dri` (`renderD*`) when it starts. A node advertises its devices in its 
 `GET /api/nodes` (`devices`), and the endpoint reads them from the node's answer.
 
 - The job goes to this machine's daemon whatever `SLOT_HOST` says (the node-mode wrapper passes
-  it on too), and the daemon places it: here when this host has the device, else on a node of
+  it on too), without the `SLOT_SPILLED` a wrapper sets beside `SLOT_HOST`, and the daemon
+  places it: here when this host has the device, else on a node of
   the [host configuration file](#hand-queued-jobs-to-a-node) that advertises it, one with
   `spill = false` included. It is never handed to a node without the device, however much room
   that node has.

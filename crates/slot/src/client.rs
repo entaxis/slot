@@ -701,7 +701,21 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
         return submit_local(&s.socket, &req, &Waits::of(s));
     }
     local_fields(&mut req, &cwd);
+    past_the_node_route(&mut req, s);
     submit_local(&s.socket, &req, &Waits::of(s))
+}
+
+/// `req`, a job that needs a device and goes to this machine's daemon
+/// although `SLOT_HOST` is set ([`remote_host`]), without the
+/// [`crate::server::spill::SPILLED_ENV`] a node-mode wrapper sets beside
+/// `SLOT_HOST`: that marker is of the node route the job does not take, and
+/// the daemon would read it as a job a node sent back and place it nowhere.
+fn past_the_node_route(req: &mut Request, s: &Settings) {
+    if req.needs.is_empty() || s.host.is_none() || s.handed {
+        return;
+    }
+    let marker = format!("{}=", crate::server::spill::SPILLED_ENV);
+    req.env.retain(|e| !e.starts_with(&marker));
 }
 
 /// `req`, made the request of job `argv` on this machine's daemon after
@@ -2396,6 +2410,44 @@ mod tests {
             remote_host(&mut req, &handed, || false).map(String::as_str),
             Some("build-1")
         );
+    }
+
+    /// A wrapper that routes its jobs to a node sets `SLOT_SPILLED` beside
+    /// `SLOT_HOST` (no run here after a failed start). A job that needs a
+    /// device goes past that route to this machine's daemon, and the marker
+    /// must not reach it: the daemon would read it as a job a node sent back
+    /// and refuse it with "no build node that takes jobs has it". A job
+    /// without a device keeps it.
+    #[test]
+    fn a_device_job_past_the_node_route_does_not_carry_its_marker() {
+        let argv = vec!["true".to_string()];
+        let routed = Settings {
+            host: Some("build-1".into()),
+            needs: vec!["bench".into()],
+            ..Settings::default()
+        };
+        let mut req = new_request(&argv, &routed, None, None);
+        assert_eq!(remote_host(&mut req, &routed, || false), None);
+        req.env = vec!["SLOT_SPILLED=1".into(), "SLOT_HOST=build-1".into()];
+        past_the_node_route(&mut req, &routed);
+        assert_eq!(crate::server::spill::refusal(&req), None);
+        assert_eq!(req.env, ["SLOT_HOST=build-1"]);
+        let plain = Settings {
+            needs: Vec::new(),
+            ..routed.clone()
+        };
+        let mut req = new_request(&argv, &plain, None, None);
+        req.env = vec!["SLOT_SPILLED=1".into()];
+        past_the_node_route(&mut req, &plain);
+        assert_eq!(req.env, ["SLOT_SPILLED=1"]);
+        let handed = Settings {
+            handed: true,
+            ..routed.clone()
+        };
+        let mut req = new_request(&argv, &handed, None, None);
+        req.env = vec!["SLOT_SPILLED=1".into()];
+        past_the_node_route(&mut req, &handed);
+        assert_eq!(req.env, ["SLOT_SPILLED=1"]);
     }
 
     #[test]
