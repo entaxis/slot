@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Fixed: a job that needs a device, run with the `SLOT_HOST` and `SLOT_SPILLED` a node-mode
+  wrapper sets (a wrapper older than 0.58.0, or a device named only in `.slot.toml`'s `[needs]`,
+  which the wrapper does not see), went to this machine's daemon with `SLOT_SPILLED` and was
+  refused with `this host has no bench … and no build node that takes jobs has it; not queued`.
+  The client now drops `SLOT_SPILLED` from such a job, and the daemon places it on a node that
+  advertises the device. Every other route is as before.
+
 ## 0.58.0 — 2026-12-08
 
 - Fixed: a node with `spill = false` took no job that needs a device either, so with a bench
