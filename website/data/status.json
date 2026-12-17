@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
   "asOf": "2026-12-17",
-  "source": "CHANGELOG.md 0.1.0 to 0.62.0 and docs/design.md sections 10 to 26",
+  "source": "CHANGELOG.md 0.1.0 to 0.63.0 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -378,7 +378,7 @@
       "area": "Remote",
       "label": "Workspace roots go with a job",
       "status": "shipped",
-      "detail": "A job names more roots than its repository with slot --root or .slot.toml roots (trees before 0.48.0); a remote job syncs each to its own path on the node by the same sync and rules as its own tree (0.41.0, 0.48.0); a root named through a symbolic link is also at that path on the node, and slot nodes forget removes a stale link (0.56.0); a root brings the roots its own .slot.toml names, and those bring theirs, while the job stays the job of the tree it was started in (0.61.0).",
+      "detail": "A job names more roots than its repository with slot --root or .slot.toml roots (trees before 0.48.0); a remote job syncs each to its own path on the node by the same sync and rules as its own tree (0.41.0, 0.48.0); a root named through a symbolic link is also at that path on the node, and slot nodes forget removes a stale link (0.56.0); a root brings the roots its own .slot.toml names, and those bring theirs, while the job stays the job of the tree it was started in (0.61.0); slot --root-from PATH=DIR gives the root at PATH the files of DIR for one job on a same-path node, and keeps any other job from syncing other files to PATH meanwhile (0.63.0).",
       "href": "/docs/remote-builds#workspace-roots"
     },
     {
@@ -392,14 +392,14 @@
       "area": "Remote",
       "label": "Git state of the job",
       "status": "shipped",
-      "detail": "Every remote job gets SLOT_GIT_HEAD, SLOT_GIT_DIRTY and SLOT_GIT_BRANCH read from the caller's tree, the same on every node, and a mirror's sync deletes the .git it held (0.51.0); SLOT_GIT_TOPLEVEL names the tree they describe, so a nested checkout can tell its own (0.54.0).",
+      "detail": "Every remote job gets SLOT_GIT_HEAD, SLOT_GIT_DIRTY and SLOT_GIT_BRANCH read from the caller's tree, the same on every node, and a mirror's sync deletes the .git it held (0.51.0); SLOT_GIT_TOPLEVEL names the tree they describe, so a nested checkout can tell its own (0.54.0); every other root of the job gets SLOT_GIT_ROOT_<n>_TOPLEVEL, _HEAD, _DIRTY and _BRANCH of its own tree (0.63.0).",
       "href": "/docs/remote-builds#git-state-of-the-job"
     },
     {
       "area": "Remote",
       "label": "One path for every tree of a repository",
       "status": "shipped",
-      "detail": "slot serve --tree-view runs each cargo job of a synced tree with its tree and target directory at one fixed path per repository, so a second tree of a repository on a node is served from the compile cache; the build node's provisioning sets it (0.54.0). Crates whose cache entry is over 8 MiB are served too, and each such job records its own cache hits and misses (0.55.0).",
+      "detail": "slot serve --tree-view runs each cargo job of a synced tree with its tree and target directory at one fixed path per repository, so a second tree of a repository on a node is served from the compile cache; the build node's provisioning sets it (0.54.0). Crates whose cache entry is over 8 MiB are served too, and each such job records its own cache hits and misses (0.55.0); a job in the view builds into .slot-view in the tree's target directory, so a test binary built there is never reused by a cargo call at the tree's real path (0.63.0).",
       "href": "/docs/remote-builds#one-path-for-every-tree-of-a-repository"
     },
     {

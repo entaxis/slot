@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.63.0 — 2026-12-17
+
 - Fixed: on a node with a tree view (`slot serve --tree-view`), a cargo job in the view and a
   cargo call at the tree's real path shared one target directory. A cargo call at the real path
   is one inside `slot sh -c 'cargo test'` or `slot task gate`, or a job with a root the view has
