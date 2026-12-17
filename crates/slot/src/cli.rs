@@ -76,9 +76,10 @@ pub struct Cli {
 
     /// With `SLOT_HOST` set: after the job exits 0, copy PATH back from
     /// the build server into the checkout. PATH is relative to the
-    /// repository root; `target/…` is read from the job's target directory
-    /// on the server. Repeat for more paths. Without `SLOT_HOST` the
-    /// output is already here and this does nothing.
+    /// repository root; `target/…`, and in same-path mode any path in the
+    /// job's target directory (`sub/target/…` of a nested crate), is read
+    /// where the job built on the server. Repeat for more paths. Without
+    /// `SLOT_HOST` the output is already here and this does nothing.
     #[arg(long, global = true, value_name = "PATH")]
     pub fetch: Vec<String>,
 

@@ -54,6 +54,18 @@
 - Fixed: a node row whose daemon named no version took the version of the `slot` that answered
   the poll, the binary installed at `slot_path`. The row's `slot_version` is now only the
   daemon's own, empty when it names none.
+- Fixed (regression of 0.63.0): on a node with a tree view, `slot --fetch <dir>/target/…` after
+  a cargo job of a nested crate (`cargo build --manifest-path <dir>/Cargo.toml`) failed with
+  `rsync: [sender] change_dir ".../<dir>/target/release" failed` and exit 1, while the products
+  came back. The job built into `.slot-view` of `<dir>/target`, and the fetch read
+  `<dir>/target/…` itself on the node, which the job never wrote. It hit a tree whose roots the
+  view has a place for, such as a primary checkout with sibling checkouts as roots; a managed
+  worktree's job ran at its real path, where the fetch reads. In same-path mode a fetch path in
+  the job's target directory is now read where the job built there, as `target/…` already was.
+  A target directory fetched as a whole (`--fetch target`, `--fetch <dir>/target`) gets that
+  directory's content instead of a `.slot-view` or cache directory beside it. A path missing on
+  the node prints ``slot: fetch `PATH`: HOST:SOURCE is missing or unreadable (rsync exited with
+  exit status: 23)``, naming where it was read.
 
 ## 0.63.0 — 2026-12-17
 

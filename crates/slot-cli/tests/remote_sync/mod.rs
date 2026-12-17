@@ -496,6 +496,28 @@ fn a_same_path_tree_outside_the_roots_is_refused() {
 /// test, a `Cargo.lock`, and `extra` added to `Cargo.toml`.
 fn tiny_crate(root: &Path, extra: &str) -> PathBuf {
     let r = root.join("tiny");
+    tiny_files(&r, extra);
+    git(&r, &["init", "-q"]);
+    git(&r, &["add", "."]);
+    git(&r, &["commit", "-qm", "tiny"]);
+    r
+}
+
+/// A repository `outer` in `root` whose crate is [`tiny_files`] in `sub`,
+/// with no manifest at its root: built with `--manifest-path
+/// sub/Cargo.toml` into `sub/target`.
+fn nested_crate(root: &Path) -> PathBuf {
+    let top = root.join("outer");
+    tiny_files(&top.join("sub"), "");
+    git(&top, &["init", "-q"]);
+    git(&top, &["add", "."]);
+    git(&top, &["commit", "-qm", "nested"]);
+    top
+}
+
+/// The files of crate `tiny` in `r`, a workspace of its own with `extra`
+/// in its `[workspace]` table.
+fn tiny_files(r: &Path, extra: &str) {
     std::fs::create_dir_all(r.join("src")).unwrap();
     std::fs::create_dir_all(r.join("tests")).unwrap();
     std::fs::write(
@@ -521,10 +543,6 @@ fn tiny_crate(root: &Path, extra: &str) -> PathBuf {
     )
     .unwrap();
     std::fs::write(r.join(".gitignore"), "/target/\n").unwrap();
-    git(&r, &["init", "-q"]);
-    git(&r, &["add", "."]);
-    git(&r, &["commit", "-qm", "tiny"]);
-    r
 }
 
 /// A `cargo` that appends `<CARGO_NET_OFFLINE>|<args>` to `cargo.log` in
@@ -1354,4 +1372,163 @@ fn in_a_tree_view_a_same_path_cargo_build_leaves_the_binary_in_the_clients_targe
     );
     let ran = Command::new(&local).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&ran.stdout), "hi from tiny\n");
+}
+
+/// `slot <opts>… cargo build --manifest-path sub/Cargo.toml` in the
+/// [`nested_crate`] at `top`, on the same-path node `d` that `root`'s
+/// `ssh` reaches. The products are not copied back (`SLOT_NO_PRODUCTS`):
+/// the stand-in node is this machine, so a product copied back would lie
+/// at the real path the explicit fetch reads, which on a node of its own
+/// the job never built.
+fn nested_build(d: &Daemon, ssh: &Path, root: &Path, top: &Path, opts: &[&str]) -> Output {
+    let cargo = logging_cargo(root);
+    let mut argv: Vec<&str> = opts.to_vec();
+    argv.extend([
+        cargo.to_str().unwrap(),
+        "build",
+        "--manifest-path",
+        "sub/Cargo.toml",
+    ]);
+    Command::new(SLOT)
+        .args(&argv)
+        .current_dir(top)
+        .env("SLOT_HOST", "node")
+        .env("SLOT_SSH", ssh)
+        .env("SLOT_WSROOT", d.dir.path().join("state/ws"))
+        .env("SLOT_REMOTE", SLOT)
+        .env("SLOT_SOCKET", d.socket())
+        .env("SLOT_REMOTE_SAME_PATH", "1")
+        .env("SLOT_REMOTE_SAME_PATH_ROOT", temp_root())
+        .env("SLOT_SYNC_STALL", "20s")
+        .env("SLOT_SYNC_LIMIT", "50s")
+        .env("SLOT_UPLOAD_SLOTS", "0")
+        .env("SLOT_UPLOAD_BWLIMIT", "0")
+        .env("SLOT_NO_PRODUCTS", "1")
+        // No compile cache: a job in a view compiles there by itself.
+        .env("RUSTC_WRAPPER", "")
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+        .env("CARGO_TERM_COLOR", "never")
+        .env_remove("SLOT_JOB")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("SLOT_SHIM_PID")
+        .env_remove("SLOT_RETURN_SYNC")
+        .env_remove("CARGO_BUILD_TARGET")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// A root `cir` of the workspace in `root`, a directory with one file.
+fn cir_root(root: &Path) {
+    std::fs::create_dir_all(root.join("cir")).unwrap();
+    std::fs::write(root.join("cir/cir.txt"), "cir\n").unwrap();
+}
+
+/// The line of a job the daemon ran at its real path on a view node.
+const VIEW_NOT_USED: &str = "slot: warning: tree view not used: ";
+
+/// `slot --fetch sub/target/debug/tiny` after a cargo job of a nested
+/// crate in a tree view reads the binary where the job built it, in
+/// `.slot-view` of the crate's target directory: before, it was read at
+/// `sub/target/debug/tiny` on the node, which the job never wrote
+/// (`rsync: [sender] change_dir ".../sub/target/debug" failed`, exit 1).
+/// The tree has the shape of a primary checkout whose `.slot.toml` names a
+/// sibling checkout as a root (`../cir`): the view has a place for it, so
+/// the job runs in the view. A path the job did not build fails, named
+/// with where it was read.
+#[test]
+fn in_a_tree_view_a_nested_crates_fetch_reads_where_the_job_built() {
+    let test = "in_a_tree_view_a_nested_crates_fetch_reads_where_the_job_built";
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let Some((d, ssh)) = same_path_view_node(&root, test) else {
+        return;
+    };
+    let top = nested_crate(&root);
+    cir_root(&root);
+    let fetch = ["--root", "../cir", "--fetch", "sub/target/debug/tiny"];
+    let out = nested_build(&d, &ssh, &root, &top, &fetch);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(!err.contains(VIEW_NOT_USED), "{err}");
+    assert!(
+        err.lines()
+            .any(|l| l == "slot: fetched sub/target/debug/tiny"),
+        "{err}"
+    );
+    let built = top.join("sub/target/.slot-view/debug/tiny");
+    let local = top.join("sub/target/debug/tiny");
+    assert_eq!(
+        std::fs::read(&local).unwrap(),
+        std::fs::read(&built).unwrap(),
+        "{err}"
+    );
+    let ran = Command::new(&local).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "hi from tiny\n");
+
+    let none = ["--root", "../cir", "--fetch", "sub/target/debug/none"];
+    let out = nested_build(&d, &ssh, &root, &top, &none);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let read = top.join("sub/target/.slot-view/debug/none");
+    assert!(
+        err.lines()
+            .any(|l| l.starts_with("slot: fetch `sub/target/debug/none`: ")
+                && l.contains(&format!("node:{}", read.display()))),
+        "{err}"
+    );
+}
+
+/// The job built at the crate's real path, into `sub/target`: the fetch
+/// reads it there.
+fn fetched_from_the_real_path(top: &Path, out: &Output) {
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(
+        err.lines()
+            .any(|l| l == "slot: fetched sub/target/debug/tiny"),
+        "{err}"
+    );
+    assert!(!top.join("sub/target/.slot-view").exists(), "{err}");
+    let ran = Command::new(top.join("sub/target/debug/tiny"))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "hi from tiny\n");
+}
+
+/// The same fetch after the same job on a view node, from a tree with the
+/// shape of a managed worktree (`<trees>/outer`) whose root `cir` is not
+/// beside it: the view has no place for the root, the job runs at the
+/// crate's real path, and the fetch reads it there.
+#[test]
+fn in_a_tree_view_a_nested_crates_fetch_of_a_job_at_its_real_path_reads_there() {
+    let test = "in_a_tree_view_a_nested_crates_fetch_of_a_job_at_its_real_path_reads_there";
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let Some((d, ssh)) = same_path_view_node(&root, test) else {
+        return;
+    };
+    let top = nested_crate(&root.join("trees"));
+    cir_root(&root);
+    let fetch = ["--root", "../../cir", "--fetch", "sub/target/debug/tiny"];
+    let out = nested_build(&d, &ssh, &root, &top, &fetch);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.lines()
+            .any(|l| l.starts_with(VIEW_NOT_USED) && l.contains("not beside the job's tree")),
+        "{err}"
+    );
+    fetched_from_the_real_path(&top, &out);
+}
+
+/// The same fetch after the same job on a node without a tree view.
+#[test]
+fn at_the_real_path_a_nested_crates_fetch_reads_where_the_job_built() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (d, ssh) = same_path_node(&root);
+    let top = nested_crate(&root);
+    let out = nested_build(&d, &ssh, &root, &top, &["--fetch", "sub/target/debug/tiny"]);
+    fetched_from_the_real_path(&top, &out);
 }

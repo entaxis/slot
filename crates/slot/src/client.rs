@@ -717,7 +717,7 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
                 code = match top.as_deref() {
                     Some(top) if req.workspace.is_some() && code == 0 && !s.fetch.is_empty() => {
                         came_back = true;
-                        fetch(host, top, &mirror_path(top, &req, s), s)
+                        fetch(host, top, &mirror_path(top, &req, s), &job_target(), s)
                     }
                     _ => code,
                 };
@@ -924,6 +924,27 @@ fn built_in() -> String {
     }
 }
 
+/// The job's target directory on the server and where the job built in
+/// it, from its `start` frame: what `slot --fetch` reads
+/// ([`fetch_source`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobTarget {
+    /// The target directory, which the job's output names; empty when the
+    /// server reported none.
+    pub dir: String,
+    /// Where the job built: [`crate::view::TARGET`] in `dir` for a job in a
+    /// tree view, else `dir` ([`built_in`]).
+    pub built: String,
+}
+
+/// The [`JobTarget`] of the job that ran.
+fn job_target() -> JobTarget {
+    JobTarget {
+        dir: JOB_TARGET.lock().map(|t| t.clone()).unwrap_or_default(),
+        built: built_in(),
+    }
+}
+
 /// The job's id on the server, from its `start` frame; 0 before it.
 static JOB_ID: AtomicI64 = AtomicI64::new(0);
 
@@ -940,10 +961,15 @@ fn job_used() -> Option<(u64, u64)> {
     JOB_USED.lock().ok().and_then(|u| *u)
 }
 
-/// Where `slot --fetch <path>` reads `path` on the server: under the job's
-/// target directory for `target` and `target/…`, under the workspace mirror
-/// for anything else. `None` with the reason when the path cannot be fetched.
-pub fn fetch_source(path: &str, mirror: &str, target_dir: &str) -> Result<String, String> {
+/// Where `slot --fetch <path>` reads `path` on the server: where the job
+/// built (`job.built`) for `target` and `target/…`, under the workspace
+/// mirror for anything else. A path of the mirror in the job's target
+/// directory, which a same-path job's tree names by its own path (`sub/target`
+/// of a crate built with `--manifest-path sub/Cargo.toml`), is read where
+/// the job built in it too: in a tree view that is `.slot-view` there, and
+/// nothing is at the path itself. `Err` with the reason when the path
+/// cannot be fetched.
+pub fn fetch_source(path: &str, mirror: &str, job: &JobTarget) -> Result<String, String> {
     let p = Path::new(path);
     if path.is_empty() || p.is_absolute() {
         return Err(format!(
@@ -959,20 +985,29 @@ pub fn fetch_source(path: &str, mirror: &str, target_dir: &str) -> Result<String
     let first = parts
         .next()
         .map(|c| c.as_os_str().to_string_lossy().into_owned());
+    let under = |dir: &str, rest: &Path| {
+        if rest.as_os_str().is_empty() {
+            dir.to_string()
+        } else {
+            format!("{dir}/{}", rest.display())
+        }
+    };
     if first.as_deref() == Some("target") {
-        if target_dir.is_empty() {
+        if job.built.is_empty() {
             return Err(format!(
                 "`{path}`: the server did not report its target directory (slot 0.8.0 or later needed there)"
             ));
         }
-        let rest = parts.as_path().to_string_lossy().into_owned();
-        return Ok(if rest.is_empty() {
-            target_dir.to_string()
-        } else {
-            format!("{target_dir}/{rest}")
-        });
+        return Ok(under(&job.built, parts.as_path()));
     }
-    Ok(format!("{mirror}/{path}"))
+    let at = format!("{mirror}/{path}");
+    if !job.dir.is_empty()
+        && job.built != job.dir
+        && let Ok(rest) = Path::new(&at).strip_prefix(&job.dir)
+    {
+        return Ok(under(&job.built, rest));
+    }
+    Ok(at)
 }
 
 /// Same-path mode is on and `top` lies under the same-path root
@@ -1026,14 +1061,15 @@ fn mirror_path(top: &Path, req: &Request, s: &Settings) -> String {
 /// takes the node's content and type: `--force` lets rsync remove a local
 /// directory that is not empty where the node has a file or a link. Local
 /// entries the node lacks stay. A file fetched under `target/` removes the
-/// local copies it supersedes ([`artifacts::prune_fetched`]). `target/…`
-/// is read where the job built ([`built_in`]). Returns 0, or 1 after
-/// printing which path failed.
-fn fetch(host: &str, top: &Path, mirror: &str, s: &Settings) -> i32 {
-    let target_dir = built_in();
+/// local copies it supersedes ([`artifacts::prune_fetched`]). A path in
+/// the job's target directory is read where the job built there
+/// (`job`, [`fetch_source`]); a target directory fetched as a whole gets
+/// that directory's content. A path missing on the node is named with the
+/// place it was read. Returns 0, or 1 after printing which path failed.
+fn fetch(host: &str, top: &Path, mirror: &str, job: &JobTarget, s: &Settings) -> i32 {
     let mut code = 0;
     for path in &s.fetch {
-        let src = match fetch_source(path, mirror, &target_dir) {
+        let src = match fetch_source(path, mirror, job) {
             Ok(src) => src,
             Err(e) => {
                 eprintln!("slot: fetch {e}");
@@ -1043,19 +1079,33 @@ fn fetch(host: &str, top: &Path, mirror: &str, s: &Settings) -> i32 {
         };
         let dst = top.join(path);
         let parent = dst.parent().unwrap_or(top);
+        // rsync names what it copies into a directory by the source's name.
+        // A target directory read from where the job built has another
+        // (`.slot-view`, the node's cache): its content goes to `dst`.
+        let (from, into) = if Path::new(&src).file_name() == dst.file_name() {
+            (src.clone(), parent)
+        } else {
+            (format!("{src}/"), dst.as_path())
+        };
         let st = Command::new("rsync")
             .args(["-a", "--mkpath", "--force", "-e"])
             .arg(s.ssh.join(" "))
-            .arg(format!("{host}:{src}"))
-            .arg(format!("{}/", parent.display()))
+            .arg(format!("{host}:{from}"))
+            .arg(format!("{}/", into.display()))
             .status();
         match st {
             Ok(st) if st.success() => {
                 let pruned = artifacts::prune_fetched(top, path);
                 eprintln!("slot: fetched {path}{}", pruned.suffix());
             }
+            Ok(st) if st.code() == Some(artifacts::RSYNC_PARTIAL) => {
+                eprintln!(
+                    "slot: fetch `{path}`: {host}:{src} is missing or unreadable (rsync exited with {st})"
+                );
+                code = 1;
+            }
             Ok(st) => {
-                eprintln!("slot: fetch `{path}`: rsync exited with {st}");
+                eprintln!("slot: fetch `{path}` from {host}:{src}: rsync exited with {st}");
                 code = 1;
             }
             Err(e) => {
@@ -2740,25 +2790,121 @@ mod tests {
         assert_eq!(sync_failed(""), "sync failed");
     }
 
+    /// A job that built in its target directory itself.
+    fn built_at(dir: &str) -> JobTarget {
+        JobTarget {
+            dir: dir.into(),
+            built: dir.into(),
+        }
+    }
+
     #[test]
     fn fetch_source_maps_target_to_the_job_target_dir() {
         let t = "/srv/cache/target/abc";
+        let j = built_at(t);
         let m = "ws/abc";
         assert_eq!(
-            fetch_source("target/debug/ess", m, t),
+            fetch_source("target/debug/ess", m, &j),
             Ok("/srv/cache/target/abc/debug/ess".into())
         );
-        assert_eq!(fetch_source("target", m, t), Ok(t.into()));
-        assert_eq!(fetch_source("bin/tool", m, t), Ok("ws/abc/bin/tool".into()));
+        assert_eq!(fetch_source("target", m, &j), Ok(t.into()));
         assert_eq!(
-            fetch_source("targets/x", m, t),
+            fetch_source("bin/tool", m, &j),
+            Ok("ws/abc/bin/tool".into())
+        );
+        assert_eq!(
+            fetch_source("targets/x", m, &j),
             Ok("ws/abc/targets/x".into())
         );
         for bad in ["", "/etc/passwd", "../x", "target/../../x", "./x"] {
-            assert!(fetch_source(bad, m, t).is_err(), "{bad}");
+            assert!(fetch_source(bad, m, &j).is_err(), "{bad}");
         }
-        let old = fetch_source("target/debug/ess", m, "").unwrap_err();
+        let old = fetch_source("target/debug/ess", m, &JobTarget::default()).unwrap_err();
         assert!(old.contains("0.8.0"), "{old}");
+    }
+
+    /// A same-path job of a nested crate (`--manifest-path sub/Cargo.toml`)
+    /// in a tree view built in `.slot-view` of `sub/target`: every path in
+    /// that target directory is read there, the directory itself too, and
+    /// any other path of the tree at its own place. At the real path the
+    /// job built in `sub/target` itself, where the path is read.
+    #[test]
+    fn fetch_source_reads_a_nested_target_dir_where_the_job_built() {
+        let m = "/work/spec";
+        let view = JobTarget {
+            dir: "/work/spec/sub/target".into(),
+            built: "/work/spec/sub/target/.slot-view".into(),
+        };
+        let at = |p: &str, j: &JobTarget| fetch_source(p, m, j).unwrap();
+        assert_eq!(
+            at("sub/target/release/spec-lsp", &view),
+            "/work/spec/sub/target/.slot-view/release/spec-lsp"
+        );
+        assert_eq!(at("sub/target", &view), view.built);
+        assert_eq!(
+            at("target/release/spec-lsp", &view),
+            "/work/spec/sub/target/.slot-view/release/spec-lsp"
+        );
+        for other in ["sub/targets/x", "sub/src/main.rs", "other/target/x"] {
+            assert_eq!(at(other, &view), format!("{m}/{other}"), "{other}");
+        }
+        let real = built_at("/work/spec/sub/target");
+        assert_eq!(
+            at("sub/target/release/spec-lsp", &real),
+            "/work/spec/sub/target/release/spec-lsp"
+        );
+        // A mirror's job builds in the node's cache, which no path of the
+        // mirror names.
+        let cache = JobTarget {
+            dir: "/srv/cache/target/abc".into(),
+            built: "/srv/cache/target/abc/.slot-view".into(),
+        };
+        assert_eq!(
+            fetch_source("sub/target/debug/x", "ws/abc", &cache),
+            Ok("ws/abc/sub/target/debug/x".into())
+        );
+    }
+
+    /// `slot --fetch sub/target` after a job in a tree view: the content
+    /// of `.slot-view` lands in `sub/target`, not in `sub/.slot-view`. A
+    /// path the job did not build fails and names where it was read.
+    #[test]
+    fn a_fetched_target_dir_gets_the_content_of_where_the_job_built() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let home = root.join("node");
+        let built = home.join("ws/abc/sub/target/.slot-view");
+        std::fs::create_dir_all(built.join("debug")).unwrap();
+        std::fs::write(built.join("debug/tool"), "tool").unwrap();
+        let script = root.join("ssh.sh");
+        std::fs::write(
+            &script,
+            "home=$1; shift 2; cd \"$home\" || exit 1\nexec \"$@\"\n",
+        )
+        .unwrap();
+        let top = root.join("tree");
+        let job = JobTarget {
+            dir: "ws/abc/sub/target".into(),
+            built: "ws/abc/sub/target/.slot-view".into(),
+        };
+        let mut s = Settings {
+            ssh: vec![
+                "sh".into(),
+                script.display().to_string(),
+                home.display().to_string(),
+            ],
+            fetch: vec!["sub/target".into()],
+            ..Settings::default()
+        };
+        assert_eq!(fetch("node", &top, "ws/abc", &job, &s), 0);
+        assert_eq!(
+            std::fs::read_to_string(top.join("sub/target/debug/tool")).unwrap(),
+            "tool"
+        );
+        assert!(!top.join("sub/.slot-view").exists());
+        assert!(!top.join("sub/target/.slot-view").exists());
+        s.fetch = vec!["sub/target/debug/none".into()];
+        assert_eq!(fetch("node", &top, "ws/abc", &job, &s), 1);
     }
 
     /// `slot --fetch run` over a local `run/` from an earlier fetch: every
@@ -2801,7 +2947,7 @@ mod tests {
             fetch: vec!["run".into()],
             ..Settings::default()
         };
-        assert_eq!(fetch("node", &top, "ws/abc", &s), 0);
+        assert_eq!(fetch("node", &top, "ws/abc", &JobTarget::default(), &s), 0);
         assert_eq!(
             std::fs::read_link(local.join("fresh")).unwrap(),
             Path::new("2")

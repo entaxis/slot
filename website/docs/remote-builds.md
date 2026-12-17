@@ -913,7 +913,10 @@ slot --fetch target/debug/mytool cargo build -p mytool
 
 `PATH` is relative to the repository root. A path under `target/` is read from the job's target
 directory on the server (the server sets `CARGO_TARGET_DIR` per workspace); any other path from
-the server's copy of the repository, for output a build writes into the source tree. Repeat
+the server's copy of the repository, for output a build writes into the source tree. In
+same-path mode a path in the job's own target directory, such as `sub/target/release/tool` after
+`cargo build --manifest-path sub/Cargo.toml`, is read where the job built there; in a
+[tree view](#one-path-for-every-tree-of-a-repository) that is `.slot-view` of that directory. Repeat
 `--fetch` for more paths. A fetched file under `target/` removes the older copies it supersedes,
 as [binaries that come back](#binaries-and-test-binaries-come-back) do. A fetched directory takes the server's content over what is already
 here, an entry that changed from a directory to a file or a link (or back) included; local entries

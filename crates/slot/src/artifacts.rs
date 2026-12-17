@@ -866,7 +866,7 @@ pub fn entries(out: &str) -> Vec<Entry> {
 
 /// rsync's exit status for a source it cannot read: a missing path, or one
 /// that is no directory.
-const RSYNC_PARTIAL: i32 = 23;
+pub const RSYNC_PARTIAL: i32 = 23;
 
 /// Lists the directory `rel` below `src` on the node (empty: `src` itself),
 /// not its subdirectories: one rsync with no destination, which `slot

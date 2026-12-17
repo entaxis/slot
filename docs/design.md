@@ -2117,9 +2117,12 @@ profile and target triple, and eviction, `cargo clean` and a seed copy take it a
 target directory. A same-path job's target directory was already never seeded from another tree's
 for this reason (`prepare_cache`). The output still names the target directory; the `start` frame
 adds `view_target`, and the client reads `slot --fetch target/…` and the products of `cargo build`
-from there into its own `target/…`. A client older than that field would fetch them from the
-target directory itself, so the daemon runs a cargo job in the view only when the request's
-workspace sets `reads_view_target`; an older client's job runs at its real path with
+from there into its own `target/…`; so is any fetch path in the job's target directory, such as
+`sub/target/…` of a crate built with `--manifest-path sub/Cargo.toml` (0.63.0 read that at the
+path itself, where the job built nothing:
+`in_a_tree_view_a_nested_crates_fetch_reads_where_the_job_built`). A client older than that field
+would fetch them from the target directory itself, so the daemon runs a cargo job in the view
+only when the request's workspace sets `reads_view_target`; an older client's job runs at its real path with
 `slot: warning: tree view not used: the client predates the view's own target directory …`. Two
 jobs of one tree, one in the view and one at its real path, still wait for each other's target
 directory (`target_free`), as before. The tests:
