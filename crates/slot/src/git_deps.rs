@@ -6,20 +6,30 @@
 //! (`cargo_fetch.rs`) runs there too, and only for a cargo command the
 //! client sends itself, not for a wrapper's inner cargo call.
 //!
-//! So before a job is placed on a node the client reads every `Cargo.lock`
-//! of the checkout (the ones the sync sends) and takes the `git+` sources
-//! and their locked revisions. `cargo metadata --offline` in the lock
+//! So before a job's tree is synced to a node the client reads every
+//! `Cargo.lock` of the checkout (the ones the sync sends) and takes the
+//! `git+` sources and their locked revisions; a lock file without one whose
+//! workspace members have a git dependency (a manifest changed, the lock
+//! file not yet) counts too. `cargo metadata --offline` in the lock
 //! file's directory names the database entry cargo keeps each source in
 //! (`$CARGO_HOME/git/db/<name>-<hash>`, from its checkout's path); when one
-//! is missing, or does not hold the revision, `cargo fetch --locked` runs
-//! here first, with this machine's credentials and outside the pool. Only
-//! that entry of each source counts: another entry of the same name (a fork
-//! that holds the same commit) never does. The client asks the node which
-//! of those entries lack their revision (`slot __cargo-git`), takes only
+//! is missing, does not hold the revision, or the lock file is out of
+//! date, `cargo fetch` runs here first, outside the pool, with git and the
+//! checkout's own credential and URL settings and none of the account's
+//! (`fetch_env`): `--locked` for a job that passes it, else cargo updates
+//! the lock file as a build here would, and the sync sends the new one.
+//! Only that entry of each source counts: another entry of the same name
+//! (a fork that holds the same commit) never does. A source that is still
+//! not here keeps the job from leaving, named in its reason. The client
+//! asks the node which of those entries lack their revision
+//! (`slot __cargo-git`), takes only
 //! answers it asked for, and copies those entries' objects, refs and
 //! `HEAD` into the node account's `~/.cargo/git/db`, over the same ssh and
-//! rsync as the sync. cargo on the node then finds the locked revision and
-//! does not fetch. No `config`, hook, `info/` or `FETCH_HEAD` crosses.
+//! rsync as the sync; a probe or copy that fails keeps the job here too.
+//! cargo on the node then finds every locked revision and does not fetch,
+//! so the node needs no credential and no way to the forge. No `config`,
+//! hook, `info/` or `FETCH_HEAD` of an entry crosses. The checkout's git
+//! settings go into the environment of the fetch here only.
 //!
 //! A source on a remote deny list keeps the job on this machine with the
 //! reason `git dependency denied: <source>`. The lists are the never-sync
@@ -174,10 +184,9 @@ pub fn parse_lock(text: &str) -> Result<Vec<Source>, String> {
     Ok(out)
 }
 
-/// The lock files of the checkout at `top` that a sync sends (tracked, or
-/// untracked and not ignored); without git, the nearest one from `cwd` up
-/// to `top`.
-pub fn lock_files(top: &Path, cwd: &Path) -> Vec<PathBuf> {
+/// The files named `name` of the checkout at `top` that a sync sends
+/// (tracked, or untracked and not ignored), sorted; `None` without git.
+fn sent_files(top: &Path, name: &str) -> Option<Vec<PathBuf>> {
     let out = Command::new("git")
         .env("LC_ALL", "C")
         .arg("-C")
@@ -189,20 +198,14 @@ pub fn lock_files(top: &Path, cwd: &Path) -> Vec<PathBuf> {
             "--others",
             "--exclude-standard",
             "--",
-            "Cargo.lock",
-            "**/Cargo.lock",
+            name,
+            &format!("**/{name}"),
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()
-        .filter(|o| o.status.success());
-    let Some(out) = out else {
-        return crate::cargo_fetch::lock_dir(cwd, top)
-            .map(|d| d.join("Cargo.lock"))
-            .into_iter()
-            .collect();
-    };
+        .filter(|o| o.status.success())?;
     let mut files: Vec<PathBuf> = out
         .stdout
         .split(|b| *b == 0)
@@ -212,7 +215,71 @@ pub fn lock_files(top: &Path, cwd: &Path) -> Vec<PathBuf> {
         .collect();
     files.sort();
     files.dedup();
-    files
+    Some(files)
+}
+
+/// The lock files of the checkout at `top` that a sync sends (tracked, or
+/// untracked and not ignored); without git, the nearest one from `cwd` up
+/// to `top`.
+pub fn lock_files(top: &Path, cwd: &Path) -> Vec<PathBuf> {
+    sent_files(top, "Cargo.lock").unwrap_or_else(|| {
+        crate::cargo_fetch::lock_dir(cwd, top)
+            .map(|d| d.join("Cargo.lock"))
+            .into_iter()
+            .collect()
+    })
+}
+
+/// The manifests of the checkout at `top` that a sync sends; without git,
+/// the `Cargo.toml` of each of `dirs`.
+pub fn manifest_files(top: &Path, dirs: &[PathBuf]) -> Vec<PathBuf> {
+    sent_files(top, "Cargo.toml").unwrap_or_else(|| {
+        dirs.iter()
+            .map(|d| d.join("Cargo.toml"))
+            .filter(|p| p.is_file())
+            .collect()
+    })
+}
+
+/// Whether the manifest text `text` may name a git dependency: a table
+/// with a string `git` key anywhere in it (`[dependencies]`,
+/// `[workspace.dependencies]`, a target's, `[patch.<source>]`). Only a
+/// first look: a `git` key in package metadata says yes too, and `cargo
+/// metadata` decides (`unlocked`). A text that does not parse says no:
+/// cargo names what is wrong with it where the job runs.
+pub fn manifest_names_git(text: &str) -> bool {
+    fn walk(t: &toml::Table) -> bool {
+        t.get("git").is_some_and(toml::Value::is_str)
+            || t.values().any(|v| match v {
+                toml::Value::Table(t) => walk(t),
+                toml::Value::Array(a) => a.iter().filter_map(toml::Value::as_table).any(walk),
+                _ => false,
+            })
+    }
+    toml::from_str::<toml::Table>(text).is_ok_and(|t| walk(&t))
+}
+
+/// The `git+` sources of the dependencies of the workspace members in
+/// `cargo metadata --no-deps` output (`?rev=`, `?branch=` or `?tag=` kept,
+/// no `#`), each once.
+pub fn metadata_git_dependencies(json: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = v
+        .get("packages")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.get("dependencies")?.as_array())
+        .flatten()
+        .filter_map(|d| d.get("source")?.as_str())
+        .filter(|s| s.starts_with("git+"))
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// What the lock files of a checkout name.
@@ -1192,8 +1259,8 @@ fn run_bounded(cmd: &mut Command, deadline: Instant) -> Result<(bool, String, St
 }
 
 /// A cargo command in `dir` outside the pool, with this machine's
-/// environment and network.
-fn cargo_cmd(cargo: &[String], dir: &Path, args: &[&str]) -> Command {
+/// environment and network, and `env` ([`fetch_env`]) beside it.
+fn cargo_cmd(cargo: &[String], dir: &Path, args: &[&str], env: &[(String, String)]) -> Command {
     let (prog, pre) = cargo
         .split_first()
         .map_or(("cargo", &[][..]), |(p, a)| (p.as_str(), a));
@@ -1203,8 +1270,84 @@ fn cargo_cmd(cargo: &[String], dir: &Path, args: &[&str]) -> Command {
         .current_dir(dir)
         .env("SLOT_SHIM_OFF", "1")
         .env_remove("SLOT_HOST")
-        .env_remove("CARGO_NET_OFFLINE");
+        .env_remove("CARGO_NET_OFFLINE")
+        .envs(env.iter().map(|(k, v)| (k, v)));
     c
+}
+
+/// The settings of the checkout at `top` that say how git reaches a
+/// remote: its own `credential.*` and `url.*` keys (`git config --local`),
+/// in the order of its file. Empty when `top` is no checkout or names none.
+pub fn checkout_git_settings(top: &Path) -> Vec<(String, String)> {
+    Command::new("git")
+        .env("LC_ALL", "C")
+        .arg("-C")
+        .arg(top)
+        .args([
+            "config",
+            "--local",
+            "--null",
+            "--get-regexp",
+            r"^(credential|url)\.",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_config_null(&o.stdout))
+        .unwrap_or_default()
+}
+
+/// The `(key, value)` pairs of `git config --null --get-regexp` output:
+/// `key\nvalue\0` each, or `key\0` for a key without a value, which git
+/// reads as `true`.
+pub fn parse_config_null(out: &[u8]) -> Vec<(String, String)> {
+    out.split(|b| *b == 0)
+        .filter(|r| !r.is_empty())
+        .map(|r| {
+            let r = String::from_utf8_lossy(r);
+            r.split_once('\n').map_or_else(
+                || (r.to_string(), "true".to_string()),
+                |(k, v)| (k.to_string(), v.to_string()),
+            )
+        })
+        .collect()
+}
+
+/// The environment of the cargo calls here beside the caller's: cargo
+/// fetches a git source with git (`CARGO_NET_GIT_FETCH_WITH_CLI`), and git
+/// reads no configuration of the account or the system
+/// (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`), none of the
+/// caller's command (`GIT_CONFIG_PARAMETERS` empty, `GIT_CONFIG_COUNT`
+/// replaced), asks no program and no terminal for a password
+/// (`GIT_ASKPASS` empty, which also stops `SSH_ASKPASS`;
+/// `GIT_TERMINAL_PROMPT=0`), and gets `settings` (`checkout_git_settings`)
+/// as configuration of its command (`GIT_CONFIG_KEY_<n>`,
+/// `GIT_CONFIG_VALUE_<n>`). So a source is fetched only as the checkout's
+/// own credential helper and URL rewrites say: an account's rewrite of a
+/// forge to ssh or its helper never applies, a source the checkout has no
+/// helper for is fetched without a credential, and one that needs a
+/// credential the checkout does not give fails. Only these cargo calls get
+/// it; the job's environment never does.
+pub fn fetch_env(settings: &[(String, String)]) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = [
+        ("CARGO_NET_GIT_FETCH_WITH_CLI", "true"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_PARAMETERS", ""),
+        ("GIT_ASKPASS", ""),
+        ("GIT_TERMINAL_PROMPT", "0"),
+    ]
+    .iter()
+    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+    .collect();
+    for (i, (k, v)) in settings.iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{i}"), k.clone()));
+        env.push((format!("GIT_CONFIG_VALUE_{i}"), v.clone()));
+    }
+    env.push(("GIT_CONFIG_COUNT".to_string(), settings.len().to_string()));
+    env
 }
 
 /// The database entry cargo keeps each `git+` source of `cargo metadata`'s
@@ -1253,12 +1396,14 @@ fn cargo_entries(
     cargo: &[String],
     dir: &Path,
     checkouts: &Path,
+    env: &[(String, String)],
     deadline: Instant,
 ) -> Option<Vec<(String, String)>> {
     let mut c = cargo_cmd(
         cargo,
         dir,
         &["metadata", "--format-version", "1", "--locked", "--offline"],
+        env,
     );
     match run_bounded(&mut c, deadline) {
         Ok((true, out, _)) => Some(metadata_entries(&out, checkouts)),
@@ -1266,23 +1411,92 @@ fn cargo_entries(
     }
 }
 
-/// The database entries the lock files `locks` name, each the one cargo
-/// keeps that source in and holding its revision in this machine's
-/// database `db`. A lock file whose entries cargo cannot name offline, or
-/// that lack a revision, gets one `cargo fetch --locked` here with `cargo`
-/// (the job's cargo and toolchain), outside the pool and with this
-/// machine's credentials. The second value says what could not be had.
+/// The git dependencies of the workspace members in `dir` that its lock
+/// file, which names no `git+` source, does not lock: none when no manifest
+/// of `manifests` below `dir` names a `git` key (`manifest_names_git`),
+/// else what `cargo metadata --no-deps --offline` lists (it reads only the
+/// members' manifests). None when cargo fails there: the job's own cargo
+/// says why where it runs.
+pub fn unlocked(
+    cargo: &[String],
+    dir: &Path,
+    manifests: &[PathBuf],
+    env: &[(String, String)],
+    deadline: Instant,
+) -> Vec<String> {
+    let named = manifests
+        .iter()
+        .filter(|m| m.starts_with(dir))
+        .any(|m| std::fs::read_to_string(m).is_ok_and(|t| manifest_names_git(&t)));
+    if !named {
+        return Vec::new();
+    }
+    let mut c = cargo_cmd(
+        cargo,
+        dir,
+        &[
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+        ],
+        env,
+    );
+    match run_bounded(&mut c, deadline) {
+        Ok((true, out, _)) => metadata_git_dependencies(&out),
+        _ => Vec::new(),
+    }
+}
+
+/// A lock file's directory whose git sources go to the node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pending {
+    /// The directory of the `Cargo.lock`.
+    pub dir: PathBuf,
+    /// The `git+` sources the lock file names.
+    pub sources: Vec<Source>,
+    /// Git dependencies of its workspace's members the lock file does not
+    /// name (`unlocked`): the lock file is out of date.
+    pub unlocked: Vec<String>,
+}
+
+/// What `prepare` brought here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Prepared {
+    /// The database entries the node needs, each holding its revision here.
+    pub wanted: Vec<Wanted>,
+    /// Each git source that is not here after the fetch, with why.
+    pub missing: Vec<String>,
+    /// The lock files the fetch here changed.
+    pub updated: Vec<PathBuf>,
+}
+
+/// The database entries the lock files of `pending` name, each the one
+/// cargo keeps that source in and holding its revision in this machine's
+/// database `db`. A lock file whose entries cargo cannot name offline, that
+/// lack a revision, or that is out of date gets one `cargo fetch` here
+/// with `cargo` (the job's cargo and toolchain) and `env` (`fetch_env`),
+/// outside the pool: `--locked` when the job is `locked`, else cargo
+/// updates the lock file as it would in a build here, and its sources are
+/// read again. Every source that is still not here is in `missing`.
 pub fn prepare(
-    locks: &[(PathBuf, Vec<Source>)],
+    pending: &[Pending],
     db: &Path,
     cargo: &[String],
+    env: &[(String, String)],
+    locked: bool,
     deadline: Instant,
-) -> (Vec<Wanted>, Vec<String>) {
-    let mut wanted = Vec::new();
-    let mut notes = Vec::new();
+) -> Prepared {
+    let mut p = Prepared::default();
     let checkouts = db.with_file_name("checkouts");
-    for (dir, sources) in locks {
-        let pick = |map: &[(String, String)]| -> Vec<Option<String>> {
+    let what = crate::cargo_fetch::label(locked);
+    for d in pending {
+        let dir = &d.dir;
+        let entries = |sources: &[Source]| -> Vec<Option<String>> {
+            let Some(map) = cargo_entries(cargo, dir, &checkouts, env, deadline) else {
+                return vec![None; sources.len()];
+            };
             sources
                 .iter()
                 .map(|s| {
@@ -1294,43 +1508,72 @@ pub fn prepare(
                 })
                 .collect()
         };
-        let mut have = cargo_entries(cargo, dir, &checkouts, deadline)
-            .map_or_else(|| vec![None; sources.len()], |m| pick(&m));
-        if have.iter().any(Option::is_none) {
-            let mut c = cargo_cmd(cargo, dir, &["fetch", "--locked"]);
-            match run_bounded(&mut c, deadline) {
-                Ok((true, _, _)) => {
-                    have = cargo_entries(cargo, dir, &checkouts, deadline)
-                        .map_or_else(|| vec![None; sources.len()], |m| pick(&m));
-                }
-                Ok((false, _, tail)) => notes.push(format!(
-                    "cargo fetch --locked in {} failed: {tail}",
-                    dir.display()
-                )),
-                Err(e) => notes.push(format!(
-                    "cargo fetch --locked in {} failed: {e}",
-                    dir.display()
-                )),
+        let mut sources = d.sources.clone();
+        let mut have = if d.unlocked.is_empty() {
+            entries(&sources)
+        } else {
+            Vec::new()
+        };
+        if !d.unlocked.is_empty() || have.iter().any(Option::is_none) {
+            let lock = dir.join("Cargo.lock");
+            let before = std::fs::read(&lock).ok();
+            let mut c = cargo_cmd(cargo, dir, crate::cargo_fetch::fetch_args(locked), env);
+            let failed = match run_bounded(&mut c, deadline) {
+                Ok((true, _, _)) => None,
+                Ok((false, _, tail)) => Some(tail),
+                Err(e) => Some(e),
+            };
+            if let Some(why) = failed {
+                let why = format!("{what} in {} failed: {why}", dir.display());
+                p.missing.extend(
+                    d.unlocked
+                        .iter()
+                        .map(|u| format!("{u}, not in {}: {why}", lock.display())),
+                );
+                p.missing.extend(
+                    d.sources
+                        .iter()
+                        .map(|s| format!("{}#{}: {why}", s.url, s.rev)),
+                );
+                continue;
             }
+            let after = std::fs::read(&lock).ok();
+            if after != before {
+                p.updated.push(lock.clone());
+                match after.map(|b| parse_lock(&String::from_utf8_lossy(&b))) {
+                    Some(Ok(s)) => sources = s,
+                    Some(Err(e)) => {
+                        p.missing.push(format!("lock file {}: {e}", lock.display()));
+                        continue;
+                    }
+                    None => {
+                        p.missing
+                            .push(format!("lock file {} is gone after {what}", lock.display()));
+                        continue;
+                    }
+                }
+            }
+            have = entries(&sources);
         }
         for (s, e) in sources.iter().zip(have) {
             match e {
-                Some(entry) => wanted.push(Wanted {
+                Some(entry) => p.wanted.push(Wanted {
                     entry,
                     rev: s.rev.clone(),
                 }),
-                None => notes.push(format!(
-                    "{}#{} has no entry in {}",
+                None => p.missing.push(format!(
+                    "{}#{}: in no entry of {} after {what} in {}",
                     s.url,
                     s.rev,
-                    db.display()
+                    db.display(),
+                    dir.display()
                 )),
             }
         }
     }
-    wanted.sort();
-    wanted.dedup();
-    (wanted, notes)
+    p.wanted.sort();
+    p.wanted.dedup();
+    p
 }
 
 /// The words of the node's step: `<entry>:<rev>` each.
@@ -1392,41 +1635,32 @@ pub fn missing_of(text: &str, wanted: &[Wanted]) -> Result<Vec<String>, String> 
     Ok(out)
 }
 
-/// Why `carry` did not bring the git dependencies.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CarryError {
-    /// The job must not go to the node: a denied source, a list or lock
-    /// file the check cannot read, an answer the job did not ask for.
-    Refuse(String),
-    /// Nothing was copied, and the job goes as before.
-    Skip(String),
-}
+/// Start of the reason of a job whose git dependencies cannot reach the
+/// node: the job does not leave this machine.
+pub const NOT_HERE_PREFIX: &str = "git dependency not here: ";
 
-/// Asks the node which of `wanted` it lacks: `Skip` when it cannot answer
-/// (an older slot), `Refuse` when it answers what the job did not ask.
+/// Asks the node which of `wanted` it lacks; an error when it cannot
+/// answer (an older slot) or answers what the job did not ask.
 fn ask_node(
     r: &sync::Remote<'_>,
     wanted: &[Wanted],
     deadline: Instant,
-) -> Result<Vec<String>, CarryError> {
-    let (ssh, opts) = r
-        .ssh
-        .split_first()
-        .ok_or_else(|| CarryError::Skip("no ssh command".into()))?;
+) -> Result<Vec<String>, String> {
+    let (ssh, opts) = r.ssh.split_first().ok_or("no ssh command")?;
     let mut c = Command::new(ssh);
     c.args(opts)
         .arg(r.host)
         .arg(r.remote_slot)
         .arg("__cargo-git")
         .args(probe_words(wanted));
-    let (ok, out, tail) = run_bounded(&mut c, deadline).map_err(CarryError::Skip)?;
+    let (ok, out, tail) = run_bounded(&mut c, deadline)?;
     if !ok {
-        return Err(CarryError::Skip(format!(
+        return Err(format!(
             "{} did not say which it holds (an older slot there?): {tail}",
             r.host
-        )));
+        ));
     }
-    missing_of(&out, wanted).map_err(CarryError::Refuse)
+    missing_of(&out, wanted)
 }
 
 /// Copies each of `missing` with `copy`, each after its own `recheck`: a
@@ -1434,9 +1668,9 @@ fn ask_node(
 /// next entry.
 fn copy_each(
     missing: &[String],
-    mut recheck: impl FnMut() -> Result<(), CarryError>,
-    mut copy: impl FnMut(&str) -> Result<(), CarryError>,
-) -> Result<(), CarryError> {
+    mut recheck: impl FnMut() -> Result<(), String>,
+    mut copy: impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
     for entry in missing {
         recheck()?;
         copy(entry)?;
@@ -1444,11 +1678,52 @@ fn copy_each(
     Ok(())
 }
 
+/// The lock files of the checkout at `top` whose git sources go to the
+/// node: those that name one, and those whose workspace members have a
+/// git dependency the lock file does not name (`unlocked`).
+fn pending(top: &Path, locks: &Locks, cargo: &[String], deadline: Instant) -> Vec<Pending> {
+    let mut out: Vec<Pending> = locks
+        .found
+        .iter()
+        .map(|(dir, sources)| Pending {
+            dir: dir.clone(),
+            sources: sources.clone(),
+            unlocked: Vec::new(),
+        })
+        .collect();
+    let plain: Vec<&PathBuf> = locks
+        .dirs
+        .iter()
+        .filter(|d| !locks.found.iter().any(|(f, _)| f == *d))
+        .collect();
+    if plain.is_empty() {
+        return out;
+    }
+    let manifests = manifest_files(top, &locks.dirs);
+    for dir in plain {
+        let unlocked = unlocked(cargo, dir, &manifests, &[], deadline);
+        if !unlocked.is_empty() {
+            out.push(Pending {
+                dir: dir.clone(),
+                sources: Vec::new(),
+                unlocked,
+            });
+        }
+    }
+    out
+}
+
 /// Brings the git dependencies of the checkout at `top` to the node of
-/// `r`: the line to print when something was copied, `Ok(None)` when
-/// nothing had to be. The sources it copies are checked against `lists`
-/// again first. `argv` names the cargo whose fetch fills this machine's
-/// database.
+/// `r`, before its tree is synced: the line to print when something was
+/// copied, `Ok(None)` when nothing had to be. Every git source of the
+/// checkout's lock files, and every git dependency of a workspace member a
+/// lock file does not name yet, is fetched here first (`prepare`, with the
+/// checkout's own git settings), and is in the node's database when the
+/// job leaves; an error names each one that cannot be, and the job does
+/// not leave. A lock file the fetch updated is read again, and its sources
+/// pass the deny check before they are sent. The sources it copies are
+/// checked against `lists` again first. `argv` names the cargo whose fetch
+/// fills this machine's database, and whether it is `--locked`.
 pub fn carry(
     top: &Path,
     cwd: &Path,
@@ -1456,54 +1731,76 @@ pub fn carry(
     lists: &DenyLists,
     r: &sync::Remote<'_>,
     b: &sync::Bounds,
-) -> Result<Option<String>, CarryError> {
-    let locks = checkout(top, cwd);
+) -> Result<Option<String>, String> {
+    let mut locks = checkout(top, cwd);
     let lk = Lookup::here();
     if let Some(why) = check_with(&locks, lists, &lk) {
-        return Err(CarryError::Refuse(why));
+        return Err(why);
     }
-    if locks.found.is_empty() {
+    if locks.dirs.is_empty() {
         return Ok(None);
     }
     let t0 = Instant::now();
     let deadline = t0 + LIMIT;
-    let db = db_dir(
-        lk.cargo_home
-            .as_ref()
-            .map_err(|e| CarryError::Refuse(format!("{REASON_PREFIX}{e}")))?,
-    );
     // The job's own cargo and `+toolchain` when it is a cargo command; a
-    // wrapper's inner cargo is the one on `PATH`.
+    // wrapper's inner cargo is the one on `PATH`, and may update the lock
+    // file as a build here would.
     let is_cargo = argv
         .first()
         .and_then(|a| Path::new(a).file_name())
         .is_some_and(|n| n == "cargo");
-    let cargo = if is_cargo {
-        crate::cargo_fetch::cargo_of(argv)
+    let (cargo, locked) = if is_cargo {
+        (
+            crate::cargo_fetch::cargo_of(argv),
+            crate::cargo_fetch::locked(argv),
+        )
     } else {
-        vec!["cargo".to_string()]
+        (vec!["cargo".to_string()], false)
     };
-    let (wanted, notes) = prepare(&locks.found, &db, &cargo, deadline);
-    for n in &notes {
-        eprintln!("slot: git dependency not here: {n}");
-    }
-    if wanted.is_empty() {
+    let pending = pending(top, &locks, &cargo, deadline);
+    if pending.is_empty() {
         return Ok(None);
     }
-    let missing = ask_node(r, &wanted, deadline)?;
+    let env = fetch_env(&checkout_git_settings(top));
+    let db = db_dir(
+        lk.cargo_home
+            .as_ref()
+            .map_err(|e| format!("{NOT_HERE_PREFIX}{e}"))?,
+    );
+    let p = prepare(&pending, &db, &cargo, &env, locked, deadline);
+    for f in &p.updated {
+        eprintln!(
+            "slot: git dependencies: {} updated {}",
+            crate::cargo_fetch::label(locked),
+            f.display()
+        );
+    }
+    if !p.missing.is_empty() {
+        return Err(format!("{NOT_HERE_PREFIX}{}", p.missing.join("; ")));
+    }
+    if !p.updated.is_empty() {
+        locks = checkout(top, cwd);
+        if let Some(why) = check_with(&locks, lists, &lk) {
+            return Err(why);
+        }
+    }
+    if p.wanted.is_empty() {
+        return Ok(None);
+    }
+    let not_sent = |e: String| format!("{NOT_HERE_PREFIX}not copied to {}: {e}", r.host);
+    let missing = ask_node(r, &p.wanted, deadline).map_err(not_sent)?;
     if missing.is_empty() {
         return Ok(None);
     }
     // The lists are read again before each entry is copied: a source
     // denied since the check above, or since the entry before, is not sent.
     let recheck = || {
-        let now = self::lists()
-            .map_err(|e| CarryError::Refuse(format!("{REASON_PREFIX}list unreadable ({e})")))?;
-        check_with(&locks, &now, &lk).map_or(Ok(()), |why| Err(CarryError::Refuse(why)))
+        let now = self::lists().map_err(|e| format!("{REASON_PREFIX}list unreadable ({e})"))?;
+        check_with(&locks, &now, &lk).map_or(Ok(()), Err)
     };
     let copy = |entry: &str| {
         sync::copy_db_entry(&db.join(entry), entry, r, b)
-            .map_err(|e| CarryError::Skip(format!("{entry}: {e:#}")))
+            .map_err(|e| not_sent(format!("{entry}: {e:#}")))
     };
     copy_each(&missing, recheck, copy)?;
     Ok(Some(format!(
@@ -1717,6 +2014,20 @@ mod tests {
         let path = dir.join(format!("{name}.sh"));
         std::fs::write(&path, body).unwrap();
         vec!["sh".into(), path.into()]
+    }
+
+    /// The lock files of `locks` that name a git source, as `prepare`
+    /// takes them.
+    fn pending_of(locks: &Locks) -> Vec<Pending> {
+        locks
+            .found
+            .iter()
+            .map(|(dir, sources)| Pending {
+                dir: dir.clone(),
+                sources: sources.clone(),
+                unlocked: Vec::new(),
+            })
+            .collect()
     }
 
     /// Locks naming `urls` (with [`REV`]) in one lock file in `dir`.
@@ -2033,10 +2344,17 @@ mod tests {
             "cargo".to_string(),
         ];
         let deadline = Instant::now() + Duration::from_secs(50);
-        let (wanted, notes) = prepare(&locks.found, &db_dir(&home), &cargo, deadline);
+        let p = prepare(
+            &pending_of(&locks),
+            &db_dir(&home),
+            &cargo,
+            &fetch_env(&[]),
+            true,
+            deadline,
+        );
         assert!(
-            wanted.len() == 1 && wanted[0].entry.starts_with("denied-"),
-            "{wanted:?} {notes:?}"
+            p.wanted.len() == 1 && p.wanted[0].entry.starts_with("denied-"),
+            "{p:?}"
         );
         let lists = DenyLists::parse([format!("origin:file://{}\n", denied.display()).as_str()]);
         assert!(!lists.denies(&locks.found[0].1[0]), "the lock file's URL");
@@ -2159,6 +2477,281 @@ mod tests {
         }
     }
 
+    /// The checkout's own credential and URL settings reach git as
+    /// configuration of its command, and nothing else does: no file of the
+    /// account or the system, none of the caller's entries, no program that
+    /// asks for a password. An empty helper is passed on as it is.
+    #[test]
+    fn the_checkouts_git_settings_become_the_fetchs_command_configuration() {
+        let out = b"credential.https://forge.example.helper\n\0credential.https://forge.example.helper\n!f() { echo password=x; }; f\0url.https://forge.example/team/.insteadof\nhttps://forge.example/team/\0credential.usehttppath\0";
+        let settings = parse_config_null(out);
+        assert_eq!(
+            settings,
+            [
+                ("credential.https://forge.example.helper", ""),
+                (
+                    "credential.https://forge.example.helper",
+                    "!f() { echo password=x; }; f"
+                ),
+                (
+                    "url.https://forge.example/team/.insteadof",
+                    "https://forge.example/team/"
+                ),
+                ("credential.usehttppath", "true"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+        );
+        let env = |settings: &[(String, String)]| {
+            fetch_env(settings)
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+        };
+        let closed = [
+            "CARGO_NET_GIT_FETCH_WITH_CLI=true",
+            "GIT_CONFIG_GLOBAL=/dev/null",
+            "GIT_CONFIG_NOSYSTEM=1",
+            "GIT_CONFIG_PARAMETERS=",
+            "GIT_ASKPASS=",
+            "GIT_TERMINAL_PROMPT=0",
+        ];
+        let mut want = closed.to_vec();
+        want.extend([
+            "GIT_CONFIG_KEY_0=credential.https://forge.example.helper",
+            "GIT_CONFIG_VALUE_0=",
+            "GIT_CONFIG_KEY_1=credential.https://forge.example.helper",
+            "GIT_CONFIG_VALUE_1=!f() { echo password=x; }; f",
+            "GIT_CONFIG_COUNT=2",
+        ]);
+        assert_eq!(env(&settings[..2]), want);
+        let mut want = closed.to_vec();
+        want.push("GIT_CONFIG_COUNT=0");
+        assert_eq!(
+            env(&[]),
+            want,
+            "no settings: no file and none of the caller's entries either"
+        );
+        assert_eq!(parse_config_null(b""), Vec::new());
+    }
+
+    /// The settings are the checkout's own (`--local`), read in a linked
+    /// worktree from the repository's file.
+    #[test]
+    fn the_settings_are_read_from_the_checkouts_own_file() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        git(&a, &["init", "-q"]);
+        git(&a, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        git(&a, &["config", "credential.helper", "store"]);
+        git(
+            &a,
+            &[
+                "config",
+                "url.https://m.example/.insteadOf",
+                "https://f.example/",
+            ],
+        );
+        git(&a, &["config", "user.name", "not-a-transport-setting"]);
+        git(&a, &["worktree", "add", "-q", "--detach", "../b"]);
+        let want = [
+            ("credential.helper", "store"),
+            ("url.https://m.example/.insteadof", "https://f.example/"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        assert_eq!(checkout_git_settings(&a), want);
+        assert_eq!(checkout_git_settings(&t.path().join("b")), want);
+        assert_eq!(checkout_git_settings(t.path()), Vec::new(), "no checkout");
+    }
+
+    /// A checkout set up for a forge's bot (an `insteadOf` that keeps its
+    /// organisation on https, an empty helper and the bot's helper), on an
+    /// account whose own configuration rewrites the forge to ssh and names a
+    /// person's helper for the forge and for every host. The fetch's
+    /// environment names the bot's helper and no ssh rewrite, and reads no
+    /// file of the account. git under it keeps every URL of the forge on
+    /// https: the organisation's gets the bot's helper; another source of
+    /// the forge gets only the checkout's helper too (git asks it only when
+    /// the forge demands a credential, which a public repository does not);
+    /// a source of another host gets no helper and no prompt. The person's
+    /// helper is never asked.
+    #[test]
+    fn the_fetch_takes_the_checkouts_bot_helper_and_never_the_accounts_configuration() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        let asked = dir.join("person-helper-asked");
+        let person = format!(
+            "!f() {{ touch '{}'; echo username=person; echo password=person-secret; }}; f",
+            asked.display()
+        );
+        let bot = "!f() { test \"$1\" = get || return 0; echo username=x-access-token; echo password=bot-token; }; f";
+        let account = dir.join("account-gitconfig");
+        let file = account.to_str().unwrap();
+        for (key, value) in [
+            (
+                "url.ssh://git@forge.example/.insteadOf",
+                "https://forge.example/",
+            ),
+            ("credential.https://forge.example.helper", ""),
+            ("credential.https://forge.example.helper", person.as_str()),
+            ("credential.helper", person.as_str()),
+        ] {
+            git(&dir, &["config", "--file", file, "--add", key, value]);
+        }
+        let checkout = dir.join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        git(&checkout, &["init", "-q"]);
+        git(
+            &checkout,
+            &[
+                "config",
+                "url.https://forge.example/org/.insteadOf",
+                "https://forge.example/org/",
+            ],
+        );
+        git(
+            &checkout,
+            &[
+                "config",
+                "--add",
+                "credential.https://forge.example.helper",
+                "",
+            ],
+        );
+        git(
+            &checkout,
+            &[
+                "config",
+                "--add",
+                "credential.https://forge.example.helper",
+                bot,
+            ],
+        );
+        let env = fetch_env(&checkout_git_settings(&checkout));
+        let value = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(value("CARGO_NET_GIT_FETCH_WITH_CLI"), Some("true"));
+        assert_eq!(value("GIT_CONFIG_GLOBAL"), Some("/dev/null"));
+        assert_eq!(value("GIT_CONFIG_NOSYSTEM"), Some("1"));
+        let configured: Vec<(&str, &str)> =
+            (0..value("GIT_CONFIG_COUNT").unwrap().parse().unwrap())
+                .map(|i: usize| {
+                    (
+                        value(&format!("GIT_CONFIG_KEY_{i}")).unwrap(),
+                        value(&format!("GIT_CONFIG_VALUE_{i}")).unwrap(),
+                    )
+                })
+                .collect();
+        assert_eq!(
+            configured,
+            [
+                (
+                    "url.https://forge.example/org/.insteadof",
+                    "https://forge.example/org/"
+                ),
+                ("credential.https://forge.example.helper", ""),
+                ("credential.https://forge.example.helper", bot),
+            ],
+            "the bot's helper after an empty one, no ssh rewrite"
+        );
+        // git as cargo runs it for the fetch: the caller's environment
+        // names the account's file, the fetch's environment comes after.
+        let run = |args: &[&str], input: &str| -> (bool, String) {
+            use std::io::Write as _;
+            let mut c = Command::new("git");
+            c.args(args)
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", &account)
+                .envs(env.iter().map(|(k, v)| (k, v)))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = c.spawn().unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
+        };
+        for url in [
+            "https://forge.example/org/dep.git",
+            "https://forge.example/other/public.git",
+        ] {
+            assert_eq!(
+                run(&["ls-remote", "--get-url", url], ""),
+                (true, format!("{url}\n")),
+                "stays on https"
+            );
+        }
+        let fill = |host: &str, path: &str| {
+            run(
+                &["credential", "fill"],
+                &format!("protocol=https\nhost={host}\npath={path}\n\n"),
+            )
+        };
+        for path in ["org/dep.git", "other/public.git"] {
+            let (ok, filled) = fill("forge.example", path);
+            assert!(
+                ok && filled.contains("username=x-access-token\n")
+                    && filled.contains("password=bot-token\n"),
+                "{path}: {filled}"
+            );
+        }
+        let (ok, filled) = fill("other.example", "team/dep.git");
+        assert!(!ok && !filled.contains("password="), "{filled}");
+        assert!(!asked.exists(), "the person's helper was asked");
+    }
+
+    /// A manifest may name a git dependency in any dependency table; a
+    /// `git` key is a first look only, and a text that does not parse is
+    /// cargo's to report.
+    #[test]
+    fn a_manifest_names_a_git_dependency_in_any_table() {
+        for yes in [
+            "[dependencies]\nd = { git = \"https://f.example/d\" }\n",
+            "[dependencies.d]\ngit = \"https://f.example/d\"\nrev = \"abc\"\n",
+            "[workspace.dependencies]\nd = { git = \"https://f.example/d\", rev = \"abc\" }\n",
+            "[target.'cfg(unix)'.dev-dependencies]\nd = { git = \"https://f.example/d\" }\n",
+            "[patch.crates-io]\nd = { git = \"https://f.example/d\" }\n",
+            "[package.metadata.x]\ngit = \"a first look says yes\"\n",
+        ] {
+            assert!(manifest_names_git(yes), "{yes}");
+        }
+        for no in [
+            "[package]\nname = \"a\"\nrepository = \"https://f.example/a.git\"\n",
+            "[dependencies]\nd = \"1\"\ne = { path = \"../e\" }\nf = { workspace = true }\n",
+            "[dependencies]\nd = { git = 1 }\n",
+            "[dependencies\nd = { git = \"https://f.example/d\" }\n",
+        ] {
+            assert!(!manifest_names_git(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn the_members_git_dependencies_come_from_metadata_without_deps() {
+        let json = r#"{"packages":[
+            {"name":"a","dependencies":[
+                {"name":"d","source":"git+https://f.example/d.git?rev=abc"},
+                {"name":"r","source":"registry+https://github.com/rust-lang/crates.io-index"},
+                {"name":"p","source":null}]},
+            {"name":"b","dependencies":[
+                {"name":"d","source":"git+https://f.example/d.git?rev=abc"},
+                {"name":"e","source":"git+https://f.example/e"}]}]}"#;
+        assert_eq!(
+            metadata_git_dependencies(json),
+            [
+                "git+https://f.example/d.git?rev=abc",
+                "git+https://f.example/e"
+            ]
+        );
+        assert_eq!(metadata_git_dependencies("not json"), Vec::<String>::new());
+    }
+
     #[test]
     fn a_source_denied_during_the_copy_stops_it_before_the_next_entry() {
         let missing = ["dep-1".to_string(), "dep-2".to_string()];
@@ -2169,7 +2762,7 @@ mod tests {
             || {
                 checks += 1;
                 if checks > 1 {
-                    Err(CarryError::Refuse("denied since".into()))
+                    Err("denied since".to_string())
                 } else {
                     Ok(())
                 }
@@ -2179,7 +2772,7 @@ mod tests {
                 Ok(())
             },
         );
-        assert_eq!(got, Err(CarryError::Refuse("denied since".into())));
+        assert_eq!(got, Err("denied since".to_string()));
         assert_eq!(copied, ["dep-1"]);
     }
 

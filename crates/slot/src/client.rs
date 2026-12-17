@@ -1797,6 +1797,22 @@ fn remote(
         remote_slot: &s.remote_slot,
         same_path,
     };
+    // The git dependencies the lock files of every root name, from this
+    // machine's cargo git database: the node has no way to their sources.
+    // Before the trees: the fetch here may update a lock file, which the
+    // sync then sends. A source that cannot reach the node keeps the job
+    // here. The lists are read again: what is copied is checked as it is
+    // copied.
+    let lists = crate::git_deps::lists()
+        .map_err(|e| anyhow!("{}list unreadable ({e})", crate::git_deps::REASON_PREFIX))?;
+    let roots = std::iter::once((top, cwd)).chain(extra.iter().map(|r| (r.as_path(), r.as_path())));
+    for (root, dir) in roots {
+        if let Some(line) = crate::git_deps::carry(root, dir, &req.argv, &lists, &target, &s.sync)
+            .map_err(|e| anyhow!("{e}"))?
+        {
+            eprintln!("{line}");
+        }
+    }
     let t0 = Instant::now();
     let jobs = sync::tree_jobs_dir();
     let synced = sync::sync(
@@ -1884,23 +1900,6 @@ fn remote(
         .unwrap_or_default();
     req.sync_ms = Some(millis(t0.elapsed()));
     req.sync_bytes = bytes;
-    // The git dependencies the lock files of every root name, from this
-    // machine's cargo git database: the node may have no way to their
-    // sources. The lists are read again: what is copied is checked as it
-    // is copied.
-    let lists = crate::git_deps::lists()
-        .map_err(|e| anyhow!("{}list unreadable ({e})", crate::git_deps::REASON_PREFIX))?;
-    let roots = std::iter::once((top, cwd)).chain(extra.iter().map(|r| (r.as_path(), r.as_path())));
-    for (root, dir) in roots {
-        match crate::git_deps::carry(root, dir, &req.argv, &lists, &target, &s.sync) {
-            Ok(Some(line)) => eprintln!("{line}"),
-            Ok(None) => {}
-            Err(crate::git_deps::CarryError::Skip(e)) => {
-                eprintln!("slot: git dependencies not copied to {host}: {e}");
-            }
-            Err(crate::git_deps::CarryError::Refuse(e)) => return Err(anyhow!("{e}")),
-        }
-    }
     let (vars, held) = toolchain::remote_env(
         std::env::vars(),
         |k| tc.client_env(k),

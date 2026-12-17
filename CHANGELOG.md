@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- A cargo git dependency of a remote job reaches the node or the job does not leave: the node
+  needs no credential and no way to the forge. Before, a source this machine could not fetch, a
+  node that did not answer the probe and a failed copy printed a line and the job went on, so
+  cargo on the node tried the forge and failed (`failed to authenticate`). Now each keeps the job
+  here, exit 3, with a reason that names the source:
+  `git dependency not here: <source>: <why>`.
+- A manifest that took a git dependency before its `Cargo.lock` did no longer sends the job to a
+  node that must fetch it. A lock file without a `git+` source counts when a workspace member has
+  a git dependency (`cargo metadata --no-deps --offline`, run only when a manifest the sync sends
+  has a `git` key). This machine's `cargo fetch` updates such a lock file as a build here would
+  (`slot: git dependencies: cargo fetch updated <path>`), its sources pass the deny check, and the
+  sync sends it; a job that passes `--locked` or `--frozen` gets `cargo fetch --locked` and stops
+  here instead. The git dependencies are now brought before the trees are synced.
+- The fetch here uses only the checkout's own git settings: cargo fetches with git
+  (`CARGO_NET_GIT_FETCH_WITH_CLI=true`), which gets the checkout's `credential.*` and `url.*`
+  settings (`git config --local`) as configuration of its command (`GIT_CONFIG_COUNT`) and reads
+  no file of the account or the system (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`),
+  no `GIT_CONFIG_PARAMETERS` and no askpass program or terminal (`GIT_ASKPASS=`,
+  `GIT_TERMINAL_PROMPT=0`). Before, cargo read only the account's git configuration: a checkout
+  whose credential helper is its own was fetched with the account's helper or its rewrite to
+  ssh. Now an account's rewrite or helper never applies, and a source the checkout has no helper
+  for is fetched without a credential. Only that fetch gets this environment; the job's
+  environment does not.
+
 ## 0.61.0 — 2026-12-17
 
 - A root brings the roots its own `.slot.toml` names, and those bring theirs: a job started in

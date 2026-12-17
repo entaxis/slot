@@ -228,6 +228,10 @@ target directory would move a default build away from the recorded directory.
    which ones fail. Not measured yet.
 2. **Private git dependencies.** The server needs read access to the git hosts in `Cargo.lock`.
    Options: ssh agent forwarding for `sync` only, or a read-only deploy key on the server.
+   Resolved without either: the workstation fetches each git dependency with the checkout's own
+   credentials and copies its cargo git database entry to the server, which needs no credential;
+   a source that cannot reach the server keeps the job here (`git_deps.rs`,
+   `docs/design/remote-pool.md` § 5.8).
 3. **Build scripts and tests run arbitrary code** on the server. Accepted: same trust domain as the
    workstation. The server holds no credentials beyond the deploy key.
 4. **Server sizing is unknown.** Section 1 has busy time and concurrency, not CPU-seconds per call.

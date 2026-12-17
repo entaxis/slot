@@ -690,9 +690,31 @@ a wrapper's inner cargo fetches on the node. So before every remote job, the spi
 included (their process is this client), the client reads each `Cargo.lock` the sync sends and
 maps each `git+` source to its database entry with `cargo metadata --locked --offline` (the path
 component after `/git/checkouts/` of the package's `manifest_path`), so an entry is taken only for
-the exact source URL it was made from. It runs `cargo fetch --locked` on the workstation for a
-lock file whose locked revision is in no such entry (outside the pool, `SLOT_SHIM_OFF=1`); the
-revision is looked up in the entry's pack indexes and loose objects without running git. It asks
+the exact source URL it was made from. A lock file without a `git+` source counts too when a
+workspace member has a git dependency (`cargo metadata --no-deps --offline`, asked only when a
+manifest the sync sends has a `git` key): the manifest changed and the lock file did not. It runs
+`cargo fetch` on the workstation for a lock file whose locked revision is in no such entry, or
+that is out of date (outside the pool, `SLOT_SHIM_OFF=1`), before the trees are synced: with
+`--locked` when the job passes `--locked` or `--frozen`, else cargo updates the lock file as a
+build on the workstation would, the client reads its sources again and passes them through the
+deny check, and the sync sends the new file. That fetch uses git (`CARGO_NET_GIT_FETCH_WITH_CLI`)
+with only the checkout's own `credential.*` and `url.*` settings (`git config --local`) as
+configuration of git's command (`GIT_CONFIG_COUNT`, replacing the caller's), and no file of the
+account or the system (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`), no caller's
+`GIT_CONFIG_PARAMETERS`, no askpass program (`GIT_ASKPASS=`, which also stops `SSH_ASKPASS`)
+and no terminal prompt (`GIT_TERMINAL_PROMPT=0`): a source is reached only with the checkout's
+credential helper and URL rewrites, never with an account's ssh rewrite or helper (libgit2 would
+read only the account's files); a source the checkout has no helper for is fetched without a
+credential. So no personal account of the workstation takes part in the fetch (decided
+2026-12-17); an account-wide proxy or CA setting does not reach it either. Only the fetch gets
+that environment; the job's environment does not.
+The revision is looked up in the entry's pack indexes and loose objects without running git. A
+source that is still in no entry, a fetch that fails, a node that cannot say which entries it
+holds and a copy that fails keep the job on the workstation (`git dependency not here: <source>:
+<why>`): the node holds no credential, and the job would fail there. Up to 0.61.0 those steps
+printed a line and the job went on, and a lock file without a `git+` source was not read for one.
+The job itself gets no `CARGO_NET_OFFLINE` (above): with every locked revision in its database,
+cargo on the node reaches no forge, and it still downloads registry crates the node lacks. It asks
 the node with `slot __cargo-git <entry>:<rev>…` which entries lack their revision; the node
 answers `missing <entry>` lines only (no path, no git run, a symbolic-link entry counts as
 missing), and an answer naming an entry not asked for, or any other line, refuses the job. The
@@ -712,13 +734,16 @@ cargo skips the fetch of a locked revision its database holds.
 What runs where. Before the job is placed, on the workstation and outside the pool
 (`SLOT_SHIM_OFF=1`, the rule for network work, like the node's fetch-once step): `git ls-files`
 in the checkout, `git ls-remote --get-url` and `ssh -G` (the deny check, each bounded at 10 s),
-and `cargo metadata --format-version 1 --locked --offline` and, when a revision is missing,
-`cargo fetch --locked` (bounded with the probe and the copies at 5 minutes), in the directory of
-each lock file, with the job's cargo and `+toolchain`. cargo there reads that directory's
-`.cargo/config.toml` files and `rust-toolchain.toml`, so a checkout's `build.rustc-wrapper`
-(cargo asks rustc for its version through it), its credential providers and the toolchain rustup
-installs for it run on the workstation, outside the pool, even for a job that then builds on the
-node. They take no slot; they are not routed through the pool.
+`git config --local --get-regexp` (the checkout's git settings), and
+`cargo metadata --format-version 1 --locked --offline` (and `--no-deps --offline` for a lock file
+without a `git+` source whose checkout has a manifest with a `git` key) and, when a revision is
+missing or the lock file is out of date, `cargo fetch` (bounded with the probe and the copies at
+5 minutes), in the directory of each lock file, with the job's cargo and `+toolchain`. cargo
+there reads that directory's `.cargo/config.toml` files and `rust-toolchain.toml`, so a
+checkout's `build.rustc-wrapper` (cargo asks rustc for its version through it), its credential
+providers, its credential helper and the toolchain rustup installs for it run on the
+workstation, outside the pool, even for a job that then builds on the node. They take no slot;
+they are not routed through the pool.
 
 `remote-deny` and `remote-deny-origins` may each hold `/abs/path` lines and `origin:<pattern>`
 lines (`origin` in any case, spaces around `:`, ` #` comments); any other line is a problem that
@@ -748,10 +773,13 @@ With such a replacement `cargo metadata` names the replacement's checkout for th
 file names (`git_deps::tests::a_git_source_replaced_in_cargo_config_keeps_the_job_here`), so the
 entry copied would be another repository's. The matcher is `git_deps::glob_match`; no crate in
 the lock file does `case` matching. Not covered: a git dependency's submodules (cargo keeps them
-as entries of their own names) are not copied; an IP literal or another DNS name for a denied
-host is not caught by matching; a source replacement given as `--config` on the command line or
-in a `CARGO_*` environment variable is not read; the lists can change between the check of an
-entry and the end of its copy.
+as entries of their own names) are not copied; a workspace with no `Cargo.lock` the sync lists
+(none, or one git ignores) has its git dependencies read from nowhere, so cargo on the node
+fetches them; a `[patch]` git source of a lock file that names no other git source is not looked
+for (`cargo metadata --no-deps` lists dependencies, not patches); an IP literal or another DNS
+name for a denied host is not caught by matching; a source replacement given as `--config` on
+the command line or in a `CARGO_*` environment variable is not read; the lists can change
+between the check of an entry and the end of its copy.
 
 ## 6. Jobs that stay local
 

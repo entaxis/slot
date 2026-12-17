@@ -29,7 +29,8 @@ slot cargo test -p foo
    is on `PATH` only in login shells, and `ssh host cmd` is not one.
 3. Install `rsync` on both machines.
 4. Give the server what the builds need: the toolchains (rustup, go), and read access to any
-   private git dependencies or Go modules.
+   private Go modules. A cargo git dependency needs none: this machine fetches it and copies it
+   ([below](#git-dependencies-come-from-this-machine)).
 5. Check the disk floor. A job waits while its filesystem has less than `--min-free-disk`
    (default 25 GB) free, and the client prints why. A server with a smaller disk needs a lower
    value, for example `slot serve --min-free-disk 5`, or `slot min-free-disk 5` on the running
@@ -766,38 +767,69 @@ evicted. Both features need this release of slot on the server and on the workst
 A `git+` source in a `Cargo.lock` may be reachable only from your machine: a private forge the
 server holds no credential for, or no network to. The fetch above runs on the server, and only for
 a cargo command slot sends itself; a wrapper's inner cargo call (`task check`, `make`) fetches on
-the server too.
+the server too. So the server never fetches a git dependency: this machine does, and slot copies
+what cargo needs.
 
-So before every remote job the client reads each `Cargo.lock` of the checkout that the sync sends,
-and takes the `git+` sources and their locked revisions. `cargo metadata --locked --offline` in
+Before the tree of every remote job is synced, the client reads each `Cargo.lock` of the checkout
+that the sync sends, and takes the `git+` sources and their locked revisions. A lock file that
+names no `git+` source counts too when a workspace member has a git dependency: you added one to a
+`Cargo.toml` and no cargo has updated the lock file yet. `cargo metadata --locked --offline` in
 that lock file's directory names the database entry (`<name>-<hash>`) cargo keeps for each
 source, so an entry of another URL with the same name and revision is never taken. A revision
-missing from this machine's cargo git database (`$CARGO_HOME/git/db`) gets `cargo fetch --locked`
-there, with your credentials and outside the pool. The client then asks the server which of those
-entries lack their revision, and copies only those into the server account's `~/.cargo/git/db`
-over the same ssh and rsync:
+missing from this machine's cargo git database (`$CARGO_HOME/git/db`), or a lock file that is out
+of date, gets `cargo fetch` there, outside the pool:
+
+- With `--locked` when the job passes `--locked` or `--frozen`. Otherwise cargo updates the lock
+  file as a build here would, and says so; the sync then sends the new lock file:
+
+  ```text
+  slot: git dependencies: cargo fetch updated /srv/work/app/Cargo.lock
+  ```
+
+- With git (`CARGO_NET_GIT_FETCH_WITH_CLI=true`) and only the checkout's own `credential.*` and
+  `url.*` settings (`git config --local`), passed to git as configuration of its command
+  (`GIT_CONFIG_COUNT`). git reads no configuration of your account or the system
+  (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`), none of the caller's command
+  configuration, and asks no program or terminal for a password (`GIT_ASKPASS=`,
+  `GIT_TERMINAL_PROMPT=0`). So the fetch uses the checkout's credential helper and URL rewrites
+  and never your account's: a rewrite of the forge to ssh in `~/.gitconfig` does not apply, a
+  source the checkout has no helper for is fetched without a credential, and one that needs a
+  credential the checkout does not give fails. Only this fetch gets this environment; the job's
+  environment does not.
+
+The client then asks the server which of those entries lack their revision, and copies only those
+into the server account's `~/.cargo/git/db` over the same ssh and rsync:
 
 ```text
 slot: git dependencies: 1 copied to buildbox in 0.4 s
 ```
 
-cargo on the server then finds the locked revision in its database and does not fetch it. A job
-whose entries are all on the server copies nothing and prints nothing. Only `objects/`, `refs/`,
-`packed-refs` and `HEAD` of an entry cross: no `config` (it may hold a credential or an
-`http.extraHeader`), no hooks, no `FETCH_HEAD`, no `objects/info/alternates` (it names a path
-of this machine). The deny lists are read again before each entry is copied, and a source on them
-keeps the job here
+cargo on the server then finds every locked revision in its database and does not fetch it: the
+server needs no credential and no way to the forge. A job whose entries are all on the server
+copies nothing and prints nothing. Only `objects/`, `refs/`, `packed-refs` and `HEAD` of an entry
+cross: no `config` (it may hold a credential or an `http.extraHeader`), no hooks, no
+`FETCH_HEAD`, no `objects/info/alternates` (it names a path of this machine). Your cargo home's
+`credentials.toml` and your git credentials never cross. The deny lists are read again before
+each entry is copied, and after the fetch updated a lock file; a source on them keeps the job here
 ([above](#trees-that-never-leave-this-machine)).
 
 The server's answer names entries only, never a path. An answer that names an entry the client
 did not ask for, or a line it does not know, keeps the job here. On the server the copy goes into
 the account's own `~/.cargo/git/db`, whatever `CARGO_HOME` the ssh session sets.
 
-A step that fails does not stop the job: `slot: git dependency not here: …` names a revision this
-machine could not fetch, and `slot: git dependencies not copied to <host>: …` a probe or copy that
-failed (a server with an older slot answers no probe); the job then runs on the server as before.
-The server needs this release of slot for `slot shell` to admit the probe (`slot __cargo-git`)
-and the copy.
+A git dependency that cannot reach the server stops the job before anything is sent: a fetch that
+fails, a revision that is still missing after it, a `--locked` job whose lock file does not name a
+member's git dependency, a server that does not answer the probe (an older slot) and a copy that
+fails. The reason names each source:
+
+```text
+slot: remote build on buildbox did not start (git dependency not here: git+https://git.example.org/team/dep.git#3f2a…: cargo fetch --locked in /srv/work/app failed: …); the job did not run (set SLOT_REMOTE_FALLBACK=local to run it on this machine's daemon instead)
+```
+
+The job gets no `CARGO_NET_OFFLINE`: it would change the compile cache's key (see the
+[environment reference](reference/environment.md#cargo-variables-and-the-compile-cache)), and
+cargo on the server still downloads registry crates it lacks. The server needs slot 0.39.0 or
+later for `slot shell` to admit the probe (`slot __cargo-git`) and the copy.
 
 ## What the job wrote or deleted comes back
 
