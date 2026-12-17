@@ -15,6 +15,15 @@
   the cargo job of a client older than this release at its real path, with
   `slot: warning: tree view not used: the client predates the view's own target directory …`:
   that client would fetch the products from the target directory itself.
+- A remote job gets the git state of every root of its workspace, not only of its own tree:
+  root `n` after the first (from 1, in the order of the record's `extra_trees`) sets
+  `SLOT_GIT_ROOT_<n>_TOPLEVEL`, its path where the job runs (its place in a tree view), and
+  `SLOT_GIT_ROOT_<n>_HEAD`, `_DIRTY` and `_BRANCH` of its tree as it is on this machine, so a
+  build reads the commit of every tree it was given from the variables, as it reads its own. A
+  root that is no checkout gets its `TOPLEVEL` only. A
+  `SLOT_GIT_ROOT_*` the caller forwards or the server daemon holds is replaced. The job's own
+  tree keeps `SLOT_GIT_HEAD`, `SLOT_GIT_DIRTY`, `SLOT_GIT_BRANCH` and `SLOT_GIT_TOPLEVEL`. No
+  value of git's configuration (a remote URL, the user) is passed; a test holds it.
 
 ## 0.62.0 — 2026-12-17
 

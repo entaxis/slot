@@ -166,6 +166,80 @@ fn a_nested_checkout_tells_the_trees_git_state_from_its_own() {
     );
 }
 
+/// Every root of the workspace after the first gets the git state of its
+/// tree as it is here, numbered in the order of the record's
+/// `extra_trees`, with its place where the job runs; a root that is no
+/// checkout gets its place only. The job's own tree keeps its three. No
+/// value of git's configuration (a remote with a login, the user) reaches
+/// the job.
+#[test]
+fn each_root_gets_the_git_state_of_its_tree_and_nothing_of_git_config() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (a, _) = repository(&root);
+    let specs = root.join("specs");
+    let plain = root.join("plain");
+    std::fs::create_dir(&specs).unwrap();
+    std::fs::create_dir(&plain).unwrap();
+    std::fs::write(plain.join("p.txt"), "plain\n").unwrap();
+    git(&specs, &["init", "-q", "-b", "topic"]);
+    for (k, v) in [
+        (
+            "remote.origin.url",
+            "https://login:hunter2@git.example.org/team/specs.git",
+        ),
+        ("user.name", "Config Person"),
+        ("slot.secret", "config-only-value"),
+    ] {
+        git(&specs, &["config", k, v]);
+        git(&a, &["config", k, v]);
+    }
+    std::fs::write(specs.join("spec.txt"), "the spec\n").unwrap();
+    git(&specs, &["add", "spec.txt"]);
+    git(&specs, &["commit", "-qm", "spec"]);
+    std::fs::write(specs.join("spec.txt"), "changed\n").unwrap();
+    std::fs::write(
+        a.join(".slot.toml"),
+        "roots = [\"../specs\", \"../plain\"]\n",
+    )
+    .unwrap();
+    let d = Daemon::start_with(&["--same-path-root".as_ref(), root.as_os_str()]);
+    let ssh = forced_ssh_with(
+        &root,
+        &d,
+        "",
+        &format!("--same-path-root {}", root.display()),
+    );
+    let head = out_of(&a, &["rev-parse", "HEAD"]);
+    let specs_head = out_of(&specs, &["rev-parse", "HEAD"]);
+    let out = remote_call_env(&d, &ssh, &a, &["env"], SAME_PATH);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let env = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut git: Vec<&str> = env.lines().filter(|l| l.starts_with("SLOT_GIT_")).collect();
+    git.sort_unstable();
+    let mut want = vec![
+        "SLOT_GIT_DIRTY=1".to_string(),
+        format!("SLOT_GIT_HEAD={head}"),
+        "SLOT_GIT_ROOT_1_BRANCH=topic".to_string(),
+        "SLOT_GIT_ROOT_1_DIRTY=1".into(),
+        format!("SLOT_GIT_ROOT_1_HEAD={specs_head}"),
+        format!("SLOT_GIT_ROOT_1_TOPLEVEL={}", specs.display()),
+        format!("SLOT_GIT_ROOT_2_TOPLEVEL={}", plain.display()),
+        format!("SLOT_GIT_TOPLEVEL={}", a.display()),
+    ];
+    let branch = out_of(&a, &["symbolic-ref", "--short", "HEAD"]);
+    want.push(format!("SLOT_GIT_BRANCH={branch}"));
+    want.sort_unstable();
+    assert_eq!(git, want, "{err}");
+    for part in ["hunter2", "login:", "Config Person", "config-only-value"] {
+        assert!(
+            !env.contains(part),
+            "the job got a config value {part}: {env}"
+        );
+    }
+}
+
 /// A same-path job whose git directory another sync on this machine still
 /// holds (a first sync of a large `.git` under the upload cap) never runs
 /// on the node's older copy of it (#226): when its wait for that sync ends

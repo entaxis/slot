@@ -1975,7 +1975,7 @@ impl Server {
         // the toolchain installs are the server's own. The git state is
         // the client's tree's or none, never the server's own.
         std::env::vars()
-            .filter(|(k, _)| k != handover::ENV && !crate::git_state::NAMES.contains(&k.as_str()))
+            .filter(|(k, _)| k != handover::ENV && !crate::git_state::is_named(k))
             .map(|(k, v)| format!("{k}={v}"))
             .chain(req.env.iter().cloned())
             .collect()

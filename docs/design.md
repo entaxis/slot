@@ -163,7 +163,11 @@ its tree with every remote job (`git_state.rs`), and a server drops its own valu
 server that runs the job adds `SLOT_GIT_TOPLEVEL`, the tree's root there (resolved, as git
 prints a toplevel): a checkout nested in the tree (a git-ignored tool checkout) would otherwise
 stamp the outer tree's commit, so a consumer takes the three only when git names
-`SLOT_GIT_TOPLEVEL` as its toplevel or names none (a mirror has no `.git`). A
+`SLOT_GIT_TOPLEVEL` as its toplevel or names none (a mirror has no `.git`). Every other root of
+the workspace gets the same three of its own tree as `SLOT_GIT_ROOT_<n>_HEAD`, `_DIRTY` and
+`_BRANCH`, with `SLOT_GIT_ROOT_<n>_TOPLEVEL` (its path in the job, the view's place in a tree
+view), `n` from 1 in the order of `extra_trees`; the server drops every `SLOT_GIT_ROOT_*` of its
+own. None of the values is read from git's configuration. A
 working directory the tree sync leaves out (under a toolchain exclude or
 `git check-ignore`) is synced on its own with the `.gitignore` filter (git ignores it whole, so it has no list of git's) and `--exclude=/target/`.
 Outside any git checkout the working directory is the tree, unless it is the same-path root or

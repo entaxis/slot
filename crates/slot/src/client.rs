@@ -1932,6 +1932,15 @@ fn remote(
     // can trust (a mirror has no `.git`; a same-path tree has the git
     // directory of its last sync that ended well).
     crate::git_state::set(&mut req.env, top);
+    // Each other root's too, numbered in the order of `extra_trees`.
+    let git_roots: Vec<crate::git_state::Root> = extra
+        .iter()
+        .map(|r| crate::git_state::Root {
+            at: r.clone(),
+            from: r.clone(),
+        })
+        .collect();
+    crate::git_state::set_roots(&mut req.env, &git_roots);
     if !held.is_empty() {
         eprintln!(
             "slot: not sent to {host}, the names look like a credential: {}",

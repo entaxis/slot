@@ -200,7 +200,9 @@ and rules, and `slot: root … is not synced on its own` says so.
 A node job gets `SLOT_GIT_HEAD`, `SLOT_GIT_DIRTY` and `SLOT_GIT_BRANCH` of the job's tree, and
 `SLOT_GIT_TOPLEVEL`, that tree's root on the node. A checkout nested in the tree gets the same
 values: a build script there uses them only when `git rev-parse --show-toplevel` prints
-`SLOT_GIT_TOPLEVEL` or fails.
+`SLOT_GIT_TOPLEVEL` or fails. Each other root gets its own: `SLOT_GIT_ROOT_<n>_TOPLEVEL` (its
+path in the job), `_HEAD`, `_DIRTY` and `_BRANCH`, `n` from 1 in the order of the record's
+`extra_trees`; a build in a root takes the `n` whose `TOPLEVEL` holds its directory.
 
 Never mirror, copy or symlink one repository into another (a `consumers/<id>/` copy, an rsync
 of a worktree into the tree) to make slot sync it, and never write a wrapper around slot for

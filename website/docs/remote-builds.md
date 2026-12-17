@@ -203,6 +203,23 @@ from, read on the workstation before the job:
 None is set for a tree that is no git checkout or has no commit. A value the caller forwards in
 `SLOT_ENV`, or one in the server daemon's environment, is replaced.
 
+Each other [root of the job's workspace](#workspace-roots) gets the same state of its own tree,
+numbered from 1 in the order of the record's `extra_trees`:
+
+| variable | value |
+|---|---|
+| `SLOT_GIT_ROOT_<n>_TOPLEVEL` | the root's path where the job runs (in a [tree view](#one-path-for-every-tree-of-a-repository), its place there); always set |
+| `SLOT_GIT_ROOT_<n>_HEAD` | the full sha of the root's `HEAD` |
+| `SLOT_GIT_ROOT_<n>_DIRTY` | `1` when `git status --porcelain` lists anything there, else `0` |
+| `SLOT_GIT_ROOT_<n>_BRANCH` | the root's branch; not set on a detached head |
+
+A root that is no git checkout or has no commit gets only its `TOPLEVEL`. Any `SLOT_GIT_ROOT_*`
+the caller forwards or the server daemon holds is replaced. A build in a root finds its own number
+by its directory: the `n` whose `TOPLEVEL` holds it.
+
+None of these values comes from git's configuration: they are `HEAD`, the porcelain status and the
+branch name. No remote URL, user or other config value reaches the job.
+
 The variables describe the tree the job was synced from and nothing in it: a checkout nested in
 the tree (a git-ignored tool checkout, sent with `SLOT_SYNC_IGNORED=1`) gets the outer tree's
 values too. A build script that labels its binary with the commit uses them only when git names

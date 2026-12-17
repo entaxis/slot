@@ -339,6 +339,24 @@ impl TreeView {
                 }
             }
         }
+        // Each other root's place, which the client named by its path here:
+        // in the view that is where the root is bound.
+        for e in &mut env {
+            let Some((k, v)) = e.split_once('=') else {
+                continue;
+            };
+            if !(k.starts_with(crate::git_state::ROOT_PREFIX) && k.ends_with("_TOPLEVEL")) {
+                continue;
+            }
+            let at = Path::new(v);
+            if let Some(r) = job
+                .roots
+                .iter()
+                .find(|r| r.path == at || r.path.canonicalize().is_ok_and(|p| p == at))
+            {
+                *e = format!("{k}={}", r.view.display());
+            }
+        }
         let mut rewrite = vec![(s(&target), s(job.target)), (s(&src), job.client.into())];
         rewrite.extend(job.roots.iter().map(|r| (s(&r.view), s(&r.path))));
         rewrite.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
@@ -770,6 +788,48 @@ mod tests {
                 target.display()
             )
         );
+    }
+
+    /// A root's place in the job's git variables is where the view binds
+    /// it, so a build in the root finds its own state by its directory; a
+    /// place the view does not hold stays.
+    #[test]
+    fn a_roots_git_place_is_its_place_in_the_view() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tree, _) = workspace(tmp.path());
+        let w = tree.parent().unwrap();
+        std::fs::create_dir_all(w.join("co")).unwrap();
+        let co = w.join("co").canonicalize().unwrap();
+        let roots = view().roots("core", &tree, &[w.join("co")]).unwrap();
+        let target = tmp.path().join("t");
+        let wrapped = view().wrap(
+            &Job {
+                repo: "core",
+                tree: &tree,
+                target: &target,
+                cwd: &tree,
+                client: &tree.display().to_string(),
+                roots: &roots,
+                count: None,
+            },
+            vec![
+                format!("SLOT_GIT_ROOT_1_TOPLEVEL={}", co.display()),
+                "SLOT_GIT_ROOT_1_HEAD=feed".into(),
+                "SLOT_GIT_ROOT_2_TOPLEVEL=/elsewhere".into(),
+            ],
+            vec!["cargo".into(), "test".into()],
+        );
+        for want in [
+            "SLOT_GIT_ROOT_1_TOPLEVEL=/srv/view/src/co",
+            "SLOT_GIT_ROOT_1_HEAD=feed",
+            "SLOT_GIT_ROOT_2_TOPLEVEL=/elsewhere",
+        ] {
+            assert!(
+                wrapped.env.iter().any(|e| e == want),
+                "{want}: {:?}",
+                wrapped.env
+            );
+        }
     }
 
     #[test]
