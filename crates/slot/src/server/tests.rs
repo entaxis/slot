@@ -111,6 +111,9 @@ struct Res {
     info: String,
     code: i32,
     started: bool,
+    /// `target_dir` and `view_target` of the `start` frame.
+    target_dir: String,
+    view_target: String,
 }
 
 fn send(sock: &Path, mut req: Request) -> UnixStream {
@@ -138,7 +141,15 @@ fn collect(c: UnixStream) -> Res {
                 r.info += &msg;
             }
             Frame::Placed(_) | Frame::Used { .. } => {}
-            Frame::Start { .. } => r.started = true,
+            Frame::Start {
+                target_dir,
+                view_target,
+                ..
+            } => {
+                r.started = true;
+                r.target_dir = target_dir;
+                r.view_target = view_target;
+            }
             Frame::Exit { code } => {
                 r.code = code;
                 break;
@@ -4161,6 +4172,7 @@ fn node_build(f: &Fixture, ws: &str, tree: &Path, target: Option<&Path>, script:
             same_path: true,
             target_dir: target.map_or_else(String::new, |t| t.to_string_lossy().into_owned()),
             target_default: false,
+            reads_view_target: true,
         }),
         ..fake_build(&f.root, &f.root.join("unused"), script)
     }
@@ -4483,6 +4495,7 @@ fn same_path_job(
             same_path: true,
             target_dir: target.map_or_else(String::new, |(t, _)| t.to_string_lossy().into_owned()),
             target_default: target.is_some_and(|(_, default)| default),
+            reads_view_target: true,
         }),
         ..Request::default()
     }
@@ -7150,6 +7163,7 @@ fn synced(f: &Fixture, ws: &str, argv0: &str, script: &str) -> Request {
             id: ws.into(),
             rel_cwd: "sub".into(),
             client_root: format!("/client/{ws}"),
+            reads_view_target: true,
             ..Workspace::default()
         }),
         ..Request::default()
@@ -7159,10 +7173,10 @@ fn synced(f: &Fixture, ws: &str, argv0: &str, script: &str) -> Request {
 /// In a tree view two cargo jobs of one repository, running at the same
 /// time from two trees, both start at `<view>/src/r/sub` with the target
 /// directory `<view>/target/r` and `SCCACHE_CLIENT_SIDE=1`; each reads only
-/// its own tree there and writes its own target directory on the host. The
-/// paths they print come back as the client's tree and the real target
-/// directory. A job that is not cargo, and a cargo job of this machine,
-/// keep their own paths.
+/// its own tree there and writes `.slot-view` in its own target directory
+/// on the host. The paths they print come back as the client's tree and
+/// the real target directory. A job that is not cargo, and a cargo job of
+/// this machine, keep their own paths.
 #[test]
 fn in_a_tree_view_each_tree_of_a_repository_is_at_one_path_and_sees_only_itself() {
     let probe = tempfile::tempdir().unwrap();
@@ -7211,13 +7225,13 @@ fn in_a_tree_view_each_tree_of_a_repository_is_at_one_path_and_sees_only_itself(
         ] {
             assert!(r.out.lines().any(|l| l == want), "{ws}: {want} in {r:?}");
         }
-        assert!(
-            f.root
-                .join("cache/target")
-                .join(ws)
-                .join(format!("built-{ws}"))
-                .is_file(),
-            "{ws}: {r:?}"
+        let target = f.root.join("cache/target").join(ws);
+        let built = target.join(crate::view::TARGET);
+        assert!(built.join(format!("built-{ws}")).is_file(), "{ws}: {r:?}");
+        assert_eq!(
+            (r.target_dir.as_str(), r.view_target.as_str()),
+            (target.to_str().unwrap(), built.to_str().unwrap()),
+            "the start frame names where the products are: {r:?}"
         );
         assert_eq!(
             std::fs::read_to_string(f.root.join("ws").join(ws).join("sub/which")).unwrap(),
@@ -7231,8 +7245,45 @@ fn in_a_tree_view_each_tree_of_a_repository_is_at_one_path_and_sees_only_itself(
     );
     let plain = run(&f, synced(&f, "a", "sh", "pwd"));
     assert_eq!(plain.out.trim(), "/client/a/sub", "{plain:?}");
+    assert_eq!(plain.view_target, "", "{plain:?}");
     let local = run(&f, sh(&f.root, "pwd"));
     assert_eq!(local.out.trim(), f.root.display().to_string(), "{local:?}");
+}
+
+/// A client older than the view's own target directory would fetch the
+/// products of a job in the view from the tree's target directory, which
+/// that job did not build: its cargo job runs at its real path, with one
+/// line that says why, and its start frame names no view target.
+#[test]
+fn in_a_tree_view_the_cargo_job_of_an_older_client_runs_at_its_real_path() {
+    let probe = tempfile::tempdir().unwrap();
+    let test = "in_a_tree_view_the_cargo_job_of_an_older_client_runs_at_its_real_path";
+    let Some(_) = tree_view_or_skip(test, probe.path()) else {
+        return;
+    };
+    let f = start_cfg(1, |c| {
+        let dir = c.ws_root.with_file_name("view");
+        std::fs::create_dir_all(&dir).unwrap();
+        c.tree_view = Some(crate::view::TreeView::find(dir).unwrap());
+    });
+    let cargo = f.root.join("cargo-test");
+    std::os::unix::fs::symlink("/bin/sh", &cargo).unwrap();
+    let mut req = synced(&f, "a", &cargo.to_string_lossy(), "pwd");
+    if let Some(ws) = req.workspace.as_mut() {
+        ws.reads_view_target = false;
+    }
+    let r = run(&f, req);
+    assert_eq!(r.code, 0, "{r:?}");
+    assert_eq!(r.out.trim(), "/client/a/sub", "{r:?}");
+    assert!(
+        r.info.contains(
+            "slot: warning: tree view not used: the client predates the view's own target \
+             directory"
+        ),
+        "{r:?}"
+    );
+    assert_eq!(r.view_target, "", "{r:?}");
+    assert_eq!(last_logged(&f).view, None);
 }
 
 /// A daemon with a tree view that admits same-path trees under
@@ -7415,6 +7466,79 @@ fn in_a_tree_view_a_job_with_a_root_the_view_has_no_place_for_runs_at_its_real_p
                 .any(|w| w.starts_with(&format!("tree view not used: root {} ", root.display()))),
             "{rel}: {job:?}"
         );
+    }
+}
+
+/// A crate whose integration test reads a fixture by
+/// `env!("CARGO_MANIFEST_DIR")`, the path of the tree it was compiled in.
+fn fixture_crate(dir: &Path) {
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("tests/fixtures")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"fixtured\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+    std::fs::write(dir.join("tests/fixtures/door.txt"), "door\n").unwrap();
+    std::fs::write(
+        dir.join("tests/reads.rs"),
+        "#[test]\nfn reads_its_fixture() {\n    \
+         let p = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"tests/fixtures/door.txt\");\n    \
+         assert!(p.is_file(), \"no fixture at {}\", p.display());\n}\n",
+    )
+    .unwrap();
+}
+
+/// A consumer's gate failed on a test binary it had not changed: a cargo
+/// job in a tree view compiled the binary with the view's path in
+/// `env!("CARGO_MANIFEST_DIR")`, then a job of the same tree that is not
+/// cargo (`slot sh -c 'cargo test'`, which runs at the tree's real path)
+/// ran `cargo test` into the same target directory. cargo's freshness
+/// records hold paths relative to the tree and leave out the variables it
+/// sets itself, so it took the binary as fresh and ran it, and the test
+/// looked for its fixture below `<view>/src/r`, which exists only in the
+/// view. A job in the view now builds into a target directory of its own,
+/// `.slot-view` in the tree's, and each mode compiles and runs its own
+/// binaries; the view's own build is fresh in the next view job.
+#[test]
+fn a_test_binary_built_in_a_tree_view_is_not_run_by_a_job_at_the_real_path() {
+    let test = "a_test_binary_built_in_a_tree_view_is_not_run_by_a_job_at_the_real_path";
+    let Some(f) = same_path_view_or_skip(test) else {
+        return;
+    };
+    let tree = f.root.join("home/w/wt-a");
+    fixture_crate(&tree);
+    let target = tree.join("target");
+    let job = |argv: &[&str]| Request {
+        argv: argv.iter().map(|a| (*a).to_string()).collect(),
+        env: cargo_env(&f.root, &target),
+        repo: "r".into(),
+        workspace: Some(Workspace {
+            id: "wt-a".into(),
+            rel_cwd: ".".into(),
+            client_root: tree.to_string_lossy().into_owned(),
+            same_path: true,
+            target_dir: target.to_string_lossy().into_owned(),
+            target_default: true,
+            reads_view_target: true,
+        }),
+        ..Request::default()
+    };
+    let cargo_test = ["cargo", "test", "--quiet", "--offline"];
+    let script = ["sh", "-c", "cargo test --quiet --offline"];
+    for (what, argv, in_view) in [
+        ("cargo job", &cargo_test[..], true),
+        ("script job", &script[..], false),
+        ("cargo job again", &cargo_test[..], true),
+    ] {
+        let r = run(&f, job(argv));
+        assert_eq!(r.code, 0, "{what}: {r:?}");
+        let logged = last_logged(&f);
+        assert_eq!(logged.view.is_some(), in_view, "{what}: {logged:?}");
+    }
+    for dir in [target.join("debug"), target.join(".slot-view/debug")] {
+        assert!(dir.is_dir(), "each mode built its own: {}", dir.display());
     }
 }
 
@@ -7610,6 +7734,7 @@ fn second_tree(test: &str, how: SecondTree) -> Option<Seen> {
                 id: ws.into(),
                 rel_cwd: ".".into(),
                 client_root: format!("/client/{ws}"),
+                reads_view_target: true,
                 ..Workspace::default()
             }),
             ..Request::default()

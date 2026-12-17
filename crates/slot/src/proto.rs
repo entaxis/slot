@@ -411,6 +411,13 @@ pub struct Workspace {
     /// field: the variable is exported, as before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub target_default: bool,
+    /// The client reads [`Frame::Start`]'s `view_target`. A daemon with a
+    /// tree view (`crate::view`) runs a cargo job there only when this is
+    /// set: such a job builds into a directory of its own, and a client
+    /// older than this field would fetch its products from `target_dir`,
+    /// which the job did not build. A daemon that predates it ignores it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_view_target: bool,
 }
 
 /// One server message.
@@ -439,6 +446,12 @@ pub enum Frame {
         /// Empty for local jobs and from daemons older than 0.8.0.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         target_dir: String,
+        /// For a job in a tree view: where it built on the server,
+        /// `crate::view::TARGET` in `target_dir`. Its output names
+        /// `target_dir`; `slot --fetch target/…` and the products read from
+        /// here. Empty for every other job and from an older daemon.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        view_target: String,
         /// For a synced cargo job: what its target directory held when it
         /// queued, the record's `seeded_from`. Absent for other jobs and
         /// from an older daemon.
@@ -508,6 +521,7 @@ mod tests {
         let old = r#"{"id":"a1","rel_cwd":".","client_root":"/w/r","same_path":true,"target_dir":"/w/r/target"}"#;
         let ws: Workspace = serde_json::from_str(old).unwrap();
         assert!(!ws.target_default);
+        assert!(!ws.reads_view_target, "no tree view for an older client");
         assert_eq!(serde_json::to_string(&ws).unwrap(), old);
         let new = Workspace {
             target_default: true,

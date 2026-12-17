@@ -570,6 +570,15 @@ namespace alone: two jobs of one repository that run at once each see their own 
 - A job whose command is not cargo (`slot task check`, `slot sh -c …`) runs at its own paths,
   as before: a container it starts would get the view's paths, which the container daemon
   outside the namespace does not have.
+- The view's target directory is `.slot-view` in the tree's target directory, not the tree's
+  target directory itself. A cargo call inside `slot sh -c 'cargo test'` runs at the tree's real
+  path and builds into the target directory itself. cargo does not rebuild a binary when only the
+  tree's path changed, so a shared directory gave the second call the binary of the first, still
+  holding the other path. Each kind of job now builds and runs its own binaries. The output
+  names `target/…`, and the client fetches `cargo build`'s products from `.slot-view` on the node
+  into its own `target/…`. A client older than this daemon would fetch them from the target
+  directory itself: its cargo jobs run at their real path, with
+  `slot: warning: tree view not used: the client predates the view's own target directory …`.
 - The other roots of the job's workspace (`.slot.toml` `roots`, `--root`) are in the view at the
   same position relative to the tree as on your machine: a root `../specs` of the tree at
   `<dir>/src/core` is at `<dir>/src/specs`, bound read-write from its copy on the node, and the
@@ -582,7 +591,7 @@ namespace alone: two jobs of one repository that run at once each see their own 
   had.
 - A binary built in the view holds the view's paths where it reads `env!("CARGO_MANIFEST_DIR")`,
   `env!("OUT_DIR")` or `CARGO_TARGET_TMPDIR`: run on the node in a cargo job it finds them, run
-  elsewhere (fetched to the workstation) it does not.
+  elsewhere (fetched to the workstation, or by hand from `.slot-view` on the node) it does not.
 - bubblewrap sets `no_new_privs`: a set-user-id program (`sudo`) does not gain privileges in a
   cargo job.
 - The job's clients store each cache entry through the server in one message. sccache's server

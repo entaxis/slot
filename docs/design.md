@@ -1934,7 +1934,8 @@ under `bwrap --dev-bind / / --tmpfs <dir> --bind <tree> <src> --bind <target> <t
 with `CARGO_TARGET_DIR=<tgt>`, `PWD` and `SCCACHE_CLIENT_SIDE=1`; its output rewrites the two
 view paths to the target directory on the node and the client's tree (`Rewriter::pairs`; a
 handover carries them in `rewrite_view`). The record, eviction and the `start` frame keep the
-real target directory.
+real target directory. Since the fix after 0.61.0 below, `<tgt>` is bound from `.slot-view` in
+it, and the `start` frame names that too (`view_target`).
 
 Measured 2026-12-04 on a build node (sccache 0.18.0, rustc 1.99.1), one job, a private sccache
 server and store so the counts are its own:
@@ -2057,6 +2058,44 @@ that was checked and synced (`roots::Names::accepted`); each link goes after a `
 its rsync. A file or an empty directory at a link's path on the node is replaced, as a tree's
 sync replaces a file that became a link; a directory with files is not (rsync without
 `--force`), and the job does not start.
+
+**Found after 0.61.0: one target directory for two paths.** A consumer's gate (`slot task gate`,
+whose tasks run cargo inside the job) failed on a node in a test it had not changed: `cargo test
+--test serve` through the shim passed, and the same test in `slot sh -c 'cargo test -q'` failed
+with `<dir>/src/<repository>/tests/fixtures/…: no scenario file or directory`. The cargo job ran
+in the view and compiled the test binary with `env!("CARGO_MANIFEST_DIR")` = `<dir>/src/…`; the
+script job ran at the tree's real path, where `<dir>/src` does not exist, with the same target
+directory. cargo keeps the paths of its freshness records relative to the package root or the
+target directory, and it drops from a unit's tracked variables those it sets itself for rustc
+(`CARGO_MANIFEST_DIR`, `OUT_DIR`), so a moved tree does not make a unit stale. The script job took
+the binary as fresh and ran it with the view's paths. A test edited since was compiled again and
+passed, which hid the cause. The view-less jobs of a view daemon had the same hole before: a job
+with a root the view has no place for, and every job that is not cargo.
+
+Two fixes were open: compile every job at one path, or keep the two paths' products apart. One
+path for rustc in every mode would be the tree's real path, and that is the opposite of the
+view: sccache keys on the tree's path, so two trees would share nothing again (§ 28 above: 98
+hits against 99 misses). Putting every job in the view would show the view's paths to every tool
+a script starts, and the cache of such a tool holds them (a container, a virtualenv, an absolute
+path written into the tree), while a job with a root without a place would still run at the real
+path. So the view keeps its own products: `<tgt>` is bound from `.slot-view` in the tree's target
+directory (`view::TARGET`), created when missing. A leading dot keeps it apart from every cargo
+profile and target triple, and eviction, `cargo clean` and a seed copy take it along with the
+target directory. A same-path job's target directory was already never seeded from another tree's
+for this reason (`prepare_cache`). The output still names the target directory; the `start` frame
+adds `view_target`, and the client reads `slot --fetch target/…` and the products of `cargo build`
+from there into its own `target/…`. A client older than that field would fetch them from the
+target directory itself, so the daemon runs a cargo job in the view only when the request's
+workspace sets `reads_view_target`; an older client's job runs at its real path with
+`slot: warning: tree view not used: the client predates the view's own target directory …`. Two
+jobs of one tree, one in the view and one at its real path, still wait for each other's target
+directory (`target_free`), as before. The tests:
+`a_test_binary_built_in_a_tree_view_is_not_run_by_a_job_at_the_real_path` (before the change
+the script job failed with `no fixture at <view>/src/r/tests/fixtures/door.txt`),
+`in_a_tree_view_the_cargo_job_of_an_older_client_runs_at_its_real_path` and
+`in_a_tree_view_a_same_path_cargo_build_leaves_the_binary_in_the_clients_target_dir` (with
+the products read from the target directory itself: `slot: artifacts not fetched: rsync exited
+with exit status: 23`).
 
 The rest of this section is the measurement and proposal of 2026-11-26. The view below was made by a probe inside its own jobs
 (`contrib/cache-key-probe.sh both`), on one build node: Amazon Linux 2023, kernel 6.18,

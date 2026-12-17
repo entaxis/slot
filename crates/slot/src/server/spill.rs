@@ -432,6 +432,7 @@ impl Server {
             let _ = tx.send(Frame::Start {
                 id,
                 target_dir: String::new(),
+                view_target: String::new(),
                 seeded_from: None,
             });
         }

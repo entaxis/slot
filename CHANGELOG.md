@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Fixed: on a node with a tree view (`slot serve --tree-view`), a cargo job in the view and a
+  cargo call at the tree's real path shared one target directory. A cargo call at the real path
+  is one inside `slot sh -c 'cargo test'` or `slot task gate`, or a job with a root the view has
+  no place for. cargo does not rebuild a unit when only the tree's path changed. So a test binary
+  compiled in the view counted as fresh at the real path, and it ran with the view's
+  `env!("CARGO_MANIFEST_DIR")`, which does not exist there: a gate failed on tests nobody had
+  changed. A job in the view now builds into `.slot-view` in the tree's target directory, so each
+  kind of job compiles and runs its own binaries. Its output still names the target directory.
+  The `start` frame names the new directory (`view_target`), and the client fetches `cargo
+  build`'s products and `--fetch target/…` from there into its own `target/…`. The daemon runs
+  the cargo job of a client older than this release at its real path, with
+  `slot: warning: tree view not used: the client predates the view's own target directory …`:
+  that client would fetch the products from the target directory itself.
+
 ## 0.62.0 — 2026-12-17
 
 - A cargo git dependency of a remote job reaches the node or the job does not leave: the node

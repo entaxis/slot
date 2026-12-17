@@ -2786,10 +2786,15 @@ impl Server {
         // memory scope, like the sandbox. The other roots of its workspace
         // are in the view beside the tree, as on the client; a job with a
         // root the view has no place for runs at its real path, where its
-        // roots are, and is told why.
+        // roots are, and is told why. So does the job of a client that
+        // would fetch its products from the tree's target directory: in the
+        // view it builds into one of its own (`view::TARGET`), apart from
+        // the jobs at the real path, so neither runs a binary the other
+        // compiled with its paths.
         let mut view_rewrite = Vec::new();
         let mut job_view = None;
         let mut view_note = None;
+        let mut view_target = String::new();
         if let (Some(view), Some(ws)) = (&self.cfg.tree_view, &req.workspace)
             && tc.name() == "rust"
             && let Ok(tree) = self.tree(ws)
@@ -2803,7 +2808,16 @@ impl Server {
                 &req.extra_trees
             };
             let others: Vec<PathBuf> = named.iter().map(PathBuf::from).collect();
-            match view.roots(&req.repo, Path::new(&ws.client_root), &others) {
+            let placed = if ws.reads_view_target {
+                view.roots(&req.repo, Path::new(&ws.client_root), &others)
+            } else {
+                Err(
+                    "the client predates the view's own target directory and would fetch \
+                     the job's products from the tree's"
+                        .to_string(),
+                )
+            };
+            match placed {
                 Ok(roots) => {
                     let target = self.job_target(ws);
                     let out = self.cache_count_file(id);
@@ -2826,6 +2840,7 @@ impl Server {
                     env = w.env;
                     view_rewrite = w.rewrite;
                     job_view = Some(w.view);
+                    view_target = w.target.to_string_lossy().into_owned();
                 }
                 Err(why) => {
                     let note = format!("tree view not used: {why}; the job runs at its real path");
@@ -2959,6 +2974,7 @@ impl Server {
             let _ = tx.send(Frame::Start {
                 id,
                 target_dir,
+                view_target,
                 seeded_from,
             });
         }

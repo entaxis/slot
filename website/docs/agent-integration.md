@@ -77,8 +77,11 @@ copy and leave the local `target/`.
 
 Everything else runs directly: `go run`, `go mod`, `ignite check`, `ignite run`. A
 command inside a slot job (`SLOT_JOB` set) runs directly, so `slot task check` does not queue its
-cargo calls a second time. `SLOT_SHIM_OFF=1` runs one command outside the pool. Without `slot` on
-`PATH` the shim runs the real command.
+cargo calls a second time. On a build node with a
+[tree view](remote-builds.md#one-path-for-every-tree-of-a-repository) such a cargo call builds at
+the tree's real path, and a cargo call the shim sends builds in the view, into `.slot-view` in the
+tree's target directory: neither runs a test binary the other compiled. `SLOT_SHIM_OFF=1` runs
+one command outside the pool. Without `slot` on `PATH` the shim runs the real command.
 
 ## Build nodes: the node-mode wrapper
 

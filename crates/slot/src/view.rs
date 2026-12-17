@@ -20,6 +20,17 @@
 //! compile themselves (`SCCACHE_CLIENT_SIDE=1`) and use the server only as
 //! the store. The job's output names the real paths again ([`Wrapped::rewrite`]).
 //!
+//! The view's target directory is bound from [`TARGET`] in the tree's
+//! target directory, not from that directory itself. A job that is not
+//! cargo, and a job the view has no place for, run at the tree's real path
+//! and build there; cargo keeps paths relative to the tree in its freshness
+//! records and leaves out
+//! the variables it sets itself (`CARGO_MANIFEST_DIR`), so a binary compiled
+//! at one path counts as fresh at the other and runs with the paths it was
+//! compiled at. Kept apart, each mode compiles and runs its own binaries.
+//! The output still names the tree's target directory, where the client
+//! puts the products it fetches from [`Wrapped::target`].
+//!
 //! The other roots of the job's workspace (`--root`, `.slot.toml` `roots`,
 //! `crate::roots`) are in the view at the same position relative to the
 //! tree as on the caller's machine ([`TreeView::roots`]): a root `../specs`
@@ -53,6 +64,12 @@ pub const MAX_FRAME: &str = "1073741824";
 /// ([`crate::cache_count`]).
 const COUNT_SOCKET: &str = "sccache.sock";
 
+/// The directory in a tree's target directory that its jobs in the view
+/// build into. A leading dot: no cargo profile or tool names a directory
+/// of the target directory so, and eviction, `cargo clean` and a copy of
+/// the target directory take it along.
+pub const TARGET: &str = ".slot-view";
+
 /// The tree view of a daemon started with `--tree-view`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeView {
@@ -76,6 +93,9 @@ pub struct Wrapped {
     pub rewrite: Vec<(String, String)>,
     /// The paths, for the job's record.
     pub view: crate::types::JobView,
+    /// Where the job's target directory is on this host: [`TARGET`] in the
+    /// tree's target directory. The output names the tree's.
+    pub target: PathBuf,
 }
 
 /// A root of a job's workspace other than its tree, and where the view
@@ -238,12 +258,13 @@ impl TreeView {
         Ok(placed)
     }
 
-    /// `argv` of `job` in its view: its tree at the view's source path, its
-    /// target directory (created when missing) at the view's target path,
-    /// its other roots at their places ([`Self::roots`]), started in its
-    /// working directory's place below the source path. The output's view
-    /// paths go back to the tree's path on the client, the real target
-    /// directory and each root's own path. With
+    /// `argv` of `job` in its view: its tree at the view's source path,
+    /// [`TARGET`] in its target directory (created when missing) at the
+    /// view's target path, its other roots at their places
+    /// ([`Self::roots`]), started in its working directory's place below the
+    /// source path. The output's view paths go back to the tree's path on
+    /// the client, the target directory itself and each root's own path.
+    /// With
     /// [`Job::count`] the command runs under `slot __cache-count`, which
     /// counts the job's sccache clients on their way to the server the
     /// job's environment names.
@@ -261,7 +282,8 @@ impl TreeView {
             .cwd
             .strip_prefix(job.tree)
             .map_or_else(|_| src.clone(), under);
-        let _ = std::fs::create_dir_all(job.target);
+        let built = job.target.join(TARGET);
+        let _ = std::fs::create_dir_all(&built);
         let mut a = vec![
             s(&self.bwrap),
             "--dev-bind".into(),
@@ -273,7 +295,7 @@ impl TreeView {
             s(job.tree),
             s(&src),
             "--bind".into(),
-            s(job.target),
+            s(&built),
             s(&target),
         ];
         for r in job.roots {
@@ -329,6 +351,7 @@ impl TreeView {
                 target: s(&target),
                 roots: job.roots.iter().map(|r| s(&r.view)).collect(),
             },
+            target: built,
         }
     }
 }
@@ -414,8 +437,9 @@ mod tests {
     }
 
     /// Two trees of one repository get the same command line, working
-    /// directory and target variable; each binds its own tree and target
-    /// directory, and the output goes back to each one's real paths.
+    /// directory and target variable; each binds its own tree and the
+    /// view's directory in its own target directory, and the output goes
+    /// back to each one's real paths, the target directory itself.
     #[test]
     fn two_trees_of_one_repository_see_the_same_paths() {
         let root = tempfile::tempdir().unwrap();
@@ -440,13 +464,15 @@ mod tests {
                 ],
                 vec!["cargo".into(), "build".into()],
             );
-            assert!(target.is_dir(), "the target directory is created");
+            let built = target.join(TARGET);
+            assert!(built.is_dir(), "the view's target directory is created");
+            assert_eq!(w.target, built);
             let line = w.argv.join(" ");
             assert!(line.starts_with("/usr/bin/bwrap --dev-bind / / --tmpfs /srv/view "));
             assert!(line.contains(&format!("--bind {} /srv/view/src/slot ", tree.display())));
             assert!(line.contains(&format!(
                 "--bind {} /srv/view/target/slot ",
-                target.display()
+                built.display()
             )));
             assert!(line.ends_with("--chdir /srv/view/src/slot/crates/x -- cargo build"));
             assert_eq!(
@@ -718,7 +744,7 @@ mod tests {
             line.contains(&format!(
                 "--bind {} /srv/view/target/core --bind {} /srv/view/src/co --bind {} \
                  /srv/view/src/core-ui --chdir /srv/view/src/core -- cargo test",
-                target.display(),
+                target.join(TARGET).display(),
                 w.join("co").display(),
                 w.join("core-ui").display()
             )),

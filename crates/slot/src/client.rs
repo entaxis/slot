@@ -824,6 +824,25 @@ fn local_fields(req: &mut Request, cwd: &Path) {
 /// The job's target directory on the server, from its `start` frame.
 static JOB_TARGET: Mutex<String> = Mutex::new(String::new());
 
+/// Where a job in a tree view built on the server, from its `start` frame;
+/// empty for every other job.
+static JOB_VIEW_TARGET: Mutex<String> = Mutex::new(String::new());
+
+/// Where the job's products are on the server: where it built in a tree
+/// view, else its target directory. Its output names the target directory
+/// either way.
+fn built_in() -> String {
+    let view = JOB_VIEW_TARGET
+        .lock()
+        .map(|t| t.clone())
+        .unwrap_or_default();
+    if view.is_empty() {
+        JOB_TARGET.lock().map(|t| t.clone()).unwrap_or_default()
+    } else {
+        view
+    }
+}
+
 /// The job's id on the server, from its `start` frame; 0 before it.
 static JOB_ID: AtomicI64 = AtomicI64::new(0);
 
@@ -926,10 +945,11 @@ fn mirror_path(top: &Path, req: &Request, s: &Settings) -> String {
 /// takes the node's content and type: `--force` lets rsync remove a local
 /// directory that is not empty where the node has a file or a link. Local
 /// entries the node lacks stay. A file fetched under `target/` removes the
-/// local copies it supersedes ([`artifacts::prune_fetched`]). Returns 0, or
-/// 1 after printing which path failed.
+/// local copies it supersedes ([`artifacts::prune_fetched`]). `target/…`
+/// is read where the job built ([`built_in`]). Returns 0, or 1 after
+/// printing which path failed.
 fn fetch(host: &str, top: &Path, mirror: &str, s: &Settings) -> i32 {
-    let target_dir = JOB_TARGET.lock().map(|t| t.clone()).unwrap_or_default();
+    let target_dir = built_in();
     let mut code = 0;
     for path in &s.fetch {
         let src = match fetch_source(path, mirror, &target_dir) {
@@ -967,7 +987,8 @@ fn fetch(host: &str, top: &Path, mirror: &str, s: &Settings) -> i32 {
 }
 
 /// Copies the products `col` collected from the job's target directory on
-/// `host` into the local target directory, removes the local files they
+/// `host`, from where the job built there ([`built_in`]), into the local
+/// target directory, removes the local files they
 /// supersede ([`artifacts::prune`]) and prints one line. Returns
 /// `code`, or 1 when the copy failed after a job that exited 0: the caller
 /// would run a stale binary.
@@ -1001,10 +1022,11 @@ fn products_back(
     } else {
         artifacts::local_target(cwd, top, std::env::var("CARGO_TARGET_DIR").ok().as_deref())
     };
+    let built = built_in();
     let src = artifacts::Source {
         host,
         ssh: &s.ssh,
-        target: &target_dir,
+        target: &built,
     };
     match artifacts::fetch(&src, &rels, &local, &s.sync) {
         Ok(mut f) => {
@@ -1923,6 +1945,7 @@ fn remote(
         same_path,
         target_dir,
         target_default,
+        reads_view_target: true,
     });
     Ok(sent)
 }
@@ -2208,6 +2231,7 @@ fn talk_with(
             Ok(Frame::Start {
                 id,
                 target_dir,
+                view_target,
                 seeded_from,
             }) => {
                 started = true;
@@ -2223,6 +2247,9 @@ fn talk_with(
                 on_start();
                 if let Ok(mut t) = JOB_TARGET.lock() {
                     *t = target_dir;
+                }
+                if let Ok(mut t) = JOB_VIEW_TARGET.lock() {
+                    *t = view_target;
                 }
                 JOB_ID.store(id, Ordering::SeqCst);
                 if let Ok(mut s) = JOB_SEED.lock() {
@@ -2770,6 +2797,7 @@ mod tests {
                     Frame::Start {
                         id: 1,
                         target_dir: String::new(),
+                        view_target: String::new(),
                         seeded_from: None,
                     },
                     Frame::Exit { code: 7 },
@@ -2797,6 +2825,7 @@ mod tests {
                 vec![Frame::Start {
                     id: 1,
                     target_dir: String::new(),
+                    view_target: String::new(),
                     seeded_from: None,
                 }],
                 vec![Frame::Exit { code: 0 }],
@@ -2881,6 +2910,7 @@ mod tests {
                 Frame::Start {
                     id: 1,
                     target_dir: String::new(),
+                    view_target: String::new(),
                     seeded_from: None,
                 },
                 Frame::Exit { code: 5 },
@@ -3043,6 +3073,7 @@ mod tests {
         Frame::Start {
             id: 1,
             target_dir: String::new(),
+            view_target: String::new(),
             seeded_from: None,
         }
     }

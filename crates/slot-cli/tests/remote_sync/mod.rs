@@ -1266,3 +1266,92 @@ fn a_same_path_cargo_build_uses_the_clients_target_dir() {
     assert!(built.is_empty(), "built in the node's cache: {built:?}");
     eprintln!("took {:?}", t0.elapsed());
 }
+
+/// A same-path node with a tree view over `<root>/view`, or `None` with the
+/// reason printed where `bwrap` cannot make a mount namespace here.
+fn same_path_view_node(root: &Path, test: &str) -> Option<(Daemon, PathBuf)> {
+    let view = root.join("view");
+    std::fs::create_dir_all(&view).unwrap();
+    let probe = Command::new("bwrap")
+        .args(["--dev-bind", "/", "/", "--tmpfs"])
+        .arg(&view)
+        .args(["--", "true"])
+        .output();
+    if !probe.is_ok_and(|o| o.status.success()) {
+        eprintln!("{test}: skipped: bwrap cannot make a mount namespace here");
+        return None;
+    }
+    let d = Daemon::start_with(&[
+        "--same-path-root".as_ref(),
+        root.as_os_str(),
+        "--tree-view".as_ref(),
+        view.as_os_str(),
+    ]);
+    let ssh = forced_ssh_with(
+        root,
+        &d,
+        "",
+        &format!("--same-path-root {}", root.display()),
+    );
+    Some((d, ssh))
+}
+
+/// A cargo job in a tree view builds into `.slot-view` in the tree's target
+/// directory, apart from the jobs at the tree's real path. Its output names
+/// the target directory itself, and the client brings the binary from
+/// where the job built into its own `target/debug`, where it runs.
+#[test]
+fn in_a_tree_view_a_same_path_cargo_build_leaves_the_binary_in_the_clients_target_dir() {
+    let test = "in_a_tree_view_a_same_path_cargo_build_leaves_the_binary_in_the_clients_target_dir";
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let Some((d, ssh)) = same_path_view_node(&root, test) else {
+        return;
+    };
+    let repo = tiny_crate(&root, "");
+    let cargo = logging_cargo(&root);
+    let out = Command::new(SLOT)
+        .args([cargo.to_str().unwrap(), "build"])
+        .current_dir(&repo)
+        .env("SLOT_HOST", "node")
+        .env("SLOT_SSH", &ssh)
+        .env("SLOT_WSROOT", d.dir.path().join("state/ws"))
+        .env("SLOT_REMOTE", SLOT)
+        .env("SLOT_SOCKET", d.socket())
+        .env("SLOT_REMOTE_SAME_PATH", "1")
+        .env("SLOT_REMOTE_SAME_PATH_ROOT", temp_root())
+        .env("SLOT_SYNC_STALL", "20s")
+        .env("SLOT_SYNC_LIMIT", "50s")
+        .env("SLOT_UPLOAD_SLOTS", "0")
+        .env("SLOT_UPLOAD_BWLIMIT", "0")
+        // No compile cache: the job compiles in the view by itself.
+        .env("RUSTC_WRAPPER", "")
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+        .env("CARGO_TERM_COLOR", "never")
+        .env_remove("SLOT_JOB")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("SLOT_SHIM_PID")
+        .env_remove("SLOT_RETURN_SYNC")
+        .env_remove("SLOT_NO_PRODUCTS")
+        .env_remove("CARGO_BUILD_TARGET")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(
+        err.lines()
+            .any(|l| l.starts_with("slot: fetched 1 artifact, ")),
+        "{err}"
+    );
+    let built = repo.join("target/.slot-view/debug/tiny");
+    let local = repo.join("target/debug/tiny");
+    assert_eq!(
+        std::fs::read(&local).unwrap(),
+        std::fs::read(&built).unwrap(),
+        "{err}"
+    );
+    let ran = Command::new(&local).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "hi from tiny\n");
+}

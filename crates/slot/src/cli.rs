@@ -382,7 +382,10 @@ pub struct ServeArgs {
     /// (bubblewrap) where its tree is at `<DIR>/src/<repository>` and its
     /// target directory at `<DIR>/target/<repository>`: every tree of a
     /// repository builds at the same paths, so the compile cache serves one
-    /// tree what another compiled. Each job sees only its own tree there,
+    /// tree what another compiled. That target directory is `.slot-view` in
+    /// the tree's own, apart from the jobs that run at the tree's real path,
+    /// so neither runs a binary the other compiled with its paths. Each job
+    /// sees only its own tree there,
     /// and the other roots of its workspace at the same position relative
     /// to it as on the client (`../specs` at `<DIR>/src/specs`); a job with
     /// a root further up runs at its real path.
