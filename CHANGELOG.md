@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.62.0 — 2026-12-17
+
 - A cargo git dependency of a remote job reaches the node or the job does not leave: the node
   needs no credential and no way to the forge. Before, a source this machine could not fetch, a
   node that did not answer the probe and a failed copy printed a line and the job went on, so

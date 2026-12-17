@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
   "asOf": "2026-12-17",
-  "source": "CHANGELOG.md 0.1.0 to 0.61.0 and docs/design.md sections 10 to 26",
+  "source": "CHANGELOG.md 0.1.0 to 0.62.0 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -357,7 +357,7 @@
       "area": "Remote",
       "label": "A denied git dependency keeps the job here",
       "status": "shipped",
-      "detail": "A job whose Cargo.lock names a git source on a deny list runs in this machine's pool, also when it was sent with SLOT_HOST set, and its record names the reason (0.40.0).",
+      "detail": "A job whose Cargo.lock names a git source on a deny list runs in this machine's pool, also when it was sent with SLOT_HOST set, and its record names the reason (0.40.0); a git dependency this machine cannot fetch with the checkout's own git settings, or cannot copy to the node, stops the job here with exit 3 and names the source, and a same-path node gets no credential settings of a checkout's git config (0.62.0).",
       "href": "/docs/remote-builds#trees-that-never-leave-this-machine"
     },
     {
