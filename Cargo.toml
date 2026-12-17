@@ -3,11 +3,12 @@ resolver = "3"
 members = ["crates/slot", "crates/slot-cli", "crates/slot-docs"]
 
 [workspace.package]
-version = "0.59.0"
+version = "0.60.0"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
-repository = "https://github.com/beyond10x/slot"
+repository = "https://github.com/entaxis/slot"
+homepage = "https://github.com/entaxis/slot"
 authors = ["Beyond10x contributors"]
 publish = false
 

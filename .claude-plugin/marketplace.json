@@ -1,7 +1,7 @@
 {
   "name": "slot",
   "owner": {
-    "name": "Beyond10x"
+    "name": "Entaxis"
   },
   "metadata": {
     "description": "The slot plugin: build through one shared pool of build slots, refuse builds outside it, and find the sessions that still build outside it."

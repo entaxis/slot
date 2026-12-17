@@ -41,7 +41,7 @@ Jobs on the server start from the daemon's own environment (its `PATH`, `HOME` a
 installs), not from the workstation's. With the systemd unit, that is the unit's `PATH`.
 
 A cloud machine with NVMe instance storage (Amazon Linux 2023) can be set up by the scripts in
-[`contrib/node/`](https://github.com/beyond10x/slot/tree/main/contrib/node): `provision.sh` on
+[`contrib/node/`](https://github.com/entaxis/slot/tree/main/contrib/node): `provision.sh` on
 the machine (a bare image becomes a complete node; nothing is copied from the workstation) and
 `push.sh check` on the workstation, which lists where the node's rust, go and node versions
 differ from the workstation's (the node installs go and node at pinned releases). That check is a
@@ -53,7 +53,7 @@ file outside the repository. A node whose jobs are timed, a bench node, is set u
 script with `ROLE=bench` (perf counters, one thread per core, the jobs on CPUs of their own, the
 timers off, one timed job at a time through the device `bench`), and `launch.sh` makes its
 instance from a values file, launching only a plan its owner approved: the
-[README](https://github.com/beyond10x/slot/blob/main/contrib/node/README.md#a-bench-node) of
+[README](https://github.com/entaxis/slot/blob/main/contrib/node/README.md#a-bench-node) of
 `contrib/node/`.
 
 ## Use it from the workstation

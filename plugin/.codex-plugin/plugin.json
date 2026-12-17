@@ -1,19 +1,19 @@
 {
   "name": "slot",
-  "version": "0.59.0",
+  "version": "0.60.0",
   "description": "Run every build through the shared slot pool: skills for building, setup and upgrade, a PreToolUse hook that refuses builds outside the pool, and the slot-warden agent that finds sessions still building outside it.",
   "author": {
-    "name": "Beyond10x"
+    "name": "Entaxis"
   },
   "license": "Apache-2.0",
-  "homepage": "https://beyond10x.github.io/slot/docs/claude-code-plugin",
-  "repository": "https://github.com/beyond10x/slot",
+  "homepage": "https://github.com/entaxis/slot/blob/main/website/docs/claude-code-plugin.md",
+  "repository": "https://github.com/entaxis/slot",
   "skills": "./skills/",
   "interface": {
     "displayName": "Slot",
     "shortDescription": "Share one pool of build slots across every agent session.",
     "longDescription": "Prefix builds with the slot CLI so cargo, go, make, task and JavaScript test runs from every session draw from one GNU-make jobserver pool, queue instead of oversubscribing the machine, and show live in one web view; remote mode moves them to a build server.",
-    "developerName": "Beyond10x",
+    "developerName": "Entaxis",
     "category": "Productivity",
     "capabilities": [],
     "defaultPrompt": "Use the slot building skill to run this build through the shared slot pool."

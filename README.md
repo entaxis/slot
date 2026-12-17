@@ -18,7 +18,7 @@ slot --local cargo build   # bypass the daemon
 ## Install
 
 ```console
-cargo install --git https://github.com/beyond10x/slot --locked b10x-slot-cli
+cargo install --git https://github.com/entaxis/slot --locked b10x-slot-cli
 slot serve                 # or install the systemd user unit: contrib/slot.service
 ```
 
@@ -27,13 +27,13 @@ Open <http://127.0.0.1:7411/> for the live view.
 ## Claude Code plugin
 
 ```console
-claude plugin marketplace add beyond10x/slot
+claude plugin marketplace add entaxis/slot
 claude plugin install slot@slot
 ```
 
 Skills for building through slot, a `PreToolUse` hook that refuses a build outside the pool and
 names the `slot` command instead, and the `slot-warden` agent that finds sessions still building
-outside it. See the [plugin page](https://beyond10x.github.io/slot/docs/claude-code-plugin).
+outside it. See the [plugin page](https://github.com/entaxis/slot/blob/main/website/docs/claude-code-plugin.md).
 
 ## Remote build server
 
@@ -50,7 +50,7 @@ If the server is unreachable the command runs locally and `slot` prints one line
 
 ## Documentation
 
-<https://beyond10x.github.io/slot/>: getting started, agent integration, remote mode, the
+<https://github.com/entaxis/slot/tree/main/website/docs>: getting started, agent integration, remote mode, the
 toolchain model and the CLI reference. Design and measurements: [`docs/design.md`](docs/design.md).
 
 ## License

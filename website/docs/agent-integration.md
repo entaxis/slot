@@ -31,13 +31,13 @@ What it achieves:
 ## Make it the default: the PATH shim
 
 An instruction depends on every agent following it. On a machine where every agent session should
-build through slot, install the shim instead: [`contrib/slot-shim`](https://github.com/beyond10x/slot/blob/main/contrib/slot-shim),
+build through slot, install the shim instead: [`contrib/slot-shim`](https://github.com/entaxis/slot/blob/main/contrib/slot-shim),
 linked as `cargo`, `go`, `ignite` and `make` in a directory that agent shells put first on `PATH`.
 
 ```sh
 d=~/.local/share/slot
 mkdir -p "$d/shims"
-curl -fsSL -o "$d/slot-shim" https://raw.githubusercontent.com/beyond10x/slot/main/contrib/slot-shim
+curl -fsSL -o "$d/slot-shim" https://raw.githubusercontent.com/entaxis/slot/main/contrib/slot-shim
 chmod +x "$d/slot-shim"
 ln -sfn ../slot-shim "$d/shims/cargo"
 ln -sfn ../slot-shim "$d/shims/go"
@@ -84,7 +84,7 @@ cargo calls a second time. `SLOT_SHIM_OFF=1` runs one command outside the pool. 
 
 On a workstation whose jobs run on [build nodes](remote-builds.md), a wrapper goes in the same
 shims directory as `slot`, ahead of the real binary in `~/.local/bin`:
-[`contrib/slot-wrapper`](https://github.com/beyond10x/slot/blob/main/contrib/slot-wrapper), with
+[`contrib/slot-wrapper`](https://github.com/entaxis/slot/blob/main/contrib/slot-wrapper), with
 its helpers `tree-cd.sh`, `env-names.sh` and `refusal-log.sh` in `~/.local/share/slot/`.
 `task node-wrapper` installs all four from a checkout. Node mode is on while
 `~/.config/slot/remote-node.env` exists; without it every call goes to the real `slot` unchanged.
@@ -139,7 +139,7 @@ On the host the daemon runs only `slot hold`, which keeps the job's slots until 
 command exits and then exits with its code; nothing of the command runs on the host. A cancelled
 job ends the command in the sandbox; a client that dies frees its slots. Without a gate serving
 the directory, the command runs in the sandbox outside the pool, with one line on stderr.
-[`contrib/slot-gate.service`](https://github.com/beyond10x/slot/blob/main/contrib/slot-gate.service)
+[`contrib/slot-gate.service`](https://github.com/entaxis/slot/blob/main/contrib/slot-gate.service)
 runs the gate as a user service; it reads `SLOT_GATE_DIRS=<dir>[:<dir>…]` from
 `~/.config/slot/gate.env`.
 

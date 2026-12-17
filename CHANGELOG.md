@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 0.60.0 — 2026-12-17
+
+- The first release from `entaxis/slot`, a copy of `beyond10x/slot` with its full history and
+  tags up to 0.59.0. The code, the command line and the crate and binary names (`b10x-slot-cli`
+  and the others) are those of 0.59.0. Releases up to 0.59.0 stay at `beyond10x/slot`. What moved
+  to `entaxis/slot`:
+  - the install commands, release downloads and source links of `README.md`, the docs under
+    `website/docs`, the docs site's links and the `slot:init` and `slot:upgrade` skills;
+  - the Claude Code plugin and its marketplace: `claude plugin marketplace add entaxis/slot`, and
+    the owner, author, homepage and repository of the plugin and marketplace manifests;
+  - `repository` and a new `homepage` in `Cargo.toml`;
+  - commits, tags and releases, now made by the Entaxis bot (`AGENTS.md` § Delivery, § Release).
+- Removed, because they need a secret or infrastructure of the `beyond10x` organization: the
+  shared source gates (`.github/workflows/shared-gates.yml`, a reusable workflow of
+  `beyond10x/gates` with the secrets `B10X_GATES_POLICY` and `B10X_GATES_POLICY_GZ`), the docs
+  site publication (`.github/workflows/b10x-docs-site.yml`, beyond10x Pages through
+  `beyond10x/website`), and the upload of the built site for that publication from
+  `Documentation validation`. The site is still built and checked by `task check` and by
+  `Documentation validation`; it is not published.
+
 ## 0.59.0 — 2026-12-08
 
 - Fixed: a job that needs a device, run with the `SLOT_HOST` and `SLOT_SPILLED` a node-mode

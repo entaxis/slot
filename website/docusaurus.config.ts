@@ -40,7 +40,7 @@ const config: Config = {
         docs: {
           sidebarPath: './sidebars.ts',
           routeBasePath: 'docs',
-          editUrl: 'https://github.com/beyond10x/slot/tree/main/website/',
+          editUrl: 'https://github.com/entaxis/slot/tree/main/website/',
         },
         blog: false,
         theme: {
@@ -73,7 +73,7 @@ const config: Config = {
         {to: '/docs/how-it-works', label: 'How it works', position: 'left'},
         {to: '/docs/agent-integration', label: 'Agents', position: 'left'},
         {to: '/docs/reference/cli', label: 'CLI', position: 'left'},
-        {href: 'https://github.com/beyond10x/slot', label: 'GitHub', position: 'right'},
+        {href: 'https://github.com/entaxis/slot', label: 'GitHub', position: 'right'},
       ],
     },
     footer: {
@@ -94,10 +94,10 @@ const config: Config = {
         {
           title: 'Project',
           items: [
-            {label: 'Source', href: 'https://github.com/beyond10x/slot'},
-            {label: 'Releases', href: 'https://github.com/beyond10x/slot/releases'},
-            {label: 'Changelog', href: 'https://github.com/beyond10x/slot/blob/main/CHANGELOG.md'},
-            {label: 'Design', href: 'https://github.com/beyond10x/slot/blob/main/docs/design.md'},
+            {label: 'Source', href: 'https://github.com/entaxis/slot'},
+            {label: 'Releases', href: 'https://github.com/entaxis/slot/releases'},
+            {label: 'Changelog', href: 'https://github.com/entaxis/slot/blob/main/CHANGELOG.md'},
+            {label: 'Design', href: 'https://github.com/entaxis/slot/blob/main/docs/design.md'},
           ],
         },
       ],

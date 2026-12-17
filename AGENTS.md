@@ -5,8 +5,7 @@ Shared build slots for every build on a machine: `slot serve` owns one GNU-make 
 streams the output back. Remote mode syncs the repository to a build server over ssh. The daemon
 serves a live web view of every job. Design and measurements: `docs/design.md`.
 
-Organization-wide rules live in `atlas/AGENTS.md` and the workspace `AGENTS.md`; this file adds
-what is specific to slot.
+This file holds what is specific to slot; the rules of the Entaxis organization apply beside it.
 
 ## Serves
 
@@ -207,40 +206,26 @@ An unknown `/api/` path answers 404, so a client can tell an older daemon from a
 
 ## Delivery
 
-Every commit, push, tag and GitHub write is `b10x-bot[bot]` through `b10x-gates bot --repository
-beyond10x/slot` and `b10x-gates api`. Never push, tag or write to GitHub as a person.
-`b10x-gates gh` and `b10x-gates api` need `B10X_GATES_POLICY` set to the gates policy file;
-without it they stop with `protected file … unavailable`. A plain `git commit` is refused by a
-hook: commit with `b10x-gates bot --repository beyond10x/slot -- commit -F <file>`.
+`entaxis/slot` is a copy of `beyond10x/slot` with its full history, maintained by Entaxis from
+0.60.0. Every commit, push, tag, release and other GitHub write is the Entaxis bot's
+(`entaxis-bot[bot]`), never a person's account. `origin` is `https://github.com/entaxis/slot.git`
+with a credential helper in the checkout's own git config that serves the bot's installation
+token; `gh` runs with `GH_TOKEN` set to that token and a `GH_CONFIG_DIR` that holds no account.
+Commits carry the bot's name and noreply address and are written with `git commit -F <file>`.
 
 Standing exception: agents working on slot commit, tag and release without asking each time,
 under the operator's standing instruction of 2026-11-12 ("from time to time you issue some
 commits of your own code and cut releases"; "always update your documentation when you make a
 release"). Every commit still goes through the bot and a pull request below.
 
-Merges are the operator's: a session sends the operator one line,
-`beyond10x/slot#<n> <full head sha>`, when the checks are green, and does not merge itself; the
-operator merges after its own scan of the diff. A change that widens what the node accepts
-(`slot shell`, a copy path to a node, a deny list) gets a read-only review first.
+A change reaches `main` as a fast-forward the bot pushes, from a branch or pull request whose
+`task check` passed; never through the merge button of a pull request, which writes the pressing
+account into the merge commit. A change that widens what the node accepts (`slot shell`, a copy
+path to a node, a deny list) gets a read-only review first.
 
-`main` takes changes only through a pull request whose required checks passed
-(`common / Security and privacy`, `gate`, `Build documentation`); a direct push is refused.
-`common / Security and privacy` comes from `.github/workflows/shared-gates.yml`, which runs on
-`pull_request`, not `pull_request_target`: GitHub blocks `pull_request_target` on public
-repositories without an Actions event policy since 2026-12-02, and such a run ends in
-`startup_failure`. A PR from a fork gets no secrets, so its run fails for want of the gates policy.
-
-1. Push a branch as the bot and open the PR with `b10x-gates gh --repo . --repository
-   beyond10x/slot -- pr create --base main --head <branch> --title … --body-file <file>`.
-2. `gh pr checks <n> -R beyond10x/slot --required --watch`, run in the background: the session
-   must not block on it.
-3. Send the PR line to the operator, who merges (above). How the merge is made, for
-   reference: as the bot with a merge commit through the API:
-   `{"merge_method":"merge","sha":"<head>"}`
-   to `PUT /repos/beyond10x/slot/pulls/<n>/merge` with `b10x-gates api`. `gh pr merge` refuses
-   (it reads the merge state without the bot's bypass), and a rebase merge makes GitHub the
-   committer, which the identity ruleset rejects.
-4. Tags go on the merge commit on `main`, pushed as the bot.
+`gate` (`.github/workflows/gate.yml`) and `Build documentation` (`.github/workflows/pages.yml`)
+run on every pull request and every push to `main`. Tags go on a commit of `main`, pushed as the
+bot.
 
 ## Release
 
@@ -268,13 +253,12 @@ Bare SemVer tags (`0.1.0`).
    `SHA256SUMS` and `notes.md` (the changelog section). `crates/slot-docs/tests/ci/mod.rs` reads
    the workflow: a target added to the matrix is added to the bundle's list, to
    `RELEASE_TARGETS` there and to `website/docs/getting-started.md`.
-4. `gh run download <run> -n slot-<version>-release -D target/release-assets` (read-only), then
-   `sha256sum -c SHA256SUMS` there.
-5. From the checkout, with paths relative to it (Gates refuses a home-directory path):
-   `b10x-gates gh --repository beyond10x/slot -- release create <version> --verify-tag --title
-   "slot <version>" --notes-file target/release-assets/notes.md target/release-assets/slot-*.tar.gz
-   target/release-assets/SHA256SUMS`.
-6. Report released only after the release author is `b10x-bot[bot]` and the downloaded assets
+4. `gh run download <run> -R entaxis/slot -n slot-<version>-release -D target/release-assets`
+   (read-only), then `sha256sum -c SHA256SUMS` there.
+5. As the bot (§ Delivery), from the checkout: `gh release create <version> -R entaxis/slot
+   --verify-tag --title "slot <version>" --notes-file target/release-assets/notes.md
+   target/release-assets/slot-*.tar.gz target/release-assets/SHA256SUMS`.
+6. Report released only after the release author is `entaxis-bot[bot]` and the downloaded assets
    pass `sha256sum -c`.
 
 ### Concurrent releases

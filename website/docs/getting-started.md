@@ -12,16 +12,16 @@ build commands with `slot`.
 
 ### From a release archive
 
-Each [release](https://github.com/beyond10x/slot/releases) carries one archive per target,
+Each [release](https://github.com/entaxis/slot/releases) carries one archive per target,
 `slot-<version>-<target>.tar.gz`, plus `SHA256SUMS`;
 [which archive a host takes](#which-archive-a-host-takes) is below. An archive holds a directory
 `slot-<version>-<target>/` with the `slot` binary, `LICENSE` and `README.md`. The binary
 includes the web UI.
 
 ```console
-version=0.59.0
+version=0.60.0
 target=x86_64-unknown-linux-gnu
-base=https://github.com/beyond10x/slot/releases/download/$version
+base=https://github.com/entaxis/slot/releases/download/$version
 curl -LO "$base/slot-$version-$target.tar.gz"
 curl -LO "$base/SHA256SUMS"
 sha256sum --check --ignore-missing SHA256SUMS
@@ -50,7 +50,7 @@ the gnu build). The musl archives are in every release from 0.40.0 on.
 Rust 1.89 or newer:
 
 ```console
-cargo install --locked --root ~/.local --git https://github.com/beyond10x/slot b10x-slot-cli
+cargo install --locked --root ~/.local --git https://github.com/entaxis/slot b10x-slot-cli
 ```
 
 This installs `slot` into `~/.local/bin`, where the systemd unit looks for it. The web UI is built separately and is not in the
@@ -61,12 +61,12 @@ and then installs the binary.
 ## Run the daemon
 
 `slot serve` runs the daemon in the foreground. To run it as a systemd user service, install the
-unit from [`contrib/slot.service`](https://github.com/beyond10x/slot/blob/main/contrib/slot.service):
+unit from [`contrib/slot.service`](https://github.com/entaxis/slot/blob/main/contrib/slot.service):
 
 ```console
 mkdir -p ~/.config/systemd/user
 curl -L -o ~/.config/systemd/user/slot.service \
-  https://raw.githubusercontent.com/beyond10x/slot/main/contrib/slot.service
+  https://raw.githubusercontent.com/entaxis/slot/main/contrib/slot.service
 systemctl --user daemon-reload
 systemctl --user enable --now slot.service
 ```

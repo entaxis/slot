@@ -6,7 +6,7 @@ description: Check whether the slot plugin and the `slot` CLI are current, and u
 # Upgrade slot
 
 1. Installed CLI: `slot --version`. Newest release:
-   `curl -fsSLI -o /dev/null -w '%{url_effective}\n' https://github.com/beyond10x/slot/releases/latest`
+   `curl -fsSLI -o /dev/null -w '%{url_effective}\n' https://github.com/entaxis/slot/releases/latest`
    (the last path segment).
 2. Plugin: `claude plugin marketplace update slot`, then `claude plugin list` shows the installed
    `slot@slot` version; in Codex, the plugin list of the host.

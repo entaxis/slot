@@ -21,7 +21,7 @@ only.
 The hook needs slot 0.4.0 or newer on `PATH`; with an older slot or none it allows everything.
 
 ```console
-claude plugin marketplace add beyond10x/slot
+claude plugin marketplace add entaxis/slot
 claude plugin install slot@slot
 ```
 

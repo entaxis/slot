@@ -28,7 +28,7 @@ their builds overlap, and each one starts as many compiler processes as there ar
 Sessions work around this with tools that cannot see each other: `flock` slot files, a hand-set
 `CARGO_BUILD_JOBS` per call, or turning off sccache. None of them limits the total. The result is
 a long tail: the same command on the same package takes several times longer when other builds
-are running. The [design document](https://github.com/beyond10x/slot/blob/main/docs/design.md#1-problem-from-measurement)
+are running. The [design document](https://github.com/entaxis/slot/blob/main/docs/design.md#1-problem-from-measurement)
 has the numbers.
 
 slot replaces those workarounds with one scheduler that owns every CPU slot on the machine.

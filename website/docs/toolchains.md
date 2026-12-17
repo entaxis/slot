@@ -181,4 +181,4 @@ In short:
    `COMPILE_SERVERS` so its CPU time is attributed to the job.
 
 The full checklist, including the tests to add, is in the design document,
-[§ 8.4 Adding the next toolchain](https://github.com/beyond10x/slot/blob/main/docs/design.md#84-adding-the-next-toolchain--checklist).
+[§ 8.4 Adding the next toolchain](https://github.com/entaxis/slot/blob/main/docs/design.md#84-adding-the-next-toolchain--checklist).

@@ -52,12 +52,3 @@ jobs:
       - name: Bind the built site to its source commit
         if: steps.scope.outputs.scope != 'none'
         run: cargo run --locked -q -p b10x-slot-docs -- provenance --site website/build --commit "$GITHUB_SHA"
-      - name: Upload the exact built site
-        if: steps.scope.outputs.scope != 'none' && github.ref == 'refs/heads/main' && github.event_name == 'push'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: b10x-project-site
-          path: website/build
-          include-hidden-files: true
-          retention-days: 30
-          if-no-files-found: error
