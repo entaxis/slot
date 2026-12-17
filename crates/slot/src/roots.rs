@@ -16,6 +16,16 @@
 //! synced. A root `.slot.toml` names that does not exist ends a remote job
 //! (exit 3) with its path; a `--root` that does not exist ends the call.
 //!
+//! A root brings the roots its own `.slot.toml` names ([`nested`]): that
+//! file in the root's directory, its entries relative to that directory,
+//! and the roots those name in turn, breadth first. A job started in one
+//! tree with `--root ../adapters`, whose `.slot.toml` names `../systems`,
+//! has both, and stays the job of the tree it was started in. Each root is
+//! listed once, where it was first named, and each `.slot.toml` is read
+//! once, so a cycle ends. A root a root names that does not exist ends a
+//! remote job as one of the tree's own `.slot.toml` does, naming the file
+//! that names it; so does a root's `.slot.toml` that does not parse.
+//!
 //! A `.slot.toml` entry may name its path through a variable the gate
 //! reads too (`${SPECS_DIR:-../../specs}`), expanded with the variables the
 //! job takes to the node ([`expand`]).
@@ -47,6 +57,12 @@ fn config_origin() -> String {
     format!("{} `roots`", repo_config::FILE)
 }
 
+/// Where the entries of the `.slot.toml` of root `root` come from, for
+/// messages: the file by its path.
+fn nested_origin(root: &Path) -> String {
+    format!("{} `roots`", root.join(repo_config::FILE).display())
+}
+
 /// `p` canonicalised when it is a directory; else the message for root
 /// `named` (`origin` says where it was named).
 fn directory(p: &Path, named: &str, origin: &str) -> Result<PathBuf, String> {
@@ -75,21 +91,65 @@ pub fn resolve<S: BuildHasher>(
     vars: &HashMap<String, String, S>,
     home: Option<&Path>,
 ) -> Result<Vec<PathBuf>, String> {
+    resolve_in(top, declared, vars, home, &config_origin())
+}
+
+/// [`resolve`] with `origin` naming where `declared` was read, in its
+/// messages.
+fn resolve_in<S: BuildHasher>(
+    top: &Path,
+    declared: &[String],
+    vars: &HashMap<String, String, S>,
+    home: Option<&Path>,
+    origin: &str,
+) -> Result<Vec<PathBuf>, String> {
     let mut out: Vec<PathBuf> = Vec::new();
     for d in declared {
-        let expanded = expand(d, vars, home)?;
+        let expanded = expand_in(d, vars, home, origin)?;
         let p = never_sync::lexical(&top.join(&expanded));
         let named = if expanded == *d {
             p.display().to_string()
         } else {
             format!("{} (`{d}`)", p.display())
         };
-        let real = directory(&p, &named, &config_origin())?;
+        let real = directory(&p, &named, origin)?;
         if !out.contains(&real) {
             out.push(real);
         }
     }
     Ok(out)
+}
+
+/// `roots`, then the roots each names in the `.slot.toml` in its own
+/// directory, relative to that directory (expanded with `vars` and `home`
+/// as [`resolve`] does), then the roots those name, breadth first: each
+/// once, where it was first named. Each root's `.slot.toml` is read once,
+/// so a cycle ends; that of the checkout's top `top` is not read again (its
+/// roots are among `roots`). A root without one names none. An error names
+/// a root whose `.slot.toml` cannot be read or does not parse, or an entry
+/// of one that does not expand or is no directory, with the file that
+/// names it.
+pub fn nested<S: BuildHasher>(
+    top: Option<&Path>,
+    mut roots: Vec<PathBuf>,
+    vars: &HashMap<String, String, S>,
+    home: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
+    let top = top.and_then(|t| t.canonicalize().ok());
+    let mut i = 0;
+    while let Some(r) = roots.get(i).cloned() {
+        i += 1;
+        if top.as_ref() == Some(&r) {
+            continue;
+        }
+        let config = RepoConfig::load(&r).map_err(|e| format!("root {}: {e}", r.display()))?;
+        for p in resolve_in(&r, &config.roots, vars, home, &nested_origin(&r))? {
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+    }
+    Ok(roots)
 }
 
 /// The roots `given` with `--root`, relative to the working directory
@@ -188,7 +248,17 @@ pub fn expand<S: BuildHasher>(
     vars: &HashMap<String, String, S>,
     home: Option<&Path>,
 ) -> Result<String, String> {
-    let bad = |why: String| format!("root `{entry}`: {why} ({})", config_origin());
+    expand_in(entry, vars, home, &config_origin())
+}
+
+/// [`expand`] with `origin` naming where `entry` was read, in its message.
+fn expand_in<S: BuildHasher>(
+    entry: &str,
+    vars: &HashMap<String, String, S>,
+    home: Option<&Path>,
+    origin: &str,
+) -> Result<String, String> {
+    let bad = |why: String| format!("root `{entry}`: {why} ({origin})");
     let mut out = String::new();
     let mut rest = entry;
     if let Some(after) = entry.strip_prefix("~/") {
@@ -278,10 +348,13 @@ pub fn refusal(tree: &Path, root: Option<&Path>) -> Option<String> {
 /// of the working directory): the roots `.slot.toml` at the checkout's top
 /// `top` names, expanded with the job's variables `vars` and the client's
 /// home `home` ([`resolve`]), then the roots `named` with `--root`
-/// ([`named`]), less each that another root holds ([`distinct`]); each
-/// checked ([`refusal`]) against the same-path root `root`. Without a
-/// checkout (`top` is `None`) only the named ones. A `.slot.toml` that does
-/// not parse names none (the client reports it where it reads `local`).
+/// ([`named`]), then the roots each of those brings with its own
+/// `.slot.toml` ([`nested`]), less each that another root holds
+/// ([`distinct`]); each checked ([`refusal`]) against the same-path root
+/// `root`. Without a
+/// checkout (`top` is `None`) only the named ones and those they bring. A
+/// `.slot.toml` at `top` that does not parse names none (the client reports
+/// it where it reads `local`); one of another root ends the gather.
 pub fn check<S: BuildHasher>(
     top: Option<&Path>,
     first: &Path,
@@ -300,7 +373,8 @@ pub fn check<S: BuildHasher>(
 }
 
 /// The roots of [`check`] before they are checked; an error names a root
-/// of `.slot.toml` that does not expand or is no directory ([`resolve`]).
+/// of a `.slot.toml` that does not expand or is no directory ([`resolve`]),
+/// or a root whose `.slot.toml` does not parse ([`nested`]).
 pub fn gather<S: BuildHasher>(
     top: Option<&Path>,
     first: &Path,
@@ -346,7 +420,8 @@ pub struct NamedRoot {
 /// before anything is synced ([`names`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Names {
-    /// Every root named, in order: `.slot.toml` first, then `--root`.
+    /// Every root named, in order: `.slot.toml` first, then `--root`, then
+    /// those the roots' own `.slot.toml` files name ([`nested`]).
     pub roots: Vec<NamedRoot>,
 }
 
@@ -414,13 +489,15 @@ impl Names {
 
 /// The `.slot.toml` roots at the checkout's top `top` (expanded with `vars`
 /// and `home` as [`resolve`] does), then the roots `given` with `--root`
-/// relative to `cwd`, each by the path it is named with and the directory
-/// it resolves to, in order, with the links on its path below the
-/// same-path root `below` ([`links`]). A root's links are refused when a
-/// link's path is one `denied` names (the never-sync list), or when the
-/// chain does not end at the directory the root resolves to. A root that
-/// does not expand or resolve to a directory is left out: [`check`]
-/// reports it.
+/// relative to `cwd`, then the roots each brings with its own `.slot.toml`
+/// as [`nested`] reads them (a path one of them names already is not named
+/// again), each by the path it is named with and the directory it resolves
+/// to, in order, with the links on its path below the same-path root
+/// `below` ([`links`]). A root's links are refused when a link's path is
+/// one `denied` names (the never-sync list), or when the chain does not end
+/// at the directory the root resolves to. A root that does not expand or
+/// resolve to a directory, and the roots a `.slot.toml` that does not parse
+/// would name, are left out: [`check`] reports them.
 pub fn names<S: BuildHasher>(
     top: Option<&Path>,
     cwd: &Path,
@@ -430,26 +507,55 @@ pub fn names<S: BuildHasher>(
     below: Option<&Path>,
     denied: &dyn Fn(&Path) -> Option<String>,
 ) -> Names {
-    let config = top.and_then(|t| Some((t, RepoConfig::load(t).ok()?)));
-    let declared = config.into_iter().flat_map(|(t, c)| {
-        c.roots
-            .iter()
-            .filter_map(|d| Some(never_sync::lexical(&t.join(expand(d, vars, home).ok()?))))
-            .collect::<Vec<_>>()
-    });
+    let named_root = |path: PathBuf| {
+        let real = path.canonicalize().ok().filter(|r| r.is_dir())?;
+        let links = if path == real {
+            Ok(Vec::new())
+        } else {
+            chain_links(&path, &real, below, denied)
+        };
+        Some(NamedRoot { path, real, links })
+    };
+    // The entries of the `.slot.toml` in `dir`, relative to it.
+    let entries = |dir: &Path| -> Vec<PathBuf> {
+        RepoConfig::load(dir)
+            .map(|c| {
+                c.roots
+                    .iter()
+                    .filter_map(|d| {
+                        Some(never_sync::lexical(&dir.join(expand(d, vars, home).ok()?)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let declared = top.map(entries).unwrap_or_default();
     let named = given.iter().map(|g| never_sync::lexical(&cwd.join(g)));
-    let roots = declared
+    let mut roots: Vec<NamedRoot> = declared
+        .into_iter()
         .chain(named)
-        .filter_map(|path| {
-            let real = path.canonicalize().ok().filter(|r| r.is_dir())?;
-            let links = if path == real {
-                Ok(Vec::new())
-            } else {
-                chain_links(&path, &real, below, denied)
-            };
-            Some(NamedRoot { path, real, links })
-        })
+        .filter_map(named_root)
         .collect();
+    // Each directory's `.slot.toml` once: the top's is read above.
+    let mut read: Vec<PathBuf> = top
+        .and_then(|t| t.canonicalize().ok())
+        .into_iter()
+        .collect();
+    let mut i = 0;
+    while let Some(real) = roots.get(i).map(|n| n.real.clone()) {
+        i += 1;
+        if read.contains(&real) {
+            continue;
+        }
+        for path in entries(&real) {
+            if !roots.iter().any(|n| n.path == path)
+                && let Some(n) = named_root(path)
+            {
+                roots.push(n);
+            }
+        }
+        read.push(real);
+    }
     Names { roots }
 }
 
@@ -564,7 +670,7 @@ pub fn links(path: &Path, below: Option<&Path>) -> Result<(Vec<Link>, PathBuf), 
 }
 
 /// The roots of `.slot.toml` at `top` ([`resolve`]), then those `named`
-/// that it does not list.
+/// that it does not list, then those each brings ([`nested`]).
 fn listed<S: BuildHasher>(
     top: Option<&Path>,
     named: &[PathBuf],
@@ -581,7 +687,7 @@ fn listed<S: BuildHasher>(
             roots.push(n.clone());
         }
     }
-    Ok(roots)
+    nested(top, roots, vars, home)
 }
 
 #[cfg(test)]
@@ -954,5 +1060,209 @@ mod tests {
         std::fs::write(top.join(repo_config::FILE), "rots = 1\n").unwrap();
         let got = gather(Some(&top), &top, &[], &none, None).unwrap();
         assert_eq!(got, Vec::<PathBuf>::new());
+    }
+
+    /// `dirs` under `root`, each created, and `<root>/<dir>/.slot.toml`
+    /// with `roots` set to `entries` for each `(dir, entries)` of `configs`.
+    fn layout(root: &Path, dirs: &[&str], configs: &[(&str, &[&str])]) {
+        for d in dirs {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for (d, entries) in configs {
+            let list: Vec<String> = entries.iter().map(|e| format!("\"{e}\"")).collect();
+            std::fs::write(
+                root.join(d).join(repo_config::FILE),
+                format!("roots = [{}]\n", list.join(", ")),
+            )
+            .unwrap();
+        }
+    }
+
+    /// A root brings the roots its own `.slot.toml` names, relative to that
+    /// root, and theirs, breadth first, after the roots the job names: the
+    /// job started in `app` with `--root ../adapters`, whose `.slot.toml`
+    /// names `../systems`, gets both; `systems` names `../std`, which
+    /// comes too. A root with no `.slot.toml` brings none.
+    #[test]
+    fn a_roots_own_slot_toml_brings_its_roots_transitively() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        layout(
+            &root,
+            &["app", "adapters", "systems", "std", "lib"],
+            &[("adapters", &["../systems"]), ("systems", &["../std"])],
+        );
+        let top = root.join("app");
+        let none = HashMap::new();
+        let named = vec![root.join("adapters"), root.join("lib")];
+        let got = gather(Some(&top), &top, &named, &none, None).unwrap();
+        let want = ["adapters", "lib", "systems", "std"].map(|d| root.join(d));
+        assert_eq!(got, want);
+        let got = gather(None, &top, &named, &none, None).unwrap();
+        assert_eq!(got, want, "without a checkout the named roots bring theirs");
+        // The tree's own `.slot.toml` brings a root whose `.slot.toml`
+        // brings one more.
+        layout(&root, &[], &[("app", &["../adapters"])]);
+        let got = gather(Some(&top), &top, &[], &none, None).unwrap();
+        assert_eq!(got, ["adapters", "systems", "std"].map(|d| root.join(d)));
+    }
+
+    /// A cycle is read once: the tree `app` names `b`, `b` names `app` and
+    /// `c`, `c` names `b`. `app` is the job's tree, not another root, and
+    /// is not named as one held in itself. Two named roots that name each
+    /// other end too.
+    #[test]
+    fn a_cycle_of_roots_is_read_once() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        layout(
+            &root,
+            &["app", "b", "c"],
+            &[
+                ("app", &["../b"]),
+                ("b", &["../app", "../c"]),
+                ("c", &["../b"]),
+            ],
+        );
+        let top = root.join("app");
+        let none = HashMap::new();
+        let got = gather(Some(&top), &top, &[], &none, None).unwrap();
+        assert_eq!(got, [root.join("b"), root.join("c")]);
+        assert_eq!(held_of(Some(&top), &top, &[], &none, None), []);
+        std::fs::remove_file(top.join(repo_config::FILE)).unwrap();
+        layout(&root, &[], &[("b", &["../c"]), ("c", &["../b"])]);
+        let got = gather(Some(&top), &top, &[root.join("b")], &none, None).unwrap();
+        assert_eq!(got, [root.join("b"), root.join("c")]);
+        let got = gather(Some(&top), &top, &[root.join("c")], &none, None).unwrap();
+        assert_eq!(got, [root.join("c"), root.join("b")]);
+    }
+
+    /// A root that several `.slot.toml` files name, or that is named both
+    /// with `--root` and in a `.slot.toml`, is listed once, where it was
+    /// first named; one named by an absolute path and by a relative one
+    /// too.
+    #[test]
+    fn a_root_named_twice_is_listed_once() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let abs = root.join("d").display().to_string();
+        layout(
+            &root,
+            &["app", "b", "c", "d"],
+            &[
+                ("app", &["../b", "../c"]),
+                ("b", &["../c", "../d", "../d"]),
+                ("c", &[abs.as_str(), "../b"]),
+            ],
+        );
+        let top = root.join("app");
+        let none = HashMap::new();
+        let want = ["b", "c", "d"].map(|d| root.join(d));
+        assert_eq!(gather(Some(&top), &top, &[], &none, None).unwrap(), want);
+        let got = gather(Some(&top), &top, &[root.join("d")], &none, None).unwrap();
+        assert_eq!(got, want, "named with --root and in a root's .slot.toml");
+    }
+
+    /// A root a root's `.slot.toml` names that does not exist ends the
+    /// gather with its path and the file that names it, as a missing root
+    /// of the tree's own `.slot.toml` does; so does one that is no
+    /// directory, an entry that does not expand, and a root's `.slot.toml`
+    /// that does not parse: its roots are not known, so it is not skipped.
+    #[test]
+    fn a_missing_nested_root_fails_with_its_path_and_the_file_that_names_it() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        layout(
+            &root,
+            &["app", "adapters", "systems"],
+            &[("adapters", &["../systems"]), ("systems", &["../nope"])],
+        );
+        std::fs::write(root.join("file"), "").unwrap();
+        let top = root.join("app");
+        let none = HashMap::new();
+        let named = [root.join("adapters")];
+        let file = |d: &str| root.join(d).join(repo_config::FILE).display().to_string();
+        let e = gather(Some(&top), &top, &named, &none, None).unwrap_err();
+        assert!(
+            e.contains(&format!(
+                "root {} does not exist",
+                root.join("nope").display()
+            )),
+            "{e}"
+        );
+        assert!(e.contains(&format!("({} `roots`)", file("systems"))), "{e}");
+        assert_eq!(
+            check(Some(&top), &top, &named, Some(&root), &none, None),
+            Err(Problem::Missing(e))
+        );
+        assert_eq!(held_of(Some(&top), &top, &named, &none, None), []);
+        layout(&root, &[], &[("systems", &["../file"])]);
+        let e = gather(Some(&top), &top, &named, &none, None).unwrap_err();
+        assert!(e.contains("is not a directory"), "{e}");
+        assert!(e.contains(&file("systems")), "{e}");
+        layout(&root, &[], &[("systems", &["${SPECS_DIR}"])]);
+        let e = gather(Some(&top), &top, &named, &none, None).unwrap_err();
+        assert!(e.contains("SPECS_DIR is not set"), "{e}");
+        assert!(e.contains(&file("systems")), "{e}");
+        std::fs::write(root.join("systems").join(repo_config::FILE), "rots = 1\n").unwrap();
+        let e = gather(Some(&top), &top, &named, &none, None).unwrap_err();
+        assert!(
+            e.starts_with(&format!(
+                "root {}: {}",
+                root.join("systems").display(),
+                file("systems")
+            )),
+            "{e}"
+        );
+    }
+
+    /// Issue #234 for a root a root names: the root `../core` that
+    /// `adapters`' `.slot.toml` names, where `<w>/core` is a link, is named
+    /// by that path with the link on it, after the roots the job names; a
+    /// cycle back to `adapters` and to the tree adds nothing.
+    #[test]
+    fn names_follow_a_roots_own_slot_toml_with_the_links_on_its_paths() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let w = root.join("w");
+        let real = root.join("elsewhere/core");
+        layout(
+            &root,
+            &["w/app", "w/adapters", "elsewhere/core"],
+            &[
+                ("w/adapters", &["../core", "../app"]),
+                ("elsewhere/core", &["../../w/adapters"]),
+            ],
+        );
+        std::os::unix::fs::symlink(&real, w.join("core")).unwrap();
+        let top = w.join("app");
+        let none = HashMap::new();
+        let got = names(
+            Some(&top),
+            &top,
+            &["../adapters".into()],
+            &none,
+            None,
+            Some(&root),
+            &|_| None,
+        );
+        let link = Link {
+            path: w.join("core"),
+            target: real.clone(),
+        };
+        let named = |p: PathBuf, r: PathBuf, l: Vec<Link>| NamedRoot {
+            path: p,
+            real: r,
+            links: Ok(l),
+        };
+        assert_eq!(
+            got.roots,
+            [
+                named(w.join("adapters"), w.join("adapters"), vec![]),
+                named(w.join("core"), real.clone(), vec![link.clone()]),
+                named(top.clone(), top.clone(), vec![]),
+            ]
+        );
+        assert_eq!(got.path_of(&real), w.join("core"));
     }
 }

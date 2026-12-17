@@ -964,6 +964,15 @@ one the job reads there; run `SLOT_ENV=SPECS_DIR slot task check`, or the entry 
 the server both get the default. An unset `${NAME}` without a default is a missing root (below)
 that names the variable.
 
+A root brings the roots its own `.slot.toml` names, and those bring theirs. A job started in
+`app` with `--root ../adapters`, whose `.slot.toml` names `../systems`, has `../systems` as a root
+too, and `app` needs no `.slot.toml` for it. That file is the one in the root's directory; its
+entries are relative to that directory (with links resolved) and are expanded as above. Each root
+is synced once, where it was first named, and each `.slot.toml` is read once, so roots that name
+each other, or name the job's tree, end there. The job stays the job of the directory it was
+started in: its repository, checkout and project are those of the working directory, whichever
+roots come with it.
+
 Every root is synced alike: in same-path mode the client syncs each to its own path on the server
 before the job, by the same sync as the repository of the working directory. Files git does not
 ignore, without `target/` and cargo's build directories, compared by content, within the same
@@ -1005,8 +1014,11 @@ as `roots: …`. A job this machine's daemon hands to a node takes the `--root` 
 - A root `.slot.toml` names that does not exist, or is no directory, ends a remote job:
   ``slot: remote build on <host> did not start (root /srv/u/specs does not exist
   (.slot.toml `roots`)); the job did not run``, exit 3. An entry with a variable is named beside
-  its path (``root /srv/u/specs (`${SPECS_DIR:-../../specs}`) does not exist``). A local job
-  runs, and carries that line as its reason, so no node takes it.
+  its path (``root /srv/u/specs (`${SPECS_DIR:-../../specs}`) does not exist``). A root that
+  another root's `.slot.toml` names is named with that file (``root /srv/u/systems does not
+  exist (/srv/u/adapters/.slot.toml `roots`)``), and a root's `.slot.toml` that does not parse
+  ends the job the same way: the roots it would bring are not skipped. A local job runs, and
+  carries that line as its reason, so no node takes it.
 - Without `SLOT_REMOTE_SAME_PATH=1` a tree is mirrored under `<ws-root>/<id>`, where a relative
   path to another root leads nowhere: a job with more than one root does not start there (exit 3)
   and says so.

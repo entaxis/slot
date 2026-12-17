@@ -88,9 +88,9 @@ pub struct Cli {
     /// the job, by the same sync and under the same rules as that
     /// repository. A relative path is relative to the working directory;
     /// one that does not exist ends the call with exit 2. Repeat for more;
-    /// `.slot.toml` `roots` names roots every job of a repository has.
-    /// Without a build node the roots are here already and this only
-    /// checks them.
+    /// `.slot.toml` `roots` names roots every job of a repository has, and
+    /// a root brings the roots of its own `.slot.toml`. Without a build
+    /// node the roots are here already and this only checks them.
     #[arg(long = "root", global = true, value_name = "PATH")]
     pub roots: Vec<PathBuf>,
 

@@ -179,10 +179,12 @@ ones. If the server cannot be reached, the command runs locally and `slot` says 
 
 A job's workspace is one root or several: the repository of the working directory, plus every
 directory named with `--root` (repeatable, relative to the working directory) and in `roots` of the
-repository's `.slot.toml`. Every root is synced to the node at its own path, by the same sync
-and the same rules (`.gitignore`, no `target/`, the deny and allow lists, what comes back after
-the job); with one root it is the plain case. So a build that reads another checkout works as it
-does here:
+repository's `.slot.toml`, plus the roots each root's own `.slot.toml` names, transitively (once
+each; the job stays the working directory's for usage and priority, so start it in your own tree
+and name the other one with `--root`). Every root is synced to the node at its own path, by the
+same sync and the same rules (`.gitignore`, no `target/`, the deny and allow lists, what comes
+back after the job); with one root it is the plain case. So a build that reads another checkout
+works as it does here:
 
 ```sh
 slot --root ../connectors cargo test -p consumer

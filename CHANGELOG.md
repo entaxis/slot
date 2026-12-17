@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A root brings the roots its own `.slot.toml` names, and those bring theirs: a job started in
+  one tree with `--root ../adapters`, whose `.slot.toml` names `../systems`, syncs both, and stays
+  the job of the tree it was started in (its repository, checkout and project). Before, only the
+  working directory's `.slot.toml` was read, so the job had to start in the other tree and was
+  counted there. Each root is listed once, each `.slot.toml` is read once (a cycle ends), and a
+  root that such a file names and that does not exist, or a root's `.slot.toml` that does not
+  parse, ends a remote job with exit 3 naming the path and the file.
 - Node provisioning: three more `EXTRA_TOOLS` names. `wasmtime` installs wasmtime 49.0.2 from
   its release tarball, with `xz`. `entaxis` installs the entaxis 0.7.0 release archive whole
   into `/usr/local/entaxis-0.7.0` and links `entaxis-systems` and `entaxis-realize`, which read

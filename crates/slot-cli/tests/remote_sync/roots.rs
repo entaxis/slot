@@ -252,6 +252,64 @@ fn a_root_named_on_the_command_line_is_synced_like_the_jobs_own_tree() {
     );
 }
 
+/// A root brings the roots its own `.slot.toml` names: the job, started in
+/// `a` with `--root ../adapters`, whose `.slot.toml` names `../specs`,
+/// reads the spec on the node, and both roots were synced to their paths
+/// there. The record names both after the tree and is still the job of
+/// `a`, the directory it was started in, not of `adapters`.
+#[test]
+fn a_named_root_brings_the_roots_of_its_own_slot_toml() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (a, specs) = with_sibling(&root);
+    std::fs::remove_file(a.join(".slot.toml")).unwrap();
+    let adapters = root.join("adapters");
+    std::fs::create_dir(&adapters).unwrap();
+    git(&adapters, &["init", "-q"]);
+    std::fs::write(adapters.join(".slot.toml"), "roots = [\"../specs\"]\n").unwrap();
+    let (d, ssh) = node(&root);
+    let argv = ["cat", "../specs/spec.txt"];
+    let call = ["--root", "../adapters", "cat", "../specs/spec.txt"];
+    let out = remote_call_env(&d, &ssh, &a, &call, SAME_PATH);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "the spec\n", "{err}");
+    let log = ssh_calls(&root);
+    assert_eq!(
+        synced_to(&log, &adapters).len(),
+        1,
+        "root not synced: {log}"
+    );
+    assert_eq!(
+        synced_to(&log, &specs).len(),
+        1,
+        "the root's own root not synced: {log}"
+    );
+    assert!(
+        super::super::wait_for(|| d.logged(&argv) == 1),
+        "no record on the node"
+    );
+    let line = std::fs::read_to_string(d.dir.path().join("state/jobs.jsonl"))
+        .unwrap()
+        .lines()
+        .find(|l| l.contains(&super::super::serde_like(&argv)))
+        .unwrap()
+        .to_string();
+    assert!(
+        line.contains(&format!(
+            "\"extra_trees\":[\"{}\",\"{}\"]",
+            adapters.display(),
+            specs.display()
+        )),
+        "{line}"
+    );
+    assert!(
+        line.contains(&format!("\"cwd\":\"{}\"", a.display())),
+        "{line}"
+    );
+    assert!(line.contains("\"repo\":\"a\""), "{line}");
+}
+
 /// Issue #234: a root named through a symbolic link reaches the node at
 /// the path the job names it by. `../core` of the tree `w/a` is the link
 /// `w/core -> elsewhere/core`, and `../ws/demos/ui` goes through the link

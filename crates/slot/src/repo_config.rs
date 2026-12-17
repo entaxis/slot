@@ -23,8 +23,10 @@
 //! `${NAME}`, `${NAME:-default}` and a leading `~/` (`roots =
 //! ["${SPECS_DIR:-../../specs}"]`), expanded with the variables the job
 //! takes to the node; nothing else is expanded (`crate::roots::expand`).
-//! In same-path remote mode every root is synced to its own path on the
-//! node before the job, as the repository is (`crate::roots`).
+//! A root brings the roots of the `.slot.toml` in its own directory, and
+//! those bring theirs (`crate::roots::nested`). In same-path remote mode
+//! every root is synced to its own path on the node before the job, as the
+//! repository is (`crate::roots`).
 //!
 //! `[needs]` names the devices a command needs, with the command prefixes
 //! that need each (`gpu = ["cargo test -p render"]`): such a job runs only
