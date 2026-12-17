@@ -17,6 +17,21 @@
   holds that later job's files now, so neither kind of job is passed over. The queue lives in
   the landing registry (`$XDG_RUNTIME_DIR/slot-landing/wait-<pid>`), so it covers the jobs of
   one machine.
+- Fixed: `systemctl --user reload slot` dropped the jobs a client sent to a build node itself
+  (`SLOT_HOST`), which the daemon shows and does not run. The handover took only the jobs the
+  daemon runs, so those rows were not passed on and their connections closed at the exec; a
+  client whose job had started never registered it again. The job dropped out of the list and
+  had no record, in `done` or anywhere here, while its client and the node went on (2 jobs at
+  the reload to 0.62.0, 3 at the reload to 0.63.0). The handover now passes each such row on
+  with its id, its client and the client's connection, and the bytes read from it and not acted
+  on; the new process follows the connection from there, and the row ends with the job's exit
+  code. The ended rows among the kept jobs pass on too, since the job log holds none of them. A
+  row the new process cannot follow is named in the journal
+  (`slot: handover: remote job <id> on <host> (…) not followed: <why>`) and ends as cancelled.
+  The handing line names the rows (`…, K remote job(s) shown here (ids) and …`), and
+  `took over …` counts them. The reload from 0.63.0 or older to this release still drops them:
+  the old process does the handing. A re-exec without a handover (the bounded hold) still drops
+  them, with a line naming them.
 
 ## 0.63.0 — 2026-12-17
 

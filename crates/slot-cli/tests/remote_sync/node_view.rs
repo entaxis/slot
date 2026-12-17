@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 use super::{SLOT, repository, script};
 
 mod placement;
+mod reload;
 
 /// A daemon with its web view on a free loopback port and the cluster
-/// file `cluster`.
+/// file `cluster`. Its stderr goes to `daemon.log` in its directory.
 pub(super) struct Web {
     child: Child,
     pub(super) http: String,
@@ -46,6 +47,7 @@ fn serve_with(dir: &Path, cluster: &str, args: &[&str], bin: Option<&Path>) -> W
         dirs.extend(std::env::split_paths(&path));
         cmd.env("PATH", std::env::join_paths(dirs).unwrap());
     }
+    let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
     let child = cmd
         .env("SLOT_CLUSTER_FILE", cluster)
         .args(["serve", "--http", &http, "--tokens", "1"])
@@ -59,7 +61,7 @@ fn serve_with(dir: &Path, cluster: &str, args: &[&str], bin: Option<&Path>) -> W
         .arg(dir.join("state"))
         .env_remove("SLOT_JOB")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(log)
         .spawn()
         .unwrap();
     let w = Web { child, http };

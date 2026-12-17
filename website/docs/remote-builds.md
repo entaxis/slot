@@ -478,7 +478,12 @@ runs, and ends with its exit code. It holds no slot of the workstation: `slot st
 jobs on a line of their own (`direct: 2 jobs to buildbox`) and the job's `direct` field is set.
 The row ends as cancelled when the client goes away before the job ended; `slot cancel <id>` of
 the row ends the client. It is not written to
-the workstation's job log: the server logs the job. A job the workstation's daemon handed to a
+the workstation's job log: the server logs the job. A reload of the workstation's daemon
+(`systemctl --user reload slot`) keeps the row, its id and the client's connection, queued or
+running, and the ended rows among the kept jobs; the client notices nothing. A row the new
+daemon cannot follow is named in the journal
+(`slot: handover: remote job <id> on <host> (…) not followed: …`) and ends as cancelled. A job
+the workstation's daemon handed to a
 node ([Hand queued jobs to a node](#hand-queued-jobs-to-a-node)) shows `syncing` on its own row
 while its client syncs. With no daemon on the workstation, or one that predates the step, the job
 runs as before, without a row.

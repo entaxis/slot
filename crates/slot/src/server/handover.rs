@@ -63,6 +63,15 @@ pub struct State {
     /// Output tails of recent finished jobs, by job id.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub done_output: HashMap<i64, Vec<Chunk>>,
+    /// Remote jobs this daemon shows and does not run (`server/track.rs`),
+    /// with their clients' connections. Absent from a writer of 0.63.0 or
+    /// older, which dropped them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracked: Vec<Tracked>,
+    /// The ended ones of those jobs among the kept jobs: the job log holds
+    /// none of them, so the new process would not list them otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracked_done: Vec<Job>,
     /// A reload was asked for while this handover ran: the new process
     /// hands over again once it serves.
     #[serde(default)]
@@ -146,6 +155,35 @@ pub struct Queued {
     pub waits: Vec<crate::types::Wait>,
 }
 
+/// A remote job this daemon shows and does not run, and the connection its
+/// client sends the job's phase, start and exit on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Tracked {
+    /// The row's id.
+    pub id: i64,
+    /// A row of its own (`SLOT_HOST`): its record. `None` for the client
+    /// of a job this daemon handed to a node, whose record is among
+    /// [`State::running`].
+    #[serde(default)]
+    pub job: Option<Job>,
+    /// Process id of the client.
+    #[serde(default)]
+    pub pid: Option<i32>,
+    /// User id of the client.
+    #[serde(default)]
+    pub uid: Option<u32>,
+    /// The client moves its job to another node while it waits.
+    #[serde(default)]
+    pub movable: bool,
+    /// Descriptor of the connection; `None` when the old process could not
+    /// pass it on.
+    #[serde(default)]
+    pub fd: Option<i32>,
+    /// Bytes read from the connection and not acted on, read first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<u8>,
+}
+
 impl State {
     /// Every descriptor number the state lists.
     pub fn fds(&self) -> Vec<i32> {
@@ -155,6 +193,7 @@ impl State {
             v.extend(r.stdout);
             v.extend(r.stderr);
         }
+        v.extend(self.tracked.iter().filter_map(|t| t.fd));
         v
     }
 }
@@ -457,6 +496,15 @@ mod tests {
                 uid: Some(1000),
                 pending: b"{\"t\":\"out\",\"b\":\"x\"}\n".to_vec(),
             }],
+            tracked: vec![Tracked {
+                id: 40,
+                job: None,
+                pid: Some(4321),
+                uid: Some(1000),
+                movable: true,
+                fd: Some(11),
+                unread: b"{\"started\":true}\n{\"ph".to_vec(),
+            }],
             ..State::default()
         };
         let p = write(dir.path(), &s).unwrap();
@@ -465,8 +513,19 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         let back = read(&p).unwrap();
         assert!(!p.exists(), "read deletes the file");
-        assert_eq!(back.fds(), vec![7, 0, 9]);
+        assert_eq!(back.fds(), vec![7, 0, 9, 11]);
         assert_eq!(back.conns[0].pending, s.conns[0].pending);
+        assert_eq!(back.tracked[0].unread, s.tracked[0].unread);
+        assert_eq!(
+            (back.tracked[0].pid, back.tracked[0].movable),
+            (Some(4321), true)
+        );
+        // A state of a writer before the tracked jobs reads as none.
+        let older: State = serde_json::from_str(
+            r#"{"version":1,"listener":7,"fifo":8,"pool":{"size":2,"reserve":0,"held_back":0},"next_id":3,"conns":[],"running":[],"queued":[]}"#,
+        )
+        .unwrap();
+        assert!(older.tracked.is_empty() && older.tracked_done.is_empty());
         let newer = State {
             version: VERSION + 1,
             ..State::default()

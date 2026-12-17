@@ -806,6 +806,22 @@ with these differences:
   SIGHUP that came during the handover as `reload` in the state; the new image hands over again
   when either is set. A SIGHUP in the microseconds between the ignore and the new image's
   handler is lost, never fatal.
+- Remote jobs the daemon shows and does not run (a client with `SLOT_HOST`, `server/track.rs`).
+  Up to 0.63.0 the handover took only the table of `active`, and these rows live beside it
+  (`Inner::tracked`): they were not in the state, their connections closed at `exec`, and a
+  client whose job had started never registered it again. The job dropped out of the list and
+  had no record, while its client and the node went on (0.62.0: 2 jobs; 0.63.0: 3, journal
+  `handing 1 running and 0 queued job(s)`). Now each tracking connection is registered with a
+  duplicate of its socket, like a client's; its reader acts on no line once `handing_over` is
+  set and hands the bytes it read and did not act on to the handover (`Tracked.unread`). The
+  state carries every row with its client and connection, and the ended rows among the kept
+  jobs (`tracked_done`), since the job log holds none of them. The new image puts the rows back
+  under their ids and follows each connection from the unread bytes, before it accepts a client;
+  the client sees nothing. A row whose connection did not come is named on stderr
+  (`slot: handover: remote job <id> on <host> (…) not followed: <why>`) and ends as cancelled,
+  as do the rows of a handover the new image does not take. The handing line names the ids, for
+  a new image that cannot read the state. The bounded hold of 15.1 still drops the rows, with a
+  line naming them. Test: `remote_sync::node_view::reload` in `crates/slot-cli/tests/signals.rs`.
 
 Measured by `crates/slot-cli/tests/handover.rs`: 20 running and 20 queued jobs, each printing a
 numbered line every 10 ms until the test lets it end, through two reloads, the second right

@@ -654,6 +654,9 @@ pub struct Server {
     sccache: Mutex<SccacheWatch>,
     /// Open client connections.
     conns: Mutex<HashMap<u64, ConnEntry>>,
+    /// Open connections of tracking clients ([`track`]), for a handover.
+    /// Locked after `inner` when both are held.
+    tracking: Mutex<HashMap<u64, track::TrackConn>>,
     next_conn: AtomicU64,
     /// Tells every output pump to stop between two reads.
     pause_pumps: Arc<AtomicBool>,
@@ -822,10 +825,14 @@ impl Server {
                 }
             }
         });
+        // Ended rows of remote jobs this daemon showed: the job log holds none.
+        let mut shown_ended = Vec::new();
         let pool = if let Some(p) = adopted {
             p
         } else {
-            if let Some(h) = inherited.take() {
+            if let Some(mut h) = inherited.take() {
+                shown_ended =
+                    track::not_followed_all(&mut h.state, "this process did not take the handover");
                 handover::abandon(h);
             }
             Pool::new(&fifo, cfg.tokens)?
@@ -876,6 +883,10 @@ impl Server {
             .ok()
             .and_then(|h| h.into_string().ok())
             .unwrap_or_default();
+        if let Some(h) = &mut inherited {
+            shown_ended.append(&mut h.state.tracked_done);
+        }
+        track::put_ended(&mut done, shown_ended, cfg.keep_jobs);
         let mut history = VecDeque::new();
         if let Some(h) = &mut inherited {
             next_id = next_id.max(h.state.next_id);
@@ -964,6 +975,7 @@ impl Server {
                 ..SccacheWatch::default()
             }),
             conns: Mutex::new(HashMap::new()),
+            tracking: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(1),
             pause_pumps: Arc::new(AtomicBool::new(false)),
             inherited: Mutex::new(inherited),
@@ -1241,6 +1253,20 @@ impl Server {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let _ = std::fs::remove_file(&self.cfg.socket);
         let _ = handover::ignore_hup();
+        // Without a handover the rows of remote jobs shown here go: a
+        // client whose job started does not register it again.
+        let shown: Vec<String> = {
+            let g = self.inner.lock().expect("server lock");
+            g.tracked.keys().map(ToString::to_string).collect()
+        };
+        if !shown.is_empty() {
+            eprintln!(
+                "slot: re-executing without a handover drops {} remote job(s) shown here ({}); \
+                 their nodes keep their records",
+                shown.len(),
+                shown.join(", ")
+            );
+        }
         eprintln!("slot: idle, re-executing {}", exe.display());
         let err = Command::new(&exe)
             .args(&args)
@@ -1398,6 +1424,11 @@ impl Server {
                 q
             })
             .collect();
+        // The remote jobs this daemon shows, with their clients' connections.
+        let (tracked, tracked_done, tracked_fds) = self.hand_tracked().await;
+        state.tracked = tracked;
+        state.tracked_done = tracked_done;
+        keep.extend(tracked_fds);
         let fatal = |e: anyhow::Error| Abort::Fatal(e);
         handover::keep_on_exec(listener.as_fd()).map_err(fatal)?;
         handover::keep_on_exec(self.pool.file().as_fd()).map_err(fatal)?;
@@ -1409,10 +1440,25 @@ impl Server {
         let mut history = self.history.lock().expect("history lock");
         state.history = std::mem::take(&mut *history);
         let path = handover::write(&self.cfg.state_dir, &state).map_err(fatal)?;
+        // The ids are named here: a new process that cannot read the state
+        // can name none.
+        let shown: Vec<String> = state
+            .tracked
+            .iter()
+            .filter(|t| t.job.is_some())
+            .map(|t| t.id.to_string())
+            .collect();
         eprintln!(
-            "slot: handing {} running and {} queued job(s) and {} connection(s) to {} after {} ms",
+            "slot: handing {} running and {} queued job(s), {} remote job(s) shown here{} and {} \
+             connection(s) to {} after {} ms",
             state.running.len(),
             state.queued.len(),
+            shown.len(),
+            if shown.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", shown.join(", "))
+            },
             state.conns.len(),
             exe.display(),
             started.elapsed().as_millis()
@@ -1491,7 +1537,9 @@ impl Server {
     }
 
     /// Takes over what a handover passed on: client connections, running
-    /// jobs (their pumps restart, their pid is reaped here) and queued jobs.
+    /// jobs (their pumps restart, their pid is reaped here), the remote jobs
+    /// shown here with their clients' connections ([`track`]) and queued
+    /// jobs.
     fn resume(self: &Arc<Self>, mut h: handover::Inherited) {
         let state = std::mem::take(&mut h.state);
         let mut conns: Vec<Option<Attached>> = Vec::new();
@@ -1532,6 +1580,9 @@ impl Server {
                 s.end_conn(conn, done.is_some()).await;
             });
         }
+        // After the running jobs: the client of a job handed to a node
+        // shows its phase in that job's entry.
+        let n_tracked = self.resume_tracked(&mut h, state.tracked);
         // The running jobs are in the table: admission by share counts them
         // (by their whole share, no figure yet) before a queued job is let in.
         self.apply_saved_admission();
@@ -1564,7 +1615,10 @@ impl Server {
                 s.conns.lock().expect("conns lock").remove(&id);
             });
         }
-        eprintln!("slot: took over {n_running} running and {n_queued} queued job(s)");
+        eprintln!(
+            "slot: took over {n_running} running and {n_queued} queued job(s), {n_tracked} remote \
+             job(s) shown here"
+        );
     }
 
     /// Puts a job a handover passed on into the table and restarts its
@@ -1851,7 +1905,9 @@ impl Server {
         };
         if req.track.is_some() {
             drop(wr);
-            return self.track(req, rd, cred.and_then(|c| c.pid()), uid).await;
+            return self
+                .track(req, rd, dup, cred.and_then(|c| c.pid()), uid)
+                .await;
         }
         if let Some(ask) = &req.place {
             let placed = self.remotes.place(ask, now_ms());

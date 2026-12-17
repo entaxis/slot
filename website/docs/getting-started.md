@@ -167,9 +167,12 @@ systemctl --user reload slot
 Reload sends SIGHUP. From 0.11.0 on, the daemon replaces itself with the new binary at once, same
 process id, and hands it every job: running jobs keep their processes, their slots and their
 clients, whose output continues without a lost or repeated line; queued jobs keep their place
-and their id. The journal says `slot: handing N running and M queued job(s) …` and then
-`slot: took over …`. The output a job printed before the switch is not shown again in the web
-UI; the client has all of it.
+and their id. A job a client sent to a build node itself (`SLOT_HOST`), which the daemon only
+shows, keeps its row, its id and its client's connection, and ends with its exit code. The
+journal says `slot: handing N running and M queued job(s), K remote job(s) shown here (ids) …`
+and then `slot: took over …`. A shown job the new binary cannot follow is named in a line
+`slot: handover: remote job <id> … not followed: …` and ends as cancelled. The output a job
+printed before the switch is not shown again in the web UI; the client has all of it.
 
 The handover needs the new binary to be 0.11.0 or later. With an older one, or
 `--handover false`, the daemon replaces itself at the first moment no job runs. To reach that
