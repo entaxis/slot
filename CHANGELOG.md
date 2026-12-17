@@ -25,6 +25,16 @@
   ssh. Now an account's rewrite or helper never applies, and a source the checkout has no helper
   for is fetched without a credential. Only that fetch gets this environment; the job's
   environment does not.
+- A same-path node no longer gets the credential configuration of a checkout's git directory. The
+  sync of the git directory sent its `config` whole: a credential helper, an `http.extraHeader`
+  and a URL with a token in it were on the node. The `config` now goes on its own (a second
+  rsync into the git directory, which deletes nothing and writes only when the file changed),
+  edited with `git config --file`: without its `credential` sections, any section whose URL
+  names a user or token (`url.<base>`, `http.<url>`), `http.extraHeader`, and any key whose value
+  is such a URL (`remote.<name>.url`). The rest of it goes as before, so `git` in the job reads
+  the same repository format, extensions and remotes. A `config` git cannot read stops the job
+  before it starts. Not covered: a worktree's `config.worktree` (with
+  `extensions.worktreeConfig`) still goes whole.
 
 ## 0.61.0 — 2026-12-17
 

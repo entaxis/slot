@@ -73,11 +73,15 @@ fn a_declared_sibling_tree_is_synced_to_its_own_path() {
         1,
         "sibling not synced: {log}"
     );
+    // The git directory's sync, and its `config` alone (without its
+    // credential configuration), which deletes nothing.
+    let git_dir = synced_to(&log, &specs.join(".git"));
     assert_eq!(
-        synced_to(&log, &specs.join(".git")).len(),
+        git_dir.iter().filter(|l| l.contains("--delete")).count(),
         1,
         "its git directory not synced: {log}"
     );
+    assert_eq!(git_dir.len(), 2, "its config not sent alone: {log}");
     assert!(
         super::super::wait_for(|| d.logged(&argv) == 1),
         "no record on the node"

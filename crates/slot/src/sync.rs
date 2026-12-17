@@ -1401,8 +1401,50 @@ pub fn sync_extra(e: &same_path::Extra, r: &Remote<'_>, b: &Bounds, delete: Dele
         .arg(format!("{}:{path}/", r.host));
     let (_slot, deadline) = take_upload_slot(b, upload_slots_dir().as_deref(), deadline)?;
     run_watched(&mut rsync, b, deadline)?;
+    if e.kind == same_path::Kind::Git {
+        send_git_config(&e.path, r, b, deadline)?;
+    }
     write_sent(list.as_deref(), &files);
     Ok(())
+}
+
+/// Sends the `config` of the git directory `dir`, which its sync leaves
+/// out, into that directory on the server, without what could hold a
+/// credential ([`same_path::config_without_credentials`]): the server
+/// holds no credential helper, token or `http.extraHeader` of this
+/// machine. The copy is made in a directory of its own and goes alone,
+/// deleting nothing; `--checksum` writes it only when it changed.
+fn send_git_config(dir: &Path, r: &Remote<'_>, b: &Bounds, deadline: Instant) -> Result<()> {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let src = dir.join("config");
+    if !src.is_file() {
+        return Ok(());
+    }
+    let base = crate::paths::runtime_dir().unwrap_or_else(std::env::temp_dir);
+    let stage = base.join(format!(
+        "slot-git-config-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).with_context(|| format!("create {}", stage.display()))?;
+    let copy = stage.join("config");
+    let done = same_path::config_without_credentials(&src, &copy)
+        .map_err(|e| anyhow!("{e}"))
+        .and_then(|()| {
+            let mut rsync = rsync_command();
+            rsync
+                .args(["-a", "--checksum"])
+                .args(upload_args(b))
+                .arg("-e")
+                .arg(r.ssh.join(" "))
+                .arg(&copy)
+                .arg(format!("{}:{}/", r.host, dir.display()));
+            run_watched(&mut rsync, b, deadline).map(drop)
+        })
+        .with_context(|| format!("{} not sent", src.display()));
+    let _ = std::fs::remove_dir_all(&stage);
+    done
 }
 
 /// Makes the symbolic link `link` on the server, at its own path, with the
@@ -2725,7 +2767,7 @@ mod tests {
         };
         assert_eq!(
             extra_filters(&g, &test_bounds()).unwrap().0,
-            ["--exclude=*.lock"]
+            ["--exclude=*.lock", "--exclude=/config"]
         );
     }
 

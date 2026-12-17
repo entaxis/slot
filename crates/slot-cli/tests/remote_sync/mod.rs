@@ -1070,6 +1070,69 @@ fn a_same_path_job_carries_its_git_dir_and_ignored_cwd() {
     }
 }
 
+/// Same-path: the repository's git `config` reaches the node without its
+/// credential configuration (a credential helper, a URL with a token, an
+/// `http.extraHeader`); the rest of it goes, and the checkout's own file
+/// stays as it was. Here the node is this machine, so the stand-in ssh
+/// writes the copy that goes alone into the git directory (the rsync
+/// without `--delete`) into `node-git-dir` instead.
+#[test]
+fn a_same_path_job_sends_its_git_config_without_credentials() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (a, b) = repository(&root);
+    for (key, value) in [
+        ("credential.https://forge.example.helper", ""),
+        (
+            "credential.https://forge.example.helper",
+            "!f() { echo password=s3cret-helper; }; f",
+        ),
+        (
+            "url.https://t:s3cret-url@forge.example/.insteadOf",
+            "https://forge.example/",
+        ),
+        ("http.extraHeader", "Authorization: Bearer s3cret-header"),
+        ("core.precomposeunicode", "true"),
+    ] {
+        git(&a, &["config", "--add", key, value]);
+    }
+    let git_dir = a.join(".git");
+    let config = git_dir.join("config");
+    let before = std::fs::read_to_string(&config).unwrap();
+    let node_dir = root.join("node-git-dir");
+    std::fs::create_dir_all(&node_dir).unwrap();
+    let d = Daemon::start_with(&["--same-path-root".as_ref(), root.as_os_str()]);
+    let ssh = forced_ssh_with(
+        &root,
+        &d,
+        &format!(
+            "case \"$*\" in *--delete*) ;; *' {g}/') set -- $(printf '%s\\n' \"$*\" | sed 's# {g}/$# {n}/#') ;; esac",
+            g = git_dir.display(),
+            n = node_dir.display()
+        ),
+        &format!("--same-path-root {}", root.display()),
+    );
+    let out = remote_call_env(
+        &d,
+        &ssh,
+        &b,
+        &["git", "rev-parse", "--is-inside-work-tree"],
+        SAME_PATH,
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "true\n", "{err}");
+    let sent = std::fs::read_to_string(node_dir.join("config"))
+        .unwrap_or_else(|e| panic!("no config went alone: {e}\n{err}"));
+    assert!(!sent.contains("s3cret"), "{sent}");
+    assert!(!sent.contains("credential"), "{sent}");
+    assert!(!sent.to_ascii_lowercase().contains("extraheader"), "{sent}");
+    assert!(sent.contains("repositoryformatversion"), "{sent}");
+    assert!(sent.contains("precomposeunicode = true"), "{sent}");
+    assert!(sent.contains("git@example.invalid:o/r.git"), "{sent}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+}
+
 /// Same-path: a directory outside any git checkout is the tree.
 #[test]
 fn a_same_path_job_outside_a_checkout_syncs_its_directory() {

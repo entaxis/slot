@@ -149,8 +149,12 @@ combined with it).
 
 A same-path job runs as on a CI runner (`same_path.rs`). The tree sync keeps a linked worktree's
 `.git` file (`--exclude=/.git/`); the git directories (`--git-common-dir`, and `--git-dir` when
-outside it) follow in syncs of their own at their paths, `*.lock` excluded, one at a time per
-directory and host. A failed one, a wait for another sync of the directory past the sync limit
+outside it) follow in syncs of their own at their paths, `*.lock` and `/config` excluded, one at a
+time per directory and host. Each directory's `config` follows alone, a copy edited with
+`git config --file` (`same_path::config_without_credentials`): no `credential` section, no
+`http.extraHeader`, no section or key whose URL names a user or token, so the server holds no
+credential helper or token of the workstation; the exclusion keeps `--delete` off the server's
+copy. A failed one, a wait for another sync of the directory past the sync limit
 included, fails the job's start like a failed tree sync: git in the job would read the server's
 older copy (#226). A mirror's sync leaves `.git` out by a rule of the sender only
 (`--filter=-s /.git`), so `--delete` removes a `.git` the mirror holds. The tree's git state does

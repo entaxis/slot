@@ -288,12 +288,94 @@ pub fn target_dir(
     })
 }
 
-/// rsync filter options of a sync of `kind`.
+/// rsync filter options of a sync of `kind`. A git directory's `config` is
+/// left out: it goes on its own, without its credential configuration
+/// ([`config_without_credentials`]), and the exclusion also keeps the
+/// server's copy from being deleted.
 pub fn filters(kind: Kind) -> &'static [&'static str] {
     match kind {
         Kind::Tree => &["--exclude=/target"],
-        Kind::Git => &["--exclude=*.lock"],
+        Kind::Git => &["--exclude=*.lock", "--exclude=/config"],
     }
+}
+
+/// Whether `url` names a credential: a user and password (`user:pass@`),
+/// or any user of an http or https URL (a token given as the user name).
+pub fn url_has_credential(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let Some((user, _)) = authority.rsplit_once('@') else {
+        return false;
+    };
+    user.contains(':') || matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+}
+
+/// What of the git configuration entries `entries` (`(key, value)`, as
+/// `git config --list` names them) could hold a credential: the sections
+/// to remove (`credential`, `credential.<url>`, and any section whose
+/// subsection is a URL with a credential, such as `url.<base>` or
+/// `http.<url>`), and the keys to unset (`http.extraHeader`, which may
+/// carry an `Authorization` header, and any key whose value is a URL with
+/// a credential, such as `remote.<name>.url`).
+pub fn credential_entries(entries: &[(String, String)]) -> (Vec<String>, Vec<String>) {
+    let mut sections: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    for (key, value) in entries {
+        let Some((head, name)) = key.rsplit_once('.') else {
+            continue;
+        };
+        let (section, sub) = head
+            .split_once('.')
+            .map_or((head, None), |(s, u)| (s, Some(u)));
+        if section == "credential" || sub.is_some_and(url_has_credential) {
+            if !sections.iter().any(|s| s == head) {
+                sections.push(head.to_string());
+            }
+        } else if ((section == "http" && name == "extraheader") || url_has_credential(value))
+            && !keys.iter().any(|k| k == key)
+        {
+            keys.push(key.clone());
+        }
+    }
+    (sections, keys)
+}
+
+/// Writes the git configuration file `src` to `out` without what could
+/// hold a credential ([`credential_entries`]): a copy edited with
+/// `git config --file`, which reads no include. An error when git cannot
+/// read or edit it: the git directory then does not go.
+pub fn config_without_credentials(src: &Path, out: &Path) -> Result<(), String> {
+    std::fs::copy(src, out).map_err(|e| format!("copy of {}: {e}", src.display()))?;
+    let git = |args: &[&str]| -> Result<Vec<u8>, String> {
+        let o = Command::new("git")
+            .env("LC_ALL", "C")
+            .args(["config", "--file"])
+            .arg(out)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("git config: {e}"))?;
+        if o.status.success() {
+            Ok(o.stdout)
+        } else {
+            Err(format!(
+                "git config {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&o.stderr).trim()
+            ))
+        }
+    };
+    let listed = git(&["--null", "--list"])?;
+    let (sections, keys) = credential_entries(&crate::git_deps::parse_config_null(&listed));
+    for s in &sections {
+        git(&["--remove-section", s])?;
+    }
+    for k in &keys {
+        git(&["--unset-all", k])?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -491,5 +573,108 @@ mod tests {
         // git's ignore rules leave scratch out only when the sync applies them.
         assert!(cwd_ignored(&top, &top.join("scratch/a"), x, false));
         assert!(!cwd_ignored(&top, &top.join("scratch/a"), x, true));
+    }
+
+    #[test]
+    fn a_url_with_a_password_or_an_https_user_names_a_credential() {
+        for yes in [
+            "https://x-access-token:s3cret@forge.example/org/r.git",
+            "https://s3cret-token@forge.example/",
+            "HTTP://user@forge.example",
+            "ssh://git:s3cret@forge.example/r",
+        ] {
+            assert!(url_has_credential(yes), "{yes}");
+        }
+        for no in [
+            "https://forge.example/org/r.git",
+            "ssh://git@forge.example/org/r.git",
+            "git@forge.example:org/r.git",
+            "https://forge.example/path@not-a-user",
+            "",
+        ] {
+            assert!(!url_has_credential(no), "{no}");
+        }
+    }
+
+    /// A git directory's `config` loses every credential section, the
+    /// sections and keys whose URL names a credential, and
+    /// `http.extraHeader`; the rest stays as it was.
+    #[test]
+    fn the_config_a_node_gets_has_no_credential_configuration() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("config");
+        let out = t.path().join("out");
+        let git = |args: &[&str]| {
+            let o = Command::new("git")
+                .args(["config", "--file"])
+                .arg(&src)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        };
+        git(&["core.repositoryformatversion", "0"]);
+        git(&["core.bare", "false"]);
+        git(&["remote.origin.url", "https://forge.example/org/r.git"]);
+        git(&["remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+        git(&[
+            "remote.push.url",
+            "https://u:s3cret-remote@forge.example/org/r.git",
+        ]);
+        git(&[
+            "url.https://forge.example/org/.insteadOf",
+            "https://forge.example/org/",
+        ]);
+        git(&[
+            "url.https://t:s3cret-url@forge.example/.insteadOf",
+            "https://forge.example/",
+        ]);
+        git(&["--add", "credential.https://forge.example.helper", ""]);
+        git(&[
+            "--add",
+            "credential.https://forge.example.helper",
+            "!f() { echo password=s3cret-helper; }; f",
+        ]);
+        git(&["credential.helper", "store"]);
+        git(&["http.extraHeader", "Authorization: Bearer s3cret-header"]);
+        git(&[
+            "http.https://forge.example/.extraHeader",
+            "Authorization: Bearer s3cret-header2",
+        ]);
+        git(&["http.postBuffer", "524288000"]);
+        git(&["extensions.worktreeConfig", "true"]);
+        let before = std::fs::read_to_string(&src).unwrap();
+        config_without_credentials(&src, &out).unwrap();
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), before, "the source");
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(!text.contains("s3cret"), "{text}");
+        assert!(!text.contains("credential"), "{text}");
+        let list = Command::new("git")
+            .args(["config", "--file"])
+            .arg(&out)
+            .args(["--list"])
+            .output()
+            .unwrap();
+        let mut got: Vec<String> = String::from_utf8_lossy(&list.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "core.bare=false",
+                "core.repositoryformatversion=0",
+                "extensions.worktreeconfig=true",
+                "http.postbuffer=524288000",
+                "remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*",
+                "remote.origin.url=https://forge.example/org/r.git",
+                "url.https://forge.example/org/.insteadof=https://forge.example/org/",
+            ]
+        );
+        assert!(
+            config_without_credentials(&t.path().join("missing"), &out).is_err(),
+            "a file that cannot be read stops the sync"
+        );
     }
 }

@@ -920,9 +920,12 @@ The job then runs as on a CI runner, with everything at the workstation's paths:
 - The tree, with uncommitted and untracked files that git does not ignore.
 - The git directory, synced at its own path, so `git` works in the job. For a linked worktree
   that is the repository's common git directory, which holds the worktree's own; it is shared by
-  every worktree, so after the first sync only changes move. `*.lock` files stay behind. When
-  its sync fails, or another sync of it runs longer than `SLOT_SYNC_LIMIT`, the job does not
-  start on the node ([Git state of the job](#git-state-of-the-job)).
+  every worktree, so after the first sync only changes move. `*.lock` files stay behind. Its
+  `config` goes on its own, without credential configuration: no `credential` section, no
+  `http.extraHeader`, no section or key whose URL carries a user or token
+  (`https://user:token@…`). The node gets no credential helper of this machine. When its sync
+  fails, or another sync of it runs longer than `SLOT_SYNC_LIMIT`, the job does not start on the
+  node ([Git state of the job](#git-state-of-the-job)).
 - The target directory: `CARGO_TARGET_DIR` when it is set here, else the one `cargo metadata`
   names for the command's manifest (`--manifest-path driver/Cargo.toml` builds into
   `driver/target`). The paths cargo prints, and `CARGO_BIN_EXE_*` in tests, are valid on both
