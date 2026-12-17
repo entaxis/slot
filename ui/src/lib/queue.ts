@@ -75,9 +75,16 @@ export function phaseText(j: Job): string {
   return `${j.phase}${to}${read}`;
 }
 
-/** The first word of a remote job's phase (`syncing`, `queued`, `waiting`), for its state cell; empty without one. */
+/** The phase the daemon gives a node's job whose client on its host ended while the node still lists it. */
+const CLIENT_GONE = 'client gone';
+
+/**
+ * The first word of a remote job's phase (`syncing`, `queued`, `waiting`), for its state cell; `gone` for
+ * a node's job whose client ended; empty without one.
+ */
 export function phaseWord(j: Job): string {
-  return (j.phase ?? '').split(/[ :]/)[0];
+  const p = j.phase ?? '';
+  return p.startsWith(CLIENT_GONE) ? 'gone' : p.split(/[ :]/)[0];
 }
 
 /**

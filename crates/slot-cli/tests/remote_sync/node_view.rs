@@ -568,6 +568,109 @@ fn every_listed_id_of_a_direct_remote_job_is_one_cancel_acts_on() {
     }
 }
 
+/// The node's rows of command `argv` that the endpoint shows queued or
+/// running as the node's last answer says, without the mark of a client
+/// here that ended.
+fn node_rows_unmarked(w: &Waiting, argv: &[&str]) -> Vec<serde_json::Value> {
+    rows(&w.hub.http, argv)
+        .into_iter()
+        .filter(|j| j["from_node"].as_bool().unwrap_or(false))
+        .filter(|j| {
+            !j["phase"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("client gone")
+        })
+        .collect()
+}
+
+/// A direct client cancelled by its id here while its job waits on a
+/// node: when `slot cancel` returns, the endpoint no longer lists the
+/// node's job as the node's last poll had it (queued); it is off the list
+/// or marked `client gone`, and off the node's list. The node's row was
+/// kept until the next poll (5 s): `slot status` right after the cancel
+/// showed the node's job still queued, and `slot cancel` of the node's id
+/// found nothing on the node.
+#[test]
+fn a_client_cancelled_while_its_job_waits_on_a_node_leaves_no_queued_row_there() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let w = waiting_cluster(&root);
+    let env = direct(&w);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let argv = ["sh", "-c", "exec sleep 30", "trees/a"];
+    let mut c = client(&w, &root.join("trees/a"), &argv, &env);
+    let (here, _) = listed_pair(&w, &argv);
+    let out = cancel(&w.hub, &w.hd, &w.cluster, &[&here.to_string()]);
+    let left = node_rows_unmarked(&w, &argv);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(
+        left.is_empty(),
+        "the node's job is listed as the last poll had it: {left:?}"
+    );
+    assert!(exited(&mut c), "the cancelled job's client still runs");
+    assert!(
+        within(ROUND, || rows(&w.hub.http, &argv).is_empty()
+            && rows(&w.node.http, &argv).is_empty()),
+        "rows left: {:?} {:?}",
+        rows(&w.hub.http, &argv),
+        rows(&w.node.http, &argv)
+    );
+}
+
+/// The endpoint lists a node's job that its node no longer has (it was
+/// cancelled on the node, and the endpoint's last poll predates that).
+/// `slot cancel <id> --node <node>`, and `slot cancel <id>` while the
+/// endpoint lists it, say `gone on node`, exit 0, and the job is off the
+/// endpoint's list when the call returns. Before, both answered the node's
+/// "job N is not queued or running" and the row stayed until the next poll.
+#[test]
+fn a_cancel_of_a_node_job_the_node_no_longer_has_says_gone_on_node_and_drops_it() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let w = waiting_cluster(&root);
+    let env = direct(&w);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    for (tree, named) in [("trees/a", true), ("trees/b", false)] {
+        let argv = ["sh", "-c", "exec sleep 30", tree];
+        let mut c = client(&w, &root.join(tree), &argv, &env);
+        let (_, there) = listed_pair(&w, &argv);
+        // Cancelled on the node itself, as by hand there.
+        let on_node = Command::new(SLOT)
+            .args(["cancel", &there.to_string()])
+            .env("SLOT_SOCKET", w.root.join("node/sock"))
+            .env_remove("SLOT_JOB")
+            .env_remove("SLOT_HOST")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(on_node.status.code(), Some(0), "{on_node:?}");
+        let id = there.to_string();
+        let args: Vec<&str> = if named {
+            vec![&id, "--node", "node-a"]
+        } else {
+            vec![&id]
+        };
+        let out = cancel(&w.hub, &w.hd, &w.cluster, &args);
+        let left = node_rows_unmarked(&w, &argv);
+        let err = String::from_utf8_lossy(&out.stderr);
+        let routed = named || err.contains("--node node-a");
+        if routed {
+            assert!(err.contains("gone on node"), "{tree}: {err}");
+            assert!(!err.contains("not queued or running"), "{tree}: {err}");
+            assert_eq!(out.status.code(), Some(0), "{tree}: {err}");
+        }
+        // Not routed: a poll of the endpoint came between the two cancels,
+        // and the id was off its list already.
+        assert!(
+            left.iter().all(|j| j["id"].as_i64() != Some(there)),
+            "{tree}: the node's job is still listed: {left:?}"
+        );
+        assert!(exited(&mut c), "{tree}: the client still runs");
+    }
+}
+
 /// A job whose client is killed while its job waits on a node, sent there
 /// directly (`SLOT_HOST`) or handed by the endpoint, is gone from the
 /// endpoint's and the node's lists within one poll.

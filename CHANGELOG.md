@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Fixed: after `slot cancel` of a client whose job waited on a node, `slot status` still listed
+  the node's job as queued (`#9979 on build-1d queued … high (waited)`), and `slot cancel 9979`
+  or `slot cancel --node build-1d 9979` answered `job 9979 is not queued or running`. The node
+  had dropped the job within a second; the workstation showed the node's answer to its last poll,
+  up to 5 s old. When a client here ends before its job on a node, the daemon now polls that node
+  at once, and `slot cancel <id>` of the client's row answers after that poll; until the node's
+  answer no longer lists the job its row reads `gone`, phase `client gone: …`. After the step on
+  a node, `slot cancel` has the daemon poll that node too: a job the node no longer has answers
+  `slot: job 9979 on build-1d: gone on node; it is off this host's list`, exit 0, and leaves the
+  list.
 - Tests: no test of the `b10x-slot` crate executes a script it just wrote while another test's
   fork may still hold it open for writing, which failed the spawn with `Text file busy` (seen
   once in `server::nodes`, a node stub whose poll stayed `Joining`). The stub node and the test

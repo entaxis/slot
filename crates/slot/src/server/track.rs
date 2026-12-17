@@ -607,9 +607,10 @@ impl Server {
     /// own: the job's process here is its remote-mode client, so the client
     /// gets SIGTERM, as from its terminal. It closes its connection to the
     /// node, whose daemon ends the job, and exits; the row ends as
-    /// cancelled. Waits up to 10 s for the row to end.
+    /// cancelled. Waits up to 10 s for the row to end, then polls the
+    /// row's node once, so the list here shows what the node has.
     pub(super) async fn cancel_tracked(&self, id: i64, uid: Option<u32>) -> (i32, String) {
-        let pid = {
+        let (pid, host) = {
             let mut g = self.inner.lock().expect("server lock");
             // A row that ended is not cancelled: its client only finishes.
             let Some(c) = g
@@ -629,10 +630,11 @@ impl Server {
                     format!("slot: job {id}: the process of its client is not known"),
                 );
             };
-            if let Some(j) = g.tracked.get_mut(&id) {
+            let host = g.tracked.get_mut(&id).map(|j| {
                 j.cancel_reason = CANCELLED.into();
-            }
-            pid
+                j.node.clone()
+            });
+            (pid, host.unwrap_or_default())
         };
         let _ = kill(Pid::from_raw(pid), Signal::SIGTERM);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -644,6 +646,11 @@ impl Server {
                 .tracked
                 .contains_key(&id)
             {
+                // A node's row of the job shows the client gone until this
+                // answer, or a later one, no longer lists it.
+                if let Some(name) = self.remotes.node_of_host(&host) {
+                    let _ = self.poll_node_now(&name).await;
+                }
                 return (0, format!("slot: job {id} cancelled"));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -755,6 +762,11 @@ impl Server {
                 job
             }
         };
+        if !handed {
+            // Its node's row of the job is the node's last answer: the
+            // client's end shows there now, not at the next poll.
+            self.client_ended(job.id, &job.node, &job.cwd, &job.argv);
+        }
         self.send(&Event::Job { job });
         Applied::Ended
     }

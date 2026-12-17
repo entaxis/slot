@@ -636,13 +636,17 @@ pub(crate) fn line(j: &Job, now: i64) -> String {
         JobState::Queued => ("queued", j.enqueued_ms),
         _ => ("running", j.started_ms),
     };
-    // A remote job's client names what it does: `syncing`, `waiting`.
-    let state = j
-        .phase
-        .split([' ', ':'])
-        .next()
-        .filter(|w| !w.is_empty())
-        .unwrap_or(state);
+    // A remote job's client names what it does: `syncing`, `waiting`; a
+    // node's job whose client here ended is `gone`.
+    let state = if j.phase.starts_with(crate::track::CLIENT_GONE) {
+        "gone"
+    } else {
+        j.phase
+            .split([' ', ':'])
+            .next()
+            .filter(|w| !w.is_empty())
+            .unwrap_or(state)
+    };
     let mut cmd = j.argv.join(" ");
     if cmd.chars().count() > 60 {
         cmd = cmd.chars().take(59).collect::<String>() + "…";
@@ -1780,6 +1784,25 @@ mod tests {
         assert!(
             lines[4].starts_with("#2 ") && lines[4].ends_with("cargo test"),
             "running: {out}"
+        );
+    }
+
+    /// A node's job whose client here ended reads `gone`, with the reason
+    /// below it, not `queued` as the node's last answer says.
+    #[test]
+    fn a_node_job_whose_client_here_ended_reads_gone() {
+        let mut theirs = job(9979, JobState::Queued, 1);
+        theirs.node = "build-1d".into();
+        theirs.from_node = true;
+        theirs.phase = format!(
+            "{}: its client on this host ended; build-1d still lists it",
+            crate::track::CLIENT_GONE
+        );
+        let out = line(&theirs, 0);
+        assert!(out.starts_with("#9979 on build-1d gone "), "{out}");
+        assert!(
+            out.contains("\n       client gone: its client on this host ended"),
+            "{out}"
         );
     }
 

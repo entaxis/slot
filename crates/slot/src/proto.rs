@@ -142,6 +142,25 @@ pub struct Request {
     /// file's route or keeps its node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<PlaceAsk>,
+    /// `slot cancel` of a node's job, after the step on the node: this
+    /// daemon polls that node at once, so its list is the node's, and
+    /// answers whether the node still lists the job, in place of running
+    /// `argv`. Exit 0: it no longer does (`gone on node`); 1: it does; 2:
+    /// no such node; 3: the node did not answer. A daemon that predates it
+    /// answers "empty command", and the caller keeps the step's answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<NodeJob>,
+}
+
+/// A job of a node, by the node's name and the id the node gave it
+/// ([`Request::look`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NodeJob {
+    /// Node name, as `cluster.toml` names it.
+    pub node: String,
+    /// The job's id on that node.
+    pub id: i64,
 }
 
 /// A question for a node ([`Request::place`]).

@@ -44,6 +44,13 @@ test('a remote job in its sync reads as what its client does', () => {
   assert.equal(phaseWord(job({})), '');
 });
 
+test('a node job whose client here ended reads as gone', () => {
+  const phase = 'client gone: its client on this host ended; build-1 still lists it';
+  const gone = job({ from_node: true, node: 'build-1', phase });
+  assert.equal(phaseWord(gone), 'gone');
+  assert.equal(waitReasonText(gone), phase);
+});
+
 test('a remote job whose node drains reads as waiting for it', () => {
   const draining = job({ direct: true, node: 'build-1', phase: 'queued on build-1', wait_reason: 'node draining' });
   assert.equal(waitReasonText(draining), 'queued on build-1, waiting: node draining');

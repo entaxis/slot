@@ -437,7 +437,14 @@ impl Server {
             });
         }
         self.publish(id);
+        let left = gone.clone();
         let ran = self.supervise(id, pid, tx, gone, true).await?;
+        // Its client here went, or `slot cancel` ended it: the node's row
+        // shows that now, not at the next poll.
+        if *left.borrow() {
+            let cwd = cwd.to_string_lossy();
+            self.client_ended(id, &t.name, &cwd, &req.argv);
+        }
         if ran == Ran::Requeue {
             let _ = std::fs::remove_file(&phases);
             out.unmark_tests();

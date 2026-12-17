@@ -1436,6 +1436,15 @@ ends that client with SIGTERM, as from its terminal, the connection to the node 
 node ends the job. An id only a node's job has (`#7089 on build-1`) is cancelled on that node
 without `--node`; an id two nodes list is refused, exit 2, with the call for each.
 
+The rows of a node's jobs are the node's answer to the daemon's last poll, every 5 s. When a
+client here ends before its job on a node (`slot cancel`, a signal, a killed client), the daemon
+polls that node at once, and `slot cancel <id>` of the client's row answers after that poll.
+Until an answer of the node no longer lists the job, its row reads `gone` with the phase
+`client gone: its client on this host ended; build-1 still lists it`. After the step on a node,
+`slot cancel` has the daemon poll that node too: a job the node no longer has (its client
+ended, or it was cancelled there) answers `slot: job 7089 on build-1: gone on node; it is off
+this host's list`, exit 0, and leaves the list with the call.
+
 ```toml
 spill_after_s = 0
 

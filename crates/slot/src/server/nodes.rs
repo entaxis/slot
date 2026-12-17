@@ -18,6 +18,15 @@
 //! to `node-jobs.jsonl` beside `jobs.jsonl` ([`Remotes::with_log`]), with
 //! `node` set to the node's name and the id the node gave it, so `slot
 //! usage` counts the jobs the nodes ran.
+//!
+//! The jobs shown of a node are its last answer's. When the client here of
+//! a job on a node ends before the job (`slot cancel`, a signal, a killed
+//! client), the node drops the job once it sees the client's connection
+//! close, and the endpoint polls that node at once instead of at the next
+//! round ([`Server::client_ended`]): until an answer no longer lists the
+//! job, its row says [`crate::track::CLIENT_GONE`]. `slot cancel` of a
+//! node's job asks for such a poll too ([`Server::look_on_node`]), so a
+//! job its node no longer has leaves the list then.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead as _, Write as _};
@@ -124,6 +133,10 @@ pub(super) struct Entry {
     /// The rules sent to it as `<pattern>=<level>`, so a rule the node
     /// does not take is not sent at every poll.
     sent: HashSet<String>,
+    /// The ids of its queued or running jobs whose client on this host
+    /// ended: each shows [`crate::track::CLIENT_GONE`] until an answer no
+    /// longer lists it.
+    orphans: HashSet<i64>,
 }
 
 impl Entry {
@@ -145,8 +158,30 @@ impl Entry {
             handed: Vec::new(),
             rules: None,
             sent: HashSet::new(),
+            orphans: HashSet::new(),
         }
     }
+
+    /// Its queued and running jobs as the endpoint shows them: a job whose
+    /// client here ended says so.
+    fn shown(&self) -> impl Iterator<Item = Job> + '_ {
+        self.active.iter().cloned().map(|mut j| {
+            if self.orphans.contains(&j.id) {
+                mark_client_gone(&mut j);
+            }
+            j
+        })
+    }
+}
+
+/// Marks node job `j`, whose client on this host ended, as
+/// [`crate::track::CLIENT_GONE`] in its phase.
+fn mark_client_gone(j: &mut Job) {
+    j.phase = format!(
+        "{}: its client on this host ended; {} still lists it",
+        crate::track::CLIENT_GONE,
+        j.node
+    );
 }
 
 /// The log of the jobs the nodes ran.
@@ -172,6 +207,11 @@ pub struct Remotes {
     log: Mutex<NodeLog>,
     /// The file's `default_node`, for placement ([`super::spill`]).
     pub(super) default_node: Mutex<Option<String>>,
+    /// Held while a poll runs: an answer asked for earlier never replaces
+    /// one asked for later.
+    polling: tokio::sync::Mutex<()>,
+    /// Starts the next round of polls at once ([`Server::node_poll`]).
+    wake: tokio::sync::Notify,
 }
 
 impl Remotes {
@@ -303,9 +343,27 @@ impl Remotes {
     /// node at once, and returns the jobs that are new or changed.
     pub async fn poll(&self, cluster: &str, clock: fn() -> i64) -> Vec<Job> {
         self.reread(cluster);
+        self.poll_nodes(None, cluster, clock)
+            .await
+            .into_iter()
+            .flat_map(|(_, jobs)| jobs.unwrap_or_default())
+            .collect()
+    }
+
+    /// Asks node `only`, or every node with `None`, at once: per node its
+    /// name and the jobs that are new or changed, `None` for a node that
+    /// did not answer. One poll runs at a time.
+    async fn poll_nodes(
+        &self,
+        only: Option<&str>,
+        cluster: &str,
+        clock: fn() -> i64,
+    ) -> Vec<(String, Option<Vec<Job>>)> {
+        let _one = self.polling.lock().await;
         let asks: Vec<(String, Vec<String>)> = {
             let g = self.nodes.lock().expect("nodes lock");
             g.iter()
+                .filter(|e| only.is_none_or(|n| e.conf.name == n))
                 .map(|e| (e.conf.name.clone(), e.conf.state_command()))
                 .collect()
         };
@@ -318,10 +376,68 @@ impl Remotes {
             .await;
         answers
             .into_iter()
-            .flat_map(|(name, outcome, took)| {
-                self.record_timed(&name, outcome, Some(took), clock(), cluster)
+            .map(|(name, outcome, took)| {
+                let answered = outcome.is_ok();
+                let jobs = self.record_timed(&name, outcome, Some(took), clock(), cluster);
+                (name, answered.then_some(jobs))
             })
             .collect()
+    }
+
+    /// Polls node `name` at once, outside the round: the jobs that are new
+    /// or changed. `Err` with why for a node the file does not name or that
+    /// did not answer.
+    pub async fn poll_one(
+        &self,
+        name: &str,
+        cluster: &str,
+        clock: fn() -> i64,
+    ) -> Result<Vec<Job>, String> {
+        match self.poll_nodes(Some(name), cluster, clock).await.pop() {
+            None => Err(format!("no node {name}")),
+            Some((_, None)) => Err(format!("node {name} did not answer")),
+            Some((_, Some(jobs))) => Ok(jobs),
+        }
+    }
+
+    /// Whether node `name`'s last answer lists job `id` queued or running;
+    /// `None` for a node the file does not name.
+    pub fn lists(&self, name: &str, id: i64) -> Option<bool> {
+        let g = self.nodes.lock().expect("nodes lock");
+        let e = g.iter().find(|e| e.conf.name == name)?;
+        Some(
+            e.active
+                .iter()
+                .any(|j| j.id == id && matches!(j.state, JobState::Queued | JobState::Running)),
+        )
+    }
+
+    /// The client on this host of a job on node `name` in `cwd` running
+    /// `argv` ended before the job: each such queued or running job of the
+    /// node's last answer shows [`crate::track::CLIENT_GONE`] until an
+    /// answer no longer lists it. Returns the rows it marked.
+    pub fn client_ended(&self, name: &str, cwd: &str, argv: &[String]) -> Vec<Job> {
+        let mut g = self.nodes.lock().expect("nodes lock");
+        let Some(e) = g.iter_mut().find(|e| e.conf.name == name) else {
+            return Vec::new();
+        };
+        let ids: Vec<i64> = e
+            .active
+            .iter()
+            .filter(|j| {
+                j.cwd == cwd
+                    && j.argv == argv
+                    && matches!(j.state, JobState::Queued | JobState::Running)
+            })
+            .map(|j| j.id)
+            .collect();
+        e.orphans.extend(&ids);
+        e.shown().filter(|j| ids.contains(&j.id)).collect()
+    }
+
+    /// Starts the next round of polls at once.
+    pub fn wake(&self) {
+        self.wake.notify_one();
     }
 
     /// The nodes `confs`, each Joining.
@@ -336,6 +452,8 @@ impl Remotes {
             file: Mutex::new(None),
             log: Mutex::new(NodeLog::default()),
             default_node: Mutex::new(None),
+            polling: tokio::sync::Mutex::new(()),
+            wake: tokio::sync::Notify::new(),
         }
     }
 
@@ -404,7 +522,7 @@ impl Remotes {
         let g = self.nodes.lock().expect("nodes lock");
         for e in g.iter() {
             if e.row.state != NodeState::Gone {
-                st.active.extend(e.active.iter().cloned());
+                st.active.extend(e.shown());
             }
             st.done.extend(e.done.iter().cloned());
         }
@@ -498,6 +616,12 @@ impl Remotes {
                     .chain(&e.done)
                     .map(|j| (j.id, j.state))
                     .collect();
+                // A job whose client ended stays marked while the node lists it.
+                e.orphans.retain(|id| {
+                    active.iter().any(|j| {
+                        j.id == *id && matches!(j.state, JobState::Queued | JobState::Running)
+                    })
+                });
                 let changed = active
                     .iter()
                     .chain(&done)
@@ -506,6 +630,12 @@ impl Remotes {
                         None => e.seen || active.iter().any(|a| a.id == j.id),
                     })
                     .cloned()
+                    .map(|mut j| {
+                        if e.orphans.contains(&j.id) && !j.state.ended() {
+                            mark_client_gone(&mut j);
+                        }
+                        j
+                    })
                     .collect();
                 // A job handed or placed here stops counting against the
                 // node's room once its answer shows a new job: the answer's
@@ -792,7 +922,9 @@ impl Server {
             .map(|j| (j.cwd.clone(), j.argv.clone()))
             .collect();
         let now = now_ms();
-        for j in st.active.iter_mut().filter(|j| j.state == JobState::Queued) {
+        for j in st.active.iter_mut().filter(|j| {
+            j.state == JobState::Queued && !j.phase.starts_with(crate::track::CLIENT_GONE)
+        }) {
             let client = if j.from_node {
                 if shown.contains(&(j.cwd.clone(), j.argv.clone())) {
                     continue;
@@ -859,12 +991,78 @@ impl Server {
         let mut tick = tokio::time::interval(POLL_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tick.tick().await;
+            tokio::select! {
+                _ = tick.tick() => {}
+                () = self.remotes.wake.notified() => tick.reset(),
+            }
             for job in self.remotes.poll(&self.host, now_ms).await {
                 self.send(&Event::Job { job });
             }
             let rules = self.priority.lock().expect("priority lock").rules.clone();
             send_rules(self.remotes.rule_pushes(&rules));
+        }
+    }
+
+    /// The client here of job `id` on node or ssh host `node`, in `cwd`
+    /// running `argv` (a row of its own of a direct client, or a job this
+    /// daemon handed to the node), ended before the job: the node's rows of
+    /// the same directory and command show [`crate::track::CLIENT_GONE`]
+    /// unless another client here still has such a job there, and the next
+    /// round of polls starts at once. The node drops the job when it sees
+    /// the client's connection close; its answer then takes the row off the
+    /// list.
+    pub(super) fn client_ended(&self, id: i64, node: &str, cwd: &str, argv: &[String]) {
+        let Some(name) = self.remotes.node_of_host(node) else {
+            return;
+        };
+        let same = |o: &Job| {
+            o.id != id
+                && !o.state.ended()
+                && o.cwd == cwd
+                && o.argv == argv
+                && self.remotes.node_of_host(&o.node).as_deref() == Some(name.as_str())
+        };
+        let other = {
+            let g = self.inner.lock().expect("server lock");
+            g.tracked.values().any(same) || g.active.values().any(|l| same(&l.job))
+        };
+        if !other {
+            for job in self.remotes.client_ended(&name, cwd, argv) {
+                self.send(&Event::Job { job });
+            }
+        }
+        self.remotes.wake();
+    }
+
+    /// Polls node `name` at once and publishes what changed: its answer
+    /// replaces the jobs shown of it. `Err` with why when there is no such
+    /// node or it did not answer.
+    pub(super) async fn poll_node_now(&self, name: &str) -> Result<(), String> {
+        for job in self.remotes.poll_one(name, &self.host, now_ms).await? {
+            self.send(&Event::Job { job });
+        }
+        Ok(())
+    }
+
+    /// `slot cancel` of job `id` of node `name` ran on the node: polls the
+    /// node at once, so the list here is the node's, and answers whether
+    /// the node still lists the job. Exit 0 when it lists it no longer
+    /// (`gone on node`), 1 when it does, 2 for a node the file does not
+    /// name, 3 when the node did not answer.
+    pub(super) async fn look_on_node(&self, name: &str, id: i64) -> (i32, String) {
+        if self.remotes.lists(name, id).is_none() {
+            return (2, format!("slot: no node {name}"));
+        }
+        if let Err(why) = self.poll_node_now(name).await {
+            return (3, format!("slot: job {id} on {name}: {why}"));
+        }
+        if self.remotes.lists(name, id) == Some(true) {
+            (1, format!("slot: job {id} on {name}: still listed there"))
+        } else {
+            (
+                0,
+                format!("slot: job {id} on {name}: gone on node; it is off this host's list"),
+            )
         }
     }
 }
@@ -905,6 +1103,73 @@ mod tests {
     }
 
     const FILE: &str = "[remote.build-1]\nssh = \"ssh build-1\"\nprice_per_hour_cents = 250\ndeadline = \"2030-01-01T00:00:00Z\"\n";
+
+    /// The phases of the queued and running node jobs a snapshot shows.
+    fn shown_phases(r: &Remotes) -> Vec<(i64, String)> {
+        let mut st = empty_state();
+        r.merge_jobs(&mut st);
+        st.active.into_iter().map(|j| (j.id, j.phase)).collect()
+    }
+
+    /// A node's job whose client here ended is shown as `client gone` while
+    /// the node's answers list it, and leaves the list with the first
+    /// answer that does not: the list is the node's, the mark only says
+    /// what this host knows. Another job of the node keeps its row.
+    #[test]
+    fn a_node_job_whose_client_here_ended_shows_client_gone_until_its_node_drops_it() {
+        let r = remotes(FILE);
+        let mut other = job(8, JobState::Queued);
+        other["cwd"] = "/w/other".into();
+        let listed = || answer(vec![job(7, JobState::Queued), other.clone()], vec![]);
+        r.record("build-1", Ok(listed()), 10, "endpoint");
+        assert_eq!(r.lists("build-1", 7), Some(true));
+        assert_eq!(r.lists("nowhere", 7), None);
+
+        let argv = vec!["cargo".to_string(), "build".to_string()];
+        let marked = r.client_ended("build-1", "/w", &argv);
+        assert_eq!(marked.len(), 1, "{marked:?}");
+        assert_eq!(marked[0].id, 7);
+        assert!(
+            marked[0].phase.starts_with(crate::track::CLIENT_GONE),
+            "{marked:?}"
+        );
+        let gone = |phases: &[(i64, String)]| {
+            phases
+                .iter()
+                .find(|(id, _)| *id == 7)
+                .is_some_and(|(_, p)| p.starts_with(crate::track::CLIENT_GONE))
+        };
+        assert!(gone(&shown_phases(&r)), "{:?}", shown_phases(&r));
+
+        // The node still lists it: still marked.
+        r.record("build-1", Ok(listed()), 20, "endpoint");
+        assert!(gone(&shown_phases(&r)), "{:?}", shown_phases(&r));
+        assert_eq!(r.lists("build-1", 7), Some(true));
+
+        // The node dropped it: off the list, its mark forgotten.
+        let changed = r.record(
+            "build-1",
+            Ok(answer(
+                vec![other.clone()],
+                vec![job(7, JobState::Cancelled)],
+            )),
+            30,
+            "endpoint",
+        );
+        assert_eq!(
+            shown_phases(&r),
+            vec![(8, String::new())],
+            "only the other job is listed"
+        );
+        assert_eq!(r.lists("build-1", 7), Some(false));
+        assert!(
+            changed
+                .iter()
+                .any(|j| j.id == 7 && j.state == JobState::Cancelled && j.phase.is_empty()),
+            "{changed:?}"
+        );
+        assert!(r.nodes.lock().unwrap()[0].orphans.is_empty());
+    }
 
     #[test]
     fn a_node_joins_answers_and_is_gone_after_three_misses() {

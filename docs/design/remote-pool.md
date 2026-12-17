@@ -260,6 +260,13 @@ limit order what arrives.
   a node keep the id the node gave them and carry `from_node`; node and id together name one
   (ids below 0 until 0.34), not yet logged to
   `<state-dir>/hosts/<name>/jobs.jsonl`; version and clock are not yet checked at join.
+- A node's jobs as the workstation shows them are its last answer, up to one poll old. A client
+  here that ends before its job on a node (a direct row or a handed job) starts a poll at once,
+  and `slot cancel` of its row answers after a poll of that node; until an answer no longer lists
+  the job, its row carries the phase `client gone`. `slot cancel` of a node's job has the daemon
+  poll that node after the step (`look` in the request); a job the node no longer has is `gone on
+  node`, exit 0. Measured 2026-12-17: a node dropped a queued job 36 ms after its client's
+  cancel, and `slot status` 0.2 s later still showed it queued, from the poll before.
 - Three missed polls in a row, or three failed syncs in a row: `gone`; its placements end.
 - Refused at join: a slot version other than the workstation's; a clock more than 1 s from the
   workstation's (§ 4.5).

@@ -18,6 +18,11 @@
 //! far end of a job this daemon handed it is left to that job. The row of
 //! a client here that sent its job to a node itself (`direct`) is this
 //! daemon's: the daemon ends that client, and so the node's job.
+//!
+//! The rows of a node are its last answer to the daemon's poll. After the
+//! step on a node the daemon polls that node at once, so a job the node no
+//! longer has (its client ended, or it was cancelled there) leaves the list
+//! with the call: the call says `gone on node` and exits 0.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -215,9 +220,13 @@ pub fn render_list(st: &State, sel: &Selector) -> String {
 }
 
 /// Cancels job `id` on node `node` over its ssh line in the host
-/// configuration file `cluster_file`: `slot cancel <id>` there. Returns the
-/// exit code of that step, or 2 when the file names no such node.
-pub fn on_a_node(node: &str, id: i64, cluster_file: &Path) -> i32 {
+/// configuration file `cluster_file`: `slot cancel <id>` there. Then the
+/// daemon at `socket` polls the node at once ([`client::look_on_node`]),
+/// so its list is the node's. A step that failed for a job the node no
+/// longer lists (its client ended, or it was cancelled there) says `gone on
+/// node`, and the job is off the list here: exit 0. Otherwise the exit
+/// code of the step with its lines, or 2 when the file names no such node.
+pub fn on_a_node(node: &str, id: i64, cluster_file: &Path, socket: &Path) -> i32 {
     let nodes = match crate::hostconfig::load_all(cluster_file) {
         Ok((nodes, _)) => nodes,
         Err(e) => {
@@ -234,12 +243,49 @@ pub fn on_a_node(node: &str, id: i64, cluster_file: &Path) -> i32 {
         eprintln!("slot: node {node}: empty ssh line");
         return 2;
     };
-    match Command::new(prog).args(rest).stdin(Stdio::null()).status() {
-        Ok(st) => st.code().unwrap_or(1),
-        Err(e) => {
-            eprintln!("slot: node {node}: {prog}: {e}");
-            3
+    let step = Command::new(prog)
+        .args(rest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped())
+        .output();
+    let (code, said) = match step {
+        Ok(out) => (
+            out.status.code().unwrap_or(1),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ),
+        Err(e) => (3, format!("slot: node {node}: {prog}: {e}\n")),
+    };
+    let look = client::look_on_node(socket, node, id);
+    match decide(code, look) {
+        Decision::Gone(line) => {
+            eprintln!("{line}");
+            0
         }
+        Decision::Step => {
+            eprint!("{said}");
+            code
+        }
+    }
+}
+
+/// What `slot cancel` of a node's job reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Decision {
+    /// The step on the node failed for a job the node no longer lists:
+    /// this line, and exit 0.
+    Gone(String),
+    /// The step's own lines and exit code.
+    Step,
+}
+
+/// What a cancel step on a node that exited `code` reports, given the
+/// daemon's answer `look` after its poll of the node (exit code and line;
+/// `None` when no daemon answered).
+fn decide(code: i32, look: Option<(i32, String)>) -> Decision {
+    match look {
+        Some((0, line)) if code != 0 => Decision::Gone(line),
+        _ => Decision::Step,
     }
 }
 
@@ -251,7 +297,7 @@ pub fn one(t: &Target, s: &Settings, cluster_file: &Path) -> i32 {
             here.host = None;
             client::cancel(*id, &here)
         }
-        Target::Node(node, id) => on_a_node(node, *id, cluster_file),
+        Target::Node(node, id) => on_a_node(node, *id, cluster_file, &s.socket),
     }
 }
 
@@ -477,5 +523,23 @@ mod tests {
             render_list(&State::default(), &Selector::default()),
             "slot: no queued or running job\n"
         );
+    }
+
+    /// A failed step on a node for a job its node no longer lists is `gone
+    /// on node`; a step that cancelled, a job still listed, a node that
+    /// did not answer and a daemon that predates the question keep the
+    /// step's answer.
+    #[test]
+    fn a_failed_cancel_of_a_job_its_node_no_longer_lists_is_gone_on_node() {
+        let gone = "slot: job 9979 on build-1d: gone on node".to_string();
+        assert_eq!(decide(1, Some((0, gone.clone()))), Decision::Gone(gone));
+        assert_eq!(decide(0, Some((0, String::new()))), Decision::Step);
+        assert_eq!(decide(1, Some((1, String::new()))), Decision::Step);
+        assert_eq!(decide(255, Some((3, String::new()))), Decision::Step);
+        assert_eq!(
+            decide(1, Some((2, "slot: empty command".into()))),
+            Decision::Step
+        );
+        assert_eq!(decide(1, None), Decision::Step);
     }
 }

@@ -1922,11 +1922,12 @@ impl Server {
             let _ = wr.shutdown().await;
             return;
         }
-        let short = match (req.cancel, req.amend) {
-            (Some(id), _) => Some(self.cancel(id, uid).await),
-            (None, Some(a)) => Some(self.amend(a)),
-            (None, None) if req.warm => Some(self.warm(&req, uid)),
-            (None, None) => None,
+        let short = match (req.cancel, req.amend, &req.look) {
+            (Some(id), _, _) => Some(self.cancel(id, uid).await),
+            (None, Some(a), _) => Some(self.amend(a)),
+            (None, None, Some(j)) => Some(self.look_on_node(&j.node, j.id).await),
+            (None, None, None) if req.warm => Some(self.warm(&req, uid)),
+            (None, None, None) => None,
         };
         if let Some((code, msg)) = short {
             let mut out = Vec::new();

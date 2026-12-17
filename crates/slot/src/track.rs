@@ -33,6 +33,12 @@ const EVERY: Duration = Duration::from_secs(1);
 /// for it and keeps its phase; a daemon before that shows it as the phase.
 pub const NODE_DRAINING: &str = "waiting: node draining";
 
+/// The phase the endpoint gives a node's queued or running job whose client
+/// on this host ended while the node still lists it: the node drops such a
+/// job when it sees the client's connection close, and the row leaves the
+/// list with the node's next answer. `slot status` shows the job as `gone`.
+pub const CLIENT_GONE: &str = "client gone";
+
 /// The phase of a job sent to `host` and not started there yet.
 pub fn queued_on(host: &str) -> String {
     format!("queued on {host}")

@@ -1744,6 +1744,35 @@ pub fn ask_place(socket: &Path, ask: crate::proto::PlaceAsk) -> Option<crate::pr
     None
 }
 
+/// Asks this machine's daemon at `socket` to poll node `node` at once and
+/// whether it still lists job `id` ([`Request::look`]): the exit code and
+/// the daemon's line, `None` when no daemon answers within 15 s (the poll
+/// may wait for one in flight, each up to 4 s).
+pub fn look_on_node(socket: &Path, node: &str, id: i64) -> Option<(i32, String)> {
+    let mut c = UnixStream::connect(socket).ok()?;
+    c.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
+    c.set_read_timeout(Some(Duration::from_secs(15))).ok()?;
+    let req = Request {
+        look: Some(crate::proto::NodeJob {
+            node: node.to_string(),
+            id,
+        }),
+        ..Request::default()
+    };
+    let mut line = serde_json::to_vec(&req).ok()?;
+    line.push(b'\n');
+    c.write_all(&line).ok()?;
+    let mut said = String::new();
+    for l in BufReader::new(c).lines() {
+        match serde_json::from_str::<Frame>(&l.ok()?) {
+            Ok(Frame::Info { msg }) => said = msg,
+            Ok(Frame::Exit { code }) => return Some((code, said)),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The node `slot nodes route` placed this job on: `SLOT_PLACED` when it
 /// is the `SLOT_NODE` of the job. A node the caller pinned has no mark.
 fn placed_node() -> Option<String> {
