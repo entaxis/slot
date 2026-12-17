@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
   "asOf": "2026-12-17",
-  "source": "CHANGELOG.md 0.1.0 to 0.63.0 and docs/design.md sections 10 to 26",
+  "source": "CHANGELOG.md 0.1.0 to 0.64.0 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -91,7 +91,7 @@
       "area": "Pool",
       "label": "Upgrade a busy daemon",
       "status": "shipped",
-      "detail": "systemctl --user reload slot re-executes at once and hands every running and queued job to the new binary (0.11.0).",
+      "detail": "systemctl --user reload slot re-executes at once and hands every running and queued job to the new binary (0.11.0), and the jobs a client sent to a build node itself, which the daemon only shows (0.64.0).",
       "href": "/docs/getting-started#upgrade"
     },
     {
@@ -371,14 +371,14 @@
       "area": "Remote",
       "label": "One registry of build nodes",
       "status": "shipped",
-      "detail": "cluster.toml lists every build node and the repositories each takes; slot nodes route names a job's node, status, the web view and slot usage show every node's jobs, and a node added to or removed from the file is picked up without a restart (0.41.0). A repository may be listed under several nodes: the route places each job on the one with the most free share, and a queued job moves to a node with room before it starts (0.53.0); a tree stays on the node that holds its newest build unless its wait there costs more than a cold build (0.54.0).",
+      "detail": "cluster.toml lists every build node and the repositories each takes; slot nodes route names a job's node, status, the web view and slot usage show every node's jobs, and a node added to or removed from the file is picked up without a restart (0.41.0). A repository may be listed under several nodes: the route places each job on the one with the most free share, and a queued job moves to a node with room before it starts (0.53.0); a tree stays on the node that holds its newest build unless its wait there costs more than a cold build (0.54.0); slot status and slot nodes route name the slot each node's daemon runs, from the daemon's own answer (0.64.0).",
       "href": "/docs/remote-builds#one-registry-of-build-nodes"
     },
     {
       "area": "Remote",
       "label": "Workspace roots go with a job",
       "status": "shipped",
-      "detail": "A job names more roots than its repository with slot --root or .slot.toml roots (trees before 0.48.0); a remote job syncs each to its own path on the node by the same sync and rules as its own tree (0.41.0, 0.48.0); a root named through a symbolic link is also at that path on the node, and slot nodes forget removes a stale link (0.56.0); a root brings the roots its own .slot.toml names, and those bring theirs, while the job stays the job of the tree it was started in (0.61.0); slot --root-from PATH=DIR gives the root at PATH the files of DIR for one job on a same-path node, and keeps any other job from syncing other files to PATH meanwhile (0.63.0).",
+      "detail": "A job names more roots than its repository with slot --root or .slot.toml roots (trees before 0.48.0); a remote job syncs each to its own path on the node by the same sync and rules as its own tree (0.41.0, 0.48.0); a root named through a symbolic link is also at that path on the node, and slot nodes forget removes a stale link (0.56.0); a root brings the roots its own .slot.toml names, and those bring theirs, while the job stays the job of the tree it was started in (0.61.0); slot --root-from PATH=DIR gives the root at PATH the files of DIR for one job on a same-path node, and keeps any other job from syncing other files to PATH meanwhile (0.63.0); such a job waits in the queue for the path, in its turn, instead of failing (0.64.0).",
       "href": "/docs/remote-builds#workspace-roots"
     },
     {
@@ -399,7 +399,7 @@
       "area": "Remote",
       "label": "One path for every tree of a repository",
       "status": "shipped",
-      "detail": "slot serve --tree-view runs each cargo job of a synced tree with its tree and target directory at one fixed path per repository, so a second tree of a repository on a node is served from the compile cache; the build node's provisioning sets it (0.54.0). Crates whose cache entry is over 8 MiB are served too, and each such job records its own cache hits and misses (0.55.0); a job in the view builds into .slot-view in the tree's target directory, so a test binary built there is never reused by a cargo call at the tree's real path (0.63.0).",
+      "detail": "slot serve --tree-view runs each cargo job of a synced tree with its tree and target directory at one fixed path per repository, so a second tree of a repository on a node is served from the compile cache; the build node's provisioning sets it (0.54.0). Crates whose cache entry is over 8 MiB are served too, and each such job records its own cache hits and misses (0.55.0); a job in the view builds into .slot-view in the tree's target directory, so a test binary built there is never reused by a cargo call at the tree's real path (0.63.0), and slot --fetch of a nested crate's target reads it there too (0.64.0).",
       "href": "/docs/remote-builds#one-path-for-every-tree-of-a-repository"
     },
     {
@@ -420,7 +420,7 @@
       "area": "Remote",
       "label": "Node mode ships in the release",
       "status": "shipped",
-      "detail": "The node-mode wrapper, its helpers and the build node's provisioning scripts are in the release archive under contrib/; the client's sync filters replace a host rsync wrapper (0.44.0).",
+      "detail": "The node-mode wrapper, its helpers and the build node's provisioning scripts are in the release archive under contrib/; the client's sync filters replace a host rsync wrapper (0.44.0); provision.sh apply says when the node's daemon still runs another slot than the one it installed, and apply --wait ends only once it runs it (0.64.0).",
       "href": "/docs/agent-integration#build-nodes-the-node-mode-wrapper"
     },
     {

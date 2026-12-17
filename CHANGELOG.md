@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.64.0 — 2026-12-17
+
 - Fixed: a remote job whose root another job of this machine had landed on the node with other
   files (`--root-from`) ended at once with exit 3 (`… holds the files of … for the job of pid …;
   this job would sync … there while that job runs`). Jobs that every run syncs a shared root
