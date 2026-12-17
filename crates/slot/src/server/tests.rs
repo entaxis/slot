@@ -6282,6 +6282,13 @@ fn adversary_u6_a_request_for_more_slots_than_the_budget_starts_on_an_idle_host(
         clients.push(quiet(&f).0);
     }
     wait_for_jobs(&f, "four sleeping jobs to run", || running(&f).len() == 4);
+    // The host is idle once the four lend their shares: a job counts with
+    // its share until two samples a second apart show it idle, or for
+    // `START_MS` (5 s), longer than the wait for the start below.
+    wait_for_jobs(&f, "the four sleeping jobs to lend their shares", || {
+        let v = f.server.admission_view();
+        v.idle >= 4 && v.lent >= 3.9
+    });
     let mut wide = sh(&f.root, "sleep 60");
     wide.tokens = Some(16);
     let (c, id) = submit(&f, wide);
