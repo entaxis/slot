@@ -682,7 +682,15 @@ pub(crate) fn line(j: &Job, now: i64) -> String {
     }
     if !j.extra_trees.is_empty() {
         s.push_str("\n       roots: ");
-        s.push_str(&j.extra_trees.join(", "));
+        let roots: Vec<String> = j
+            .extra_trees
+            .iter()
+            .map(|t| match j.root_from.iter().find(|r| r.path == *t) {
+                Some(r) => format!("{t} (from {})", r.from),
+                None => t.clone(),
+            })
+            .collect();
+        s.push_str(&roots.join(", "));
     }
     if !j.wait_reason.is_empty() {
         s.push_str("\n       waiting: ");
@@ -995,6 +1003,7 @@ mod tests {
             sync_ms: None,
             sync_bytes: None,
             extra_trees: Vec::new(),
+            root_from: Vec::new(),
             back_ms: None,
             compile_ms: None,
             test_ms: None,
@@ -1764,6 +1773,33 @@ mod tests {
         v.as_object_mut().unwrap().remove("extra_trees");
         let back: Job = serde_json::from_value(v).unwrap();
         assert_eq!(back.extra_trees, Vec::<String>::new());
+    }
+
+    /// A root the job replaced (`--root-from`) is named with the directory
+    /// its files came from; the record without the field reads as none.
+    #[test]
+    fn a_replaced_root_is_named_with_its_source() {
+        let mut j = job(8, JobState::Running, 1);
+        j.extra_trees = vec!["/w/specs".into(), "/w/cir".into()];
+        j.root_from = vec![crate::types::RootFrom {
+            path: "/w/cir".into(),
+            from: "/w/wt/cir-topic".into(),
+        }];
+        let out = line(&j, 40_000);
+        assert_eq!(
+            out.lines().nth(1),
+            Some("       roots: /w/specs, /w/cir (from /w/wt/cir-topic)"),
+            "{out}"
+        );
+        let v = serde_json::to_value(&j).unwrap();
+        assert_eq!(
+            v["root_from"],
+            serde_json::json!([{"path": "/w/cir", "from": "/w/wt/cir-topic"}])
+        );
+        let mut v = v;
+        v.as_object_mut().unwrap().remove("root_from");
+        let back: Job = serde_json::from_value(v).unwrap();
+        assert_eq!(back.root_from, Vec::<crate::types::RootFrom>::new());
     }
 
     #[test]

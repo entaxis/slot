@@ -167,7 +167,15 @@ stamp the outer tree's commit, so a consumer takes the three only when git names
 the workspace gets the same three of its own tree as `SLOT_GIT_ROOT_<n>_HEAD`, `_DIRTY` and
 `_BRANCH`, with `SLOT_GIT_ROOT_<n>_TOPLEVEL` (its path in the job, the view's place in a tree
 view), `n` from 1 in the order of `extra_trees`; the server drops every `SLOT_GIT_ROOT_*` of its
-own. None of the values is read from git's configuration. A
+own. None of the values is read from git's configuration. `--root-from PATH=DIR` gives a root
+the files of DIR for one job (`roots::Replaced`): `sync::sync_from` sends DIR to PATH under
+PATH's mirror id, lock and sent list, with `--exclude=/.git`, so no `.git` goes and the node's
+`PATH/.git` (the common git directory other worktrees of that repository share there) stays;
+DIR's git directories are not synced, and the root's `SLOT_GIT_ROOT_<n>_*` are DIR's. Because
+the node's PATH then holds other files than the checkout at PATH, every same-path client claims
+the `(node, path, source)` of each tree it lands in `$XDG_RUNTIME_DIR/slot-landing/<pid>` before
+its first sync, for its life (`sync::Landing`); a claim for a path a live job landed from
+another source fails the start. A replaced job never runs on the client's daemon. A
 working directory the tree sync leaves out (under a toolchain exclude or
 `git check-ignore`) is synced on its own with the `.gitignore` filter (git ignores it whole, so it has no list of git's) and `--exclude=/target/`.
 Outside any git checkout the working directory is the tree, unless it is the same-path root or

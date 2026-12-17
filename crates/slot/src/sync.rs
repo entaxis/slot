@@ -436,6 +436,111 @@ pub fn other_tree_job(dir: &Path, top: &Path, own: u32) -> Option<u32> {
     other
 }
 
+/// The landing registry of this machine: `<runtime dir>/slot-landing`.
+pub fn landing_dir() -> Option<std::path::PathBuf> {
+    crate::paths::runtime_dir().map(|d| d.join(LANDING_DIR))
+}
+
+/// Directory under the runtime directory that holds the landing registry.
+pub const LANDING_DIR: &str = "slot-landing";
+
+/// One tree a same-path job lands on a node: the path it lands at and the
+/// directory here its files come from, the same but for a root the job
+/// replaced (`--root-from`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lands {
+    /// Where the files land on the node: the tree's path.
+    pub at: std::path::PathBuf,
+    /// Where they come from on this machine.
+    pub from: std::path::PathBuf,
+}
+
+/// A remote job's entry in the landing registry, from before its first
+/// sync to its end: the file `<dir>/<pid>` holds one line per tree it
+/// lands, `host`, the path and the source, separated by tabs. Removed when
+/// dropped.
+#[derive(Debug)]
+pub struct Landing {
+    path: std::path::PathBuf,
+}
+
+impl Landing {
+    /// Names `trees` as what this process's job lands on `host`, after
+    /// checking under the registry's lock that no other live job of this
+    /// machine landed a tree at one of those paths on `host` from another
+    /// directory: the second sync would change that job's files under it.
+    /// The error names the path, both sources and the other job's pid. A
+    /// registry that cannot be written claims nothing and refuses nothing.
+    pub fn claim(dir: &Path, host: &str, trees: &[Lands]) -> Result<Option<Self>, String> {
+        use std::fmt::Write as _;
+        if std::fs::create_dir_all(dir).is_err() {
+            return Ok(None);
+        }
+        let Ok(lock) = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(".lock"))
+        else {
+            return Ok(None);
+        };
+        if lock.lock().is_err() {
+            return Ok(None);
+        }
+        let own = std::process::id();
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if pid == own {
+                continue;
+            }
+            if !alive(pid) {
+                let _ = std::fs::remove_file(e.path());
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(e.path()) else {
+                continue;
+            };
+            for line in text.lines() {
+                let mut f = line.splitn(3, '\t');
+                let (Some(h), Some(at), Some(from)) = (f.next(), f.next(), f.next()) else {
+                    continue;
+                };
+                if h != host {
+                    continue;
+                }
+                if let Some(t) = trees
+                    .iter()
+                    .find(|t| t.at == Path::new(at) && t.from != Path::new(from))
+                {
+                    return Err(format!(
+                        "{at} on {host} holds the files of {from} for the job of pid {pid} on \
+                         this machine; this job would sync {} there while that job runs",
+                        t.from.display()
+                    ));
+                }
+            }
+        }
+        let mut body = String::new();
+        for t in trees {
+            let _ = writeln!(body, "{host}\t{}\t{}", t.at.display(), t.from.display());
+        }
+        let path = dir.join(own.to_string());
+        if std::fs::write(&path, body).is_err() {
+            return Ok(None);
+        }
+        drop(lock);
+        Ok(Some(Self { path }))
+    }
+}
+
+impl Drop for Landing {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// `rel` as an rsync pattern that matches it literally: a wildcard
 /// character is escaped, and so is a backslash then.
 fn literal_pattern(rel: &str) -> String {
@@ -1704,6 +1809,27 @@ pub fn sync(
     b: &Bounds,
     jobs: Option<&Path>,
 ) -> Result<Synced> {
+    sync_from(top, top, id, excludes, r, b, jobs)
+}
+
+/// [`sync`] of the files of `top` to the path `at` of a same-path node: a
+/// root the job replaced (`--root-from`) lands at its own path with the
+/// files of another directory. The mirror is `at`'s: `id`, its sync lock,
+/// the list of what was sent there and the tree-job registry name `at`.
+/// No `.git` goes (a linked worktree's file included) and a `.git` the
+/// node holds at `at` stays: it is the git directory of the checkout at
+/// `at`, which other worktrees of that repository share there, not
+/// `top`'s. Everything else is read from `top`.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_from(
+    top: &Path,
+    at: &Path,
+    id: &str,
+    excludes: &[&str],
+    r: &Remote<'_>,
+    b: &Bounds,
+    jobs: Option<&Path>,
+) -> Result<Synced> {
     let sources = Sources::of(top);
     let asked = Instant::now();
     let _lock = crate::paths::runtime_dir()
@@ -1713,8 +1839,11 @@ pub fn sync(
     let deadline = t0 + b.limit;
     // A same-path mirror keeps a linked worktree's `.git` file; the git
     // directories follow in syncs of their own (`sync_extra`). A mirror
-    // gets no `.git` and keeps none ([`MIRROR_GIT_FILTER`]).
-    let git = if r.same_path {
+    // gets no `.git` and keeps none ([`MIRROR_GIT_FILTER`]). A replaced
+    // root sends none and keeps the node's.
+    let git = if r.same_path && top != at {
+        "--exclude=/.git"
+    } else if r.same_path {
         "--exclude=/.git/"
     } else {
         MIRROR_GIT_FILTER
@@ -1726,7 +1855,7 @@ pub fn sync(
     filters.extend(tree_filters(top));
     let (outside_links, files) = preflight(top, &filters, b, deadline)?;
     let list = sent_list(id, r.host);
-    let other = jobs.and_then(|d| other_tree_job(d, top, std::process::id()));
+    let other = jobs.and_then(|d| other_tree_job(d, at, std::process::id()));
     let (ahead, after) = match other {
         Some(pid) => {
             let (ahead, after, gone) = keep_rules(top, &read_sent(list.as_deref()));
@@ -1752,8 +1881,8 @@ pub fn sync(
     let listed = files.clone();
     let sent = crate::return_sync::Sent::record(top, files);
     let key = mirror::repo_key(top);
-    let siblings = ask_siblings(r, top, id, &key, b.stall.min(b.limit));
-    let dest = format!("{}:{}/", r.host, r.dest(top, id));
+    let siblings = ask_siblings(r, at, id, &key, b.stall.min(b.limit));
+    let dest = format!("{}:{}/", r.host, r.dest(at, id));
     let kept_at = list.as_deref().map(manifest::path_of);
     // The files that changed, by the manifest of the last sync and a dry
     // run that reads no file ([`manifest`]); `None`: every file goes by
@@ -2705,6 +2834,62 @@ mod tests {
         assert_eq!(other_tree_job(&jobs, top, 1), Some(me));
         drop(held);
         assert!(!jobs.join(me.to_string()).exists());
+    }
+
+    /// A live job that landed one directory's files at a path of a node
+    /// keeps a job that would land another's there from claiming it, on
+    /// that node only; the same files may land again; an entry of a pid
+    /// that ended is removed; a dropped claim is gone.
+    #[test]
+    fn a_path_a_live_job_landed_takes_no_other_files() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("landing");
+        let lands = |at: &str, from: &str| Lands {
+            at: PathBuf::from(at),
+            from: PathBuf::from(from),
+        };
+        // Another live job (pid 1 is alive on every host) landed a worktree
+        // at /w/cir on node a; an ended one (pid beyond the kernel's
+        // limit) landed something else at /w/lib.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("1"), "a\t/w/cir\t/w/wt/cir\n").unwrap();
+        std::fs::write(dir.join("4194305"), "a\t/w/lib\t/w/wt/lib\n").unwrap();
+        let e = Landing::claim(
+            &dir,
+            "a",
+            &[lands("/w/app", "/w/app"), lands("/w/cir", "/w/cir")],
+        )
+        .unwrap_err();
+        assert_eq!(
+            e,
+            "/w/cir on a holds the files of /w/wt/cir for the job of pid 1 on this machine; \
+             this job would sync /w/cir there while that job runs"
+        );
+        assert!(!dir.join(std::process::id().to_string()).exists());
+        assert!(
+            Landing::claim(&dir, "b", &[lands("/w/cir", "/w/cir")])
+                .unwrap()
+                .is_some(),
+            "another node"
+        );
+        let held = Landing::claim(
+            &dir,
+            "a",
+            &[lands("/w/cir", "/w/wt/cir"), lands("/w/lib", "/w/lib")],
+        )
+        .unwrap()
+        .expect("the same files, and a path whose job ended");
+        assert!(
+            !dir.join("4194305").exists(),
+            "the ended job's entry stayed"
+        );
+        let mine = dir.join(std::process::id().to_string());
+        assert_eq!(
+            std::fs::read_to_string(&mine).unwrap(),
+            "a\t/w/cir\t/w/wt/cir\na\t/w/lib\t/w/lib\n"
+        );
+        drop(held);
+        assert!(!mine.exists());
     }
 
     #[test]

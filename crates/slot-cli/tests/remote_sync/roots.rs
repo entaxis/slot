@@ -594,3 +594,213 @@ fn an_inner_root_that_the_tree_holds_is_reported_on_stderr() {
         );
     }
 }
+
+/// `specs` (from [`with_sibling`]) with a commit, and a linked worktree of
+/// it at `wt-specs` on branch `topic` whose `spec.txt` differs, committed.
+fn with_branch_worktree(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let (a, specs) = with_sibling(root);
+    git(&specs, &["add", "spec.txt"]);
+    git(&specs, &["commit", "-qm", "spec"]);
+    let wt = root.join("wt-specs");
+    git(
+        &specs,
+        &["worktree", "add", "-q", "-b", "topic", wt.to_str().unwrap()],
+    );
+    std::fs::write(wt.join("spec.txt"), "the branch spec\n").unwrap();
+    git(&wt, &["commit", "-qam", "branch"]);
+    (a, specs, wt)
+}
+
+/// The full sha of `HEAD` in `dir`.
+fn head_of(dir: &Path) -> String {
+    let o = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+/// `--root-from ../specs=../wt-specs`: the root `.slot.toml` names gets,
+/// for this job, the files of a worktree of another branch, at the root's
+/// own path on the node, where the job reads them. Its git directory is
+/// not synced and the node's `.git` there stays; the job gets the
+/// worktree's commit and branch in the root's variables; the sync line and
+/// the job's record name both directories.
+#[test]
+fn a_replaced_root_lands_at_its_path_with_the_files_of_its_source() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (a, specs, wt) = with_branch_worktree(&root);
+    let (d, ssh) = node(&root);
+    let argv = [
+        "sh",
+        "-c",
+        "cat ../specs/spec.txt; echo $SLOT_GIT_ROOT_1_TOPLEVEL $SLOT_GIT_ROOT_1_HEAD \
+         $SLOT_GIT_ROOT_1_BRANCH",
+    ];
+    let call = [&["--root-from", "../specs=../wt-specs"][..], &argv].concat();
+    let out = remote_call_env(&d, &ssh, &a, &call, SAME_PATH);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "the branch spec\n{} {} topic\n",
+            specs.display(),
+            head_of(&wt)
+        ),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "(root {}, files of {})",
+            specs.display(),
+            wt.display()
+        )),
+        "{err}"
+    );
+    let log = ssh_calls(&root);
+    assert_eq!(synced_to(&log, &specs).len(), 1, "root not synced: {log}");
+    assert_eq!(
+        synced_to(&log, &specs.join(".git")).len(),
+        0,
+        "the replaced root's git directory was synced: {log}"
+    );
+    // This test's node is this machine: the root's path holds the files
+    // of the worktree now, and its own git directory is still there.
+    assert!(specs.join(".git").is_dir(), "the node's .git went");
+    assert_eq!(
+        std::fs::read_to_string(specs.join("spec.txt")).unwrap(),
+        "the branch spec\n"
+    );
+    assert!(
+        super::super::wait_for(|| d.logged(&argv) == 1),
+        "no record on the node"
+    );
+    let line = std::fs::read_to_string(d.dir.path().join("state/jobs.jsonl"))
+        .unwrap()
+        .lines()
+        .find(|l| l.contains(&super::super::serde_like(&argv)))
+        .unwrap()
+        .to_string();
+    assert!(
+        line.contains(&format!("\"extra_trees\":[\"{}\"]", specs.display())),
+        "{line}"
+    );
+    assert!(
+        line.contains(&format!(
+            "\"root_from\":[{{\"path\":\"{}\",\"from\":\"{}\"}}]",
+            specs.display(),
+            wt.display()
+        )),
+        "{line}"
+    );
+}
+
+/// A replacement whose directory does not exist ends the call with exit 2
+/// before anything is sent, naming the entry and the path; so does one
+/// whose root does not exist.
+#[test]
+fn a_missing_replacement_fails_before_anything_is_sent() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (a, _) = with_sibling(&root);
+    let (d, ssh) = node(&root);
+    for (entry, path) in [
+        ("../specs=../nope", "directory"),
+        ("../gone=../specs", "root"),
+    ] {
+        let missing = if path == "root" { "gone" } else { "nope" };
+        let call = ["--root-from", entry, "echo", "ran"];
+        let out = remote_call_env(&d, &ssh, &a, &call, SAME_PATH);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{entry}: {err}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{entry}: {err}");
+        assert_eq!(
+            err.trim_end(),
+            format!(
+                "slot: --root-from {entry}: {path} {} does not exist",
+                root.join(missing).display()
+            ),
+            "{entry}"
+        );
+    }
+    assert_eq!(ssh_calls(&root), "", "ssh ran");
+    assert_eq!(d.logged(&["echo", "ran"]), 0, "a job ran");
+}
+
+/// A replaced root exists only on a node: a job that would run on this
+/// machine (no build node, `--here`, a remote start that fails with the
+/// local fallback set) does not run, and says why.
+#[test]
+fn a_job_with_a_replaced_root_never_runs_here() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (a, _, _) = with_branch_worktree(&root);
+    let (d, ssh) = node(&root);
+    let call = ["--root-from", "../specs=../wt-specs", "echo", "ran"];
+    let mut no_node = super::remote_command(&d, &ssh, &a, &call, SAME_PATH);
+    no_node.env_remove("SLOT_HOST");
+    let here = [&["--here"][..], &call].concat();
+    for (name, out, code) in [
+        ("no node", no_node.output().unwrap(), 2),
+        ("--here", remote_call_env(&d, &ssh, &a, &here, SAME_PATH), 2),
+        // Without same-path mode the roots cannot keep their paths: the
+        // remote start fails, and the fallback does not apply.
+        (
+            "fallback",
+            remote_call_env(&d, &ssh, &a, &call, super::FALLBACK),
+            3,
+        ),
+    ] {
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{name}: {err}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{name}: {err}");
+        assert!(err.contains("--root-from"), "{name}: {err}");
+        assert!(err.contains("the job did not run"), "{name}: {err}");
+    }
+    assert_eq!(d.logged(&["echo", "ran"]), 0, "a job ran here");
+}
+
+/// While a live job of this machine has landed the files of a worktree at
+/// a root's path on the node, a job that would sync the root's own files
+/// there does not start: it would change them under that job. The test
+/// claims the path in the landing registry as such a job would.
+#[test]
+fn a_root_another_job_replaced_is_not_overwritten_while_it_runs() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (a, specs, wt) = with_branch_worktree(&root);
+    let (d, ssh) = node(&root);
+    let run = root.join("run");
+    let landing = run.join("slot-landing");
+    std::fs::create_dir_all(&landing).unwrap();
+    let other = std::process::id();
+    std::fs::write(
+        landing.join(other.to_string()),
+        format!("node\t{}\t{}\n", specs.display(), wt.display()),
+    )
+    .unwrap();
+    let env = [SAME_PATH, &[("XDG_RUNTIME_DIR", run.to_str().unwrap())]].concat();
+    let out = remote_call_env(&d, &ssh, &a, &["echo", "ran"], &env);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{err}");
+    assert!(
+        err.contains(&format!(
+            "{} on node holds the files of {} for the job of pid {other}",
+            specs.display(),
+            wt.display()
+        )),
+        "{err}"
+    );
+    assert_eq!(synced_to(&ssh_calls(&root), &specs).len(), 0, "synced");
+    // The same files may land there again: a second job of that worktree.
+    let call = ["--root-from", "../specs=../wt-specs", "echo", "ran"];
+    let out = remote_call_env(&d, &ssh, &a, &call, &env);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ran\n", "{err}");
+}

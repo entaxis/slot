@@ -123,7 +123,7 @@ pub struct Root {
     /// Its path where the job runs (same-path mode: its path here).
     pub at: PathBuf,
     /// The directory its files were synced from, whose state the variables
-    /// carry.
+    /// carry: `at` itself, but for a root the job replaced (`--root-from`).
     pub from: PathBuf,
 }
 

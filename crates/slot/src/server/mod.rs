@@ -2331,6 +2331,11 @@ impl Server {
                 } else {
                     Vec::new()
                 },
+                root_from: if req.workspace.is_some() {
+                    req.root_from.clone()
+                } else {
+                    Vec::new()
+                },
                 back_ms: None,
                 compile_ms: None,
                 test_ms: None,

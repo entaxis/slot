@@ -46,6 +46,17 @@ target: string,
  */
 roots?: Array<string>, };
 
+export type RootFrom = { 
+/**
+ * The root: its path on the client and on the node, where the job read
+ * it.
+ */
+path: string, 
+/**
+ * The directory on the client whose files were synced there.
+ */
+from: string, };
+
 export type CacheCounts = { 
 /**
  * Compiles answered from the cache, every language.
@@ -324,6 +335,13 @@ sync_bytes?: number,
  * client or daemon.
  */
 extra_trees?: Array<string>, 
+/**
+ * A remote job: each root of `extra_trees` that got, for this job,
+ * the files of another directory (`--root-from PATH=DIR`), with that
+ * directory. Absent when no root was replaced, and from an older
+ * client or daemon.
+ */
+root_from?: Array<RootFrom>, 
 /**
  * A remote job: milliseconds its client took to copy the cargo
  * products and the `--fetch` paths back after the job ended. Absent

@@ -32,6 +32,12 @@
 //!
 //! The node gets each root as it is on this machine. Its remotes are not
 //! reached from the node: a `git fetch` there fails without credentials.
+//!
+//! For one job, a root may get the files of another directory
+//! (`--root-from PATH=DIR`, [`replaced`]): the root is PATH, where the node
+//! holds it and the job reads it, and what is synced there, checked and
+//! read for its own `.slot.toml` is DIR ([`source`]). PATH becomes a root
+//! of the job when nothing else names it.
 
 use std::collections::HashMap;
 use std::hash::BuildHasher;
@@ -128,12 +134,14 @@ fn resolve_in<S: BuildHasher>(
 /// roots are among `roots`). A root without one names none. An error names
 /// a root whose `.slot.toml` cannot be read or does not parse, or an entry
 /// of one that does not expand or is no directory, with the file that
-/// names it.
+/// names it. A root in `replaced` brings the roots of its source's
+/// `.slot.toml`, relative to the root.
 pub fn nested<S: BuildHasher>(
     top: Option<&Path>,
     mut roots: Vec<PathBuf>,
     vars: &HashMap<String, String, S>,
     home: Option<&Path>,
+    replaced: &[Replaced],
 ) -> Result<Vec<PathBuf>, String> {
     let top = top.and_then(|t| t.canonicalize().ok());
     let mut i = 0;
@@ -142,8 +150,9 @@ pub fn nested<S: BuildHasher>(
         if top.as_ref() == Some(&r) {
             continue;
         }
-        let config = RepoConfig::load(&r).map_err(|e| format!("root {}: {e}", r.display()))?;
-        for p in resolve_in(&r, &config.roots, vars, home, &nested_origin(&r))? {
+        let at = source(&r, replaced);
+        let config = RepoConfig::load(at).map_err(|e| format!("root {}: {e}", at.display()))?;
+        for p in resolve_in(&r, &config.roots, vars, home, &nested_origin(at))? {
             if !roots.contains(&p) {
                 roots.push(p);
             }
@@ -167,6 +176,79 @@ pub fn named(cwd: &Path, given: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         }
     }
     Ok(out)
+}
+
+/// A root that gets, for one job, the files of another directory
+/// (`--root-from PATH=DIR`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replaced {
+    /// The root, canonicalised: where its files land and the job reads them.
+    pub path: PathBuf,
+    /// The directory its files come from, canonicalised.
+    pub from: PathBuf,
+}
+
+/// The replacements `given` as `PATH=DIR`, each path relative to the
+/// working directory `cwd` (an absolute one stays), canonicalised, in
+/// order. `first` is the job's own tree. An error names the first entry
+/// without `=`, one whose PATH or DIR does not exist, cannot be read or is
+/// no directory (with its path), one whose PATH is `first`, lies in it or
+/// holds it, one whose DIR is its PATH, and a PATH named twice.
+pub fn replaced(cwd: &Path, first: &Path, given: &[String]) -> Result<Vec<Replaced>, String> {
+    let first = first.canonicalize().unwrap_or_else(|_| first.to_path_buf());
+    let mut out: Vec<Replaced> = Vec::new();
+    for g in given {
+        let bad = |why: String| format!("--root-from {g}: {why}");
+        let (path, from) = g
+            .split_once('=')
+            .filter(|(p, d)| !p.is_empty() && !d.is_empty())
+            .ok_or_else(|| bad("name the root and the directory as PATH=DIR".into()))?;
+        let dir = |p: &str, what: &str| {
+            let p = never_sync::lexical(&cwd.join(p));
+            let real = p.canonicalize().map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    bad(format!("{what} {} does not exist", p.display()))
+                } else {
+                    bad(format!("{what} {} cannot be read: {e}", p.display()))
+                }
+            })?;
+            if real.is_dir() {
+                Ok(real)
+            } else {
+                Err(bad(format!("{what} {} is not a directory", p.display())))
+            }
+        };
+        let r = Replaced {
+            path: dir(path, "root")?,
+            from: dir(from, "directory")?,
+        };
+        if r.path == r.from {
+            return Err(bad(format!("{} is the root itself", r.from.display())));
+        }
+        if r.path.starts_with(&first) || first.starts_with(&r.path) {
+            return Err(bad(format!(
+                "the root {} is the job's own tree {}, lies in it or holds it; start the job \
+                 in {} instead",
+                r.path.display(),
+                first.display(),
+                r.from.display()
+            )));
+        }
+        if out.iter().any(|o| o.path == r.path) {
+            return Err(bad(format!("the root {} is named twice", r.path.display())));
+        }
+        out.push(r);
+    }
+    Ok(out)
+}
+
+/// The directory the files of root `root` come from: the `from` of its
+/// replacement in `replaced`, else the root itself.
+pub fn source<'a>(root: &'a Path, replaced: &'a [Replaced]) -> &'a Path {
+    replaced
+        .iter()
+        .find(|r| r.path == root)
+        .map_or(root, |r| r.from.as_path())
 }
 
 /// `others`, the roots of a workspace whose first root is `first`, less
@@ -311,37 +393,71 @@ fn expand_in<S: BuildHasher>(
 /// of its lock files is on a deny list, as for the job's own tree; or one
 /// of its remotes matches an `origin:` pattern. The reason names the tree.
 pub fn refusal(tree: &Path, root: Option<&Path>) -> Option<String> {
-    let why = if same_path::applies(tree, root) {
-        same_path::tree_refusal(tree, root)
-            .or_else(|| {
-                never_sync::of_job(&never_sync::Job {
-                    cwd: tree,
-                    top: Some(tree),
-                    git_dirs: &same_path::git_dirs(tree),
-                    argv: &[],
-                })
-            })
-            .or_else(|| crate::git_deps::of_job(Some(tree), tree))
-            .or_else(|| match crate::git_deps::lists() {
-                Ok(lists) => {
-                    crate::git_deps::remote_denied(tree, &lists, &crate::git_deps::Lookup::here())
-                }
-                Err(e) => Some(format!(
-                    "{}list unreadable ({e})",
-                    never_sync::REASON_PREFIX
-                )),
-            })
-            .or_else(|| crate::allow_origins::refusal(Some(tree)))
-    } else {
-        Some(match root {
-            Some(r) => format!(
-                "it lies outside the same-path root {}, so it cannot keep its path on a node",
-                r.display()
-            ),
-            None => "no same-path root is known".into(),
-        })
-    }?;
+    let why = placement(tree, root).or_else(|| content(tree))?;
     Some(format!("{why} (root {})", tree.display()))
+}
+
+/// Why the files of directory `from` may not land at root `path` for a job
+/// ([`Replaced`]), or `None`: `path` passes the rules of where a root lies
+/// (below the same-path root `root`, one repository's work tree or a plain
+/// folder, not on the never-sync list), and `from` the rules of what a
+/// root sends ([`refusal`]: its work tree, its git directories, its lock
+/// files' git dependencies, its remotes), wherever it lies. The reason
+/// names both.
+pub fn refusal_from(path: &Path, from: &Path, root: Option<&Path>) -> Option<String> {
+    let why = placement(path, root)
+        .or_else(|| {
+            never_sync::of_job(&never_sync::Job {
+                cwd: path,
+                top: Some(path),
+                git_dirs: &[],
+                argv: &[],
+            })
+        })
+        .or_else(|| same_path::tree_refusal(from, root))
+        .or_else(|| content(from))?;
+    Some(format!(
+        "{why} (root {} from {})",
+        path.display(),
+        from.display()
+    ))
+}
+
+/// Why a root may not keep its path `tree` on a node: it does not lie under
+/// the same-path root `root`, or is no one repository's work tree.
+fn placement(tree: &Path, root: Option<&Path>) -> Option<String> {
+    if same_path::applies(tree, root) {
+        return same_path::tree_refusal(tree, root);
+    }
+    Some(match root {
+        Some(r) => format!(
+            "it lies outside the same-path root {}, so it cannot keep its path on a node",
+            r.display()
+        ),
+        None => "no same-path root is known".into(),
+    })
+}
+
+/// Why the files of `tree` may not leave this machine for a node: it, its
+/// git directories or a git dependency of its lock files is on a deny
+/// list, or one of its remotes matches an `origin:` pattern or none the
+/// allow list names.
+fn content(tree: &Path) -> Option<String> {
+    never_sync::of_job(&never_sync::Job {
+        cwd: tree,
+        top: Some(tree),
+        git_dirs: &same_path::git_dirs(tree),
+        argv: &[],
+    })
+    .or_else(|| crate::git_deps::of_job(Some(tree), tree))
+    .or_else(|| match crate::git_deps::lists() {
+        Ok(lists) => crate::git_deps::remote_denied(tree, &lists, &crate::git_deps::Lookup::here()),
+        Err(e) => Some(format!(
+            "{}list unreadable ({e})",
+            never_sync::REASON_PREFIX
+        )),
+    })
+    .or_else(|| crate::allow_origins::refusal(Some(tree)))
 }
 
 /// The roots of a job's workspace after the first, `first` (the checkout
@@ -354,7 +470,10 @@ pub fn refusal(tree: &Path, root: Option<&Path>) -> Option<String> {
 /// `root`. Without a
 /// checkout (`top` is `None`) only the named ones and those they bring. A
 /// `.slot.toml` at `top` that does not parse names none (the client reports
-/// it where it reads `local`); one of another root ends the gather.
+/// it where it reads `local`); one of another root ends the gather. A root
+/// in `replaced` is checked with the directory its files come from
+/// ([`refusal_from`]); one that another root holds is missing: that root's
+/// sync would bring its own copy there.
 pub fn check<S: BuildHasher>(
     top: Option<&Path>,
     first: &Path,
@@ -362,10 +481,27 @@ pub fn check<S: BuildHasher>(
     root: Option<&Path>,
     vars: &HashMap<String, String, S>,
     home: Option<&Path>,
+    replaced: &[Replaced],
 ) -> Result<Vec<PathBuf>, Problem> {
-    let roots = gather(top, first, named, vars, home).map_err(Problem::Missing)?;
+    let listed = listed(top, named, vars, home, replaced).map_err(Problem::Missing)?;
+    for h in held(first, &listed) {
+        if let Some(r) = replaced.iter().find(|r| r.path == h.root) {
+            return Err(Problem::Missing(format!(
+                "--root-from: the root {} lies in root {}, whose sync sends that root's own \
+                 files there, not those of {}",
+                r.path.display(),
+                h.by.display(),
+                r.from.display()
+            )));
+        }
+    }
+    let roots = distinct(first, &listed);
     for r in &roots {
-        if let Some(why) = refusal(r, root) {
+        let why = match replaced.iter().find(|x| x.path == *r) {
+            Some(x) => refusal_from(&x.path, &x.from, root),
+            None => refusal(r, root),
+        };
+        if let Some(why) = why {
             return Err(Problem::Refused(why));
         }
     }
@@ -381,8 +517,9 @@ pub fn gather<S: BuildHasher>(
     named: &[PathBuf],
     vars: &HashMap<String, String, S>,
     home: Option<&Path>,
+    replaced: &[Replaced],
 ) -> Result<Vec<PathBuf>, String> {
-    Ok(distinct(first, &listed(top, named, vars, home)?))
+    Ok(distinct(first, &listed(top, named, vars, home, replaced)?))
 }
 
 /// The roots [`gather`] drops because another root holds them ([`held`]),
@@ -394,8 +531,9 @@ pub fn held_of<S: BuildHasher>(
     named: &[PathBuf],
     vars: &HashMap<String, String, S>,
     home: Option<&Path>,
+    replaced: &[Replaced],
 ) -> Vec<Held> {
-    listed(top, named, vars, home)
+    listed(top, named, vars, home, replaced)
         .map(|roots| held(first, &roots))
         .unwrap_or_default()
 }
@@ -497,7 +635,9 @@ impl Names {
 /// one `denied` names (the never-sync list), or when the chain does not end
 /// at the directory the root resolves to. A root that does not expand or
 /// resolve to a directory, and the roots a `.slot.toml` that does not parse
-/// would name, are left out: [`check`] reports them.
+/// would name, are left out: [`check`] reports them. A root in `replaced`
+/// brings the roots of its source's `.slot.toml`, relative to the root.
+#[allow(clippy::too_many_arguments)]
 pub fn names<S: BuildHasher>(
     top: Option<&Path>,
     cwd: &Path,
@@ -506,6 +646,7 @@ pub fn names<S: BuildHasher>(
     home: Option<&Path>,
     below: Option<&Path>,
     denied: &dyn Fn(&Path) -> Option<String>,
+    replaced: &[Replaced],
 ) -> Names {
     let named_root = |path: PathBuf| {
         let real = path.canonicalize().ok().filter(|r| r.is_dir())?;
@@ -516,9 +657,10 @@ pub fn names<S: BuildHasher>(
         };
         Some(NamedRoot { path, real, links })
     };
-    // The entries of the `.slot.toml` in `dir`, relative to it.
+    // The entries of the `.slot.toml` in `dir` (its source's for a
+    // replaced root), relative to `dir`.
     let entries = |dir: &Path| -> Vec<PathBuf> {
-        RepoConfig::load(dir)
+        RepoConfig::load(source(dir, replaced))
             .map(|c| {
                 c.roots
                     .iter()
@@ -530,7 +672,10 @@ pub fn names<S: BuildHasher>(
             .unwrap_or_default()
     };
     let declared = top.map(entries).unwrap_or_default();
-    let named = given.iter().map(|g| never_sync::lexical(&cwd.join(g)));
+    let named = given
+        .iter()
+        .map(|g| never_sync::lexical(&cwd.join(g)))
+        .chain(replaced.iter().map(|r| r.path.clone()));
     let mut roots: Vec<NamedRoot> = declared
         .into_iter()
         .chain(named)
@@ -670,24 +815,26 @@ pub fn links(path: &Path, below: Option<&Path>) -> Result<(Vec<Link>, PathBuf), 
 }
 
 /// The roots of `.slot.toml` at `top` ([`resolve`]), then those `named`
-/// that it does not list, then those each brings ([`nested`]).
+/// and those `replaced` that it does not list, then those each brings
+/// ([`nested`]).
 fn listed<S: BuildHasher>(
     top: Option<&Path>,
     named: &[PathBuf],
     vars: &HashMap<String, String, S>,
     home: Option<&Path>,
+    replaced: &[Replaced],
 ) -> Result<Vec<PathBuf>, String> {
     let config = top.and_then(|t| Some((t, RepoConfig::load(t).ok()?)));
     let mut roots = match config {
         Some((t, c)) => resolve(t, &c.roots, vars, home)?,
         None => Vec::new(),
     };
-    for n in named {
+    for n in named.iter().chain(replaced.iter().map(|r| &r.path)) {
         if !roots.contains(n) {
             roots.push(n.clone());
         }
     }
-    nested(top, roots, vars, home)
+    nested(top, roots, vars, home, replaced)
 }
 
 #[cfg(test)]
@@ -956,7 +1103,16 @@ mod tests {
                 format!("roots = [\"{entry}\"]\n"),
             )
             .unwrap();
-            let got = names(Some(&top), &top, &[], &none, None, Some(&home), &|_| None);
+            let got = names(
+                Some(&top),
+                &top,
+                &[],
+                &none,
+                None,
+                Some(&home),
+                &|_| None,
+                &[],
+            );
             assert_eq!(got.roots.len(), 1, "{entry}: {got:?}");
             assert_eq!(got.links(), [], "{entry}: no link of this root is made");
             let refused = got.accepted(|_| true).refused;
@@ -992,6 +1148,7 @@ mod tests {
             None,
             Some(&root),
             &|_| None,
+            &[],
         );
         let link = Link {
             path: root.join("w/core"),
@@ -1028,7 +1185,16 @@ mod tests {
         // the root is then named by its own path.
         let w = root.join("w");
         let denied = |p: &Path| p.starts_with(&w).then(|| "never sync: w".to_string());
-        let got = names(Some(&top), &top, &[], &none, None, Some(&root), &denied);
+        let got = names(
+            Some(&top),
+            &top,
+            &[],
+            &none,
+            None,
+            Some(&root),
+            &denied,
+            &[],
+        );
         assert_eq!(got.links(), []);
         let refused = got.accepted(|_| true).refused;
         assert_eq!(refused.len(), 1, "{refused:?}");
@@ -1053,12 +1219,12 @@ mod tests {
         std::fs::write(top.join(repo_config::FILE), "roots = [\"../specs\"]\n").unwrap();
         let none = HashMap::new();
         let lib = vec![root.join("lib"), root.join("specs")];
-        let got = gather(Some(&top), &top, &lib, &none, None).unwrap();
+        let got = gather(Some(&top), &top, &lib, &none, None, &[]).unwrap();
         assert_eq!(got, [root.join("specs"), root.join("lib")]);
-        let got = gather(None, &top, &lib[..1], &none, None).unwrap();
+        let got = gather(None, &top, &lib[..1], &none, None, &[]).unwrap();
         assert_eq!(got, [root.join("lib")], "no checkout: only the named ones");
         std::fs::write(top.join(repo_config::FILE), "rots = 1\n").unwrap();
-        let got = gather(Some(&top), &top, &[], &none, None).unwrap();
+        let got = gather(Some(&top), &top, &[], &none, None, &[]).unwrap();
         assert_eq!(got, Vec::<PathBuf>::new());
     }
 
@@ -1095,15 +1261,15 @@ mod tests {
         let top = root.join("app");
         let none = HashMap::new();
         let named = vec![root.join("adapters"), root.join("lib")];
-        let got = gather(Some(&top), &top, &named, &none, None).unwrap();
+        let got = gather(Some(&top), &top, &named, &none, None, &[]).unwrap();
         let want = ["adapters", "lib", "systems", "std"].map(|d| root.join(d));
         assert_eq!(got, want);
-        let got = gather(None, &top, &named, &none, None).unwrap();
+        let got = gather(None, &top, &named, &none, None, &[]).unwrap();
         assert_eq!(got, want, "without a checkout the named roots bring theirs");
         // The tree's own `.slot.toml` brings a root whose `.slot.toml`
         // brings one more.
         layout(&root, &[], &[("app", &["../adapters"])]);
-        let got = gather(Some(&top), &top, &[], &none, None).unwrap();
+        let got = gather(Some(&top), &top, &[], &none, None, &[]).unwrap();
         assert_eq!(got, ["adapters", "systems", "std"].map(|d| root.join(d)));
     }
 
@@ -1126,14 +1292,14 @@ mod tests {
         );
         let top = root.join("app");
         let none = HashMap::new();
-        let got = gather(Some(&top), &top, &[], &none, None).unwrap();
+        let got = gather(Some(&top), &top, &[], &none, None, &[]).unwrap();
         assert_eq!(got, [root.join("b"), root.join("c")]);
-        assert_eq!(held_of(Some(&top), &top, &[], &none, None), []);
+        assert_eq!(held_of(Some(&top), &top, &[], &none, None, &[]), []);
         std::fs::remove_file(top.join(repo_config::FILE)).unwrap();
         layout(&root, &[], &[("b", &["../c"]), ("c", &["../b"])]);
-        let got = gather(Some(&top), &top, &[root.join("b")], &none, None).unwrap();
+        let got = gather(Some(&top), &top, &[root.join("b")], &none, None, &[]).unwrap();
         assert_eq!(got, [root.join("b"), root.join("c")]);
-        let got = gather(Some(&top), &top, &[root.join("c")], &none, None).unwrap();
+        let got = gather(Some(&top), &top, &[root.join("c")], &none, None, &[]).unwrap();
         assert_eq!(got, [root.join("c"), root.join("b")]);
     }
 
@@ -1158,8 +1324,11 @@ mod tests {
         let top = root.join("app");
         let none = HashMap::new();
         let want = ["b", "c", "d"].map(|d| root.join(d));
-        assert_eq!(gather(Some(&top), &top, &[], &none, None).unwrap(), want);
-        let got = gather(Some(&top), &top, &[root.join("d")], &none, None).unwrap();
+        assert_eq!(
+            gather(Some(&top), &top, &[], &none, None, &[]).unwrap(),
+            want
+        );
+        let got = gather(Some(&top), &top, &[root.join("d")], &none, None, &[]).unwrap();
         assert_eq!(got, want, "named with --root and in a root's .slot.toml");
     }
 
@@ -1182,7 +1351,7 @@ mod tests {
         let none = HashMap::new();
         let named = [root.join("adapters")];
         let file = |d: &str| root.join(d).join(repo_config::FILE).display().to_string();
-        let e = gather(Some(&top), &top, &named, &none, None).unwrap_err();
+        let e = gather(Some(&top), &top, &named, &none, None, &[]).unwrap_err();
         assert!(
             e.contains(&format!(
                 "root {} does not exist",
@@ -1192,20 +1361,20 @@ mod tests {
         );
         assert!(e.contains(&format!("({} `roots`)", file("systems"))), "{e}");
         assert_eq!(
-            check(Some(&top), &top, &named, Some(&root), &none, None),
+            check(Some(&top), &top, &named, Some(&root), &none, None, &[]),
             Err(Problem::Missing(e))
         );
-        assert_eq!(held_of(Some(&top), &top, &named, &none, None), []);
+        assert_eq!(held_of(Some(&top), &top, &named, &none, None, &[]), []);
         layout(&root, &[], &[("systems", &["../file"])]);
-        let e = gather(Some(&top), &top, &named, &none, None).unwrap_err();
+        let e = gather(Some(&top), &top, &named, &none, None, &[]).unwrap_err();
         assert!(e.contains("is not a directory"), "{e}");
         assert!(e.contains(&file("systems")), "{e}");
         layout(&root, &[], &[("systems", &["${SPECS_DIR}"])]);
-        let e = gather(Some(&top), &top, &named, &none, None).unwrap_err();
+        let e = gather(Some(&top), &top, &named, &none, None, &[]).unwrap_err();
         assert!(e.contains("SPECS_DIR is not set"), "{e}");
         assert!(e.contains(&file("systems")), "{e}");
         std::fs::write(root.join("systems").join(repo_config::FILE), "rots = 1\n").unwrap();
-        let e = gather(Some(&top), &top, &named, &none, None).unwrap_err();
+        let e = gather(Some(&top), &top, &named, &none, None, &[]).unwrap_err();
         assert!(
             e.starts_with(&format!(
                 "root {}: {}",
@@ -1245,6 +1414,7 @@ mod tests {
             None,
             Some(&root),
             &|_| None,
+            &[],
         );
         let link = Link {
             path: w.join("core"),
@@ -1264,5 +1434,152 @@ mod tests {
             ]
         );
         assert_eq!(got.path_of(&real), w.join("core"));
+    }
+
+    /// `--root-from PATH=DIR`: both relative to the working directory,
+    /// canonicalised; a missing DIR or PATH, a file, an entry without `=`,
+    /// DIR the same as PATH, a PATH that is the job's tree, lies in it or
+    /// holds it, and a PATH named twice each end the call with a line that
+    /// names the entry and the path.
+    #[test]
+    fn a_replacement_names_two_directories_and_never_the_jobs_tree() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        layout(&root, &["app/sub", "cir", "wt/cir", "plain"], &[]);
+        std::fs::write(root.join("file"), "").unwrap();
+        let top = root.join("app");
+        let cwd = top.join("sub");
+        let ok = replaced(&cwd, &top, &["../../cir=../../wt/cir".into()]).unwrap();
+        assert_eq!(
+            ok,
+            [Replaced {
+                path: root.join("cir"),
+                from: root.join("wt/cir"),
+            }]
+        );
+        assert_eq!(source(&root.join("cir"), &ok), root.join("wt/cir"));
+        assert_eq!(source(&root.join("plain"), &ok), root.join("plain"));
+        let err = |g: &str| replaced(&cwd, &top, &[g.to_string()]).unwrap_err();
+        let e = err("../../cir=../../wt/nope");
+        assert_eq!(
+            e,
+            format!(
+                "--root-from ../../cir=../../wt/nope: directory {} does not exist",
+                root.join("wt/nope").display()
+            )
+        );
+        let e = err("../../nope=../../wt/cir");
+        assert!(
+            e.contains(&format!(
+                "root {} does not exist",
+                root.join("nope").display()
+            )),
+            "{e}"
+        );
+        assert!(err("../../cir=../../file").contains("is not a directory"));
+        assert!(err("../../cir").contains("PATH=DIR"));
+        assert!(err("=../../cir").contains("PATH=DIR"));
+        assert!(err("../../cir=../../cir").contains("is the root itself"));
+        for own in ["..", ".", "../.."] {
+            let e = err(&format!("{own}=../../wt/cir"));
+            assert!(e.contains("the job's own tree"), "{own}: {e}");
+        }
+        let e = replaced(
+            &cwd,
+            &top,
+            &[
+                "../../cir=../../wt/cir".into(),
+                "../../cir=../../plain".into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(e.contains("named twice"), "{e}");
+    }
+
+    /// A replaced root is a root of the job whether or not anything else
+    /// names it, brings the roots of its source's `.slot.toml` (relative
+    /// to the root), and passes its checks with that source; a replaced
+    /// root that another root holds is missing, by name.
+    #[test]
+    fn a_replaced_root_is_a_root_read_from_its_source() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        layout(
+            &root,
+            &["app", "cir", "wt/cir", "systems", "lib/inner", "wt/inner"],
+            &[("cir", &["../nope"]), ("wt/cir", &["../systems"])],
+        );
+        for d in ["app", "cir", "wt/cir", "lib"] {
+            std::fs::create_dir_all(root.join(d).join(".git")).unwrap();
+        }
+        let top = root.join("app");
+        let none = HashMap::new();
+        let r = vec![Replaced {
+            path: root.join("cir"),
+            from: root.join("wt/cir"),
+        }];
+        let want = vec![root.join("cir"), root.join("systems")];
+        assert_eq!(
+            gather(Some(&top), &top, &[], &none, None, &r).unwrap(),
+            want
+        );
+        let got = names(
+            Some(&top),
+            &top,
+            &[],
+            &none,
+            None,
+            Some(&root),
+            &|_| None,
+            &r,
+        );
+        let paths: Vec<_> = got.roots.iter().map(|n| n.path.clone()).collect();
+        assert_eq!(paths, want);
+        // Named in `.slot.toml` as well, it is listed once.
+        layout(&root, &[], &[("app", &["../cir"])]);
+        assert_eq!(
+            gather(Some(&top), &top, &[], &none, None, &r).unwrap(),
+            want
+        );
+        // The root must lie where a root may: below the same-path root.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let other = elsewhere.path().canonicalize().unwrap();
+        let why = refusal_from(&root.join("cir"), &root.join("wt/cir"), Some(&other)).unwrap();
+        assert!(why.contains("outside the same-path root"), "{why}");
+        assert!(
+            why.ends_with(&format!(
+                "(root {} from {})",
+                root.join("cir").display(),
+                root.join("wt/cir").display()
+            )),
+            "{why}"
+        );
+        // A replaced root inside another root would get that root's files.
+        std::fs::remove_file(top.join(repo_config::FILE)).unwrap();
+        let inner = vec![Replaced {
+            path: root.join("lib/inner"),
+            from: root.join("wt/inner"),
+        }];
+        let e = check(
+            Some(&top),
+            &top,
+            &[root.join("lib")],
+            Some(&root),
+            &none,
+            None,
+            &inner,
+        )
+        .unwrap_err();
+        let Problem::Missing(e) = e else {
+            panic!("{e:?}")
+        };
+        assert!(
+            e.contains(&format!(
+                "the root {} lies in root {}",
+                root.join("lib/inner").display(),
+                root.join("lib").display()
+            )),
+            "{e}"
+        );
     }
 }

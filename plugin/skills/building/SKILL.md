@@ -191,6 +191,11 @@ slot --root ../connectors cargo test -p consumer
 slot --root "$OTHER_WORKTREE" task check
 ```
 
+To check against another branch of a root for one job, without editing `.slot.toml`, give the
+root the files of a worktree: `slot --root-from ../cir=<cir worktree> task check`. The node
+holds the worktree's files at `../cir`, the record names both (`root_from`), and a job that
+would run on this host instead does not run (exit 2).
+
 A root that is refused (deny list, a remote the allow list does not name) keeps the job on this
 host with that reason; a `--root` that does not exist ends the call with exit 2. Roots keep their
 paths only in same-path mode, which every job handed to a node uses. A root inside another root

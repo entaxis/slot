@@ -1087,6 +1087,58 @@ as `roots: …`. A job this machine's daemon hands to a node takes the `--root` 
   again with every job, races the jobs that run in it, and comes back with the return sync. Name
   it as a root.
 
+### Replace a root for one job
+
+A gate that reads a sibling checkout (`roots = ["../cir"]`) checks it as that checkout is. To
+run the gate against a branch of the sibling before it merges, give the root the files of a
+worktree of that branch, for this job only:
+
+```console
+$ slot --root-from ../cir=../worktrees/cir/topic task check
+slot: synced to buildbox in 0.6 s, … (root /srv/u/cir, files of /srv/u/worktrees/cir/topic)
+```
+
+`--root-from PATH=DIR` repeats, one per root; both paths are relative to the working directory.
+PATH is the root: the node holds it at PATH and the job reads it there. DIR is what is synced
+there, by the root's sync with DIR's files, filters and `.gitignore`. PATH becomes a root of the
+job if neither `.slot.toml` nor `--root` names it. No `.slot.toml` changes.
+
+- DIR's `.slot.toml` names the roots the replaced root brings, relative to PATH.
+- DIR passes the checks of what a root sends (its work tree, its git directories, the git
+  dependencies of its lock files, its remotes against the deny and allow lists), and PATH those
+  of where a root lies (below the same-path root, not on the never-sync list).
+- DIR's git directories are not synced, and no `.git` is sent. The node keeps what it holds at
+  `PATH/.git`, the git directory of the checkout at PATH, which other worktrees of that
+  repository share there: git in the job at PATH describes that checkout, not DIR. The job
+  gets DIR's commit, dirty marker and branch in the root's
+  [`SLOT_GIT_ROOT_<n>_*`](#git-state-of-the-job) variables.
+- What the job writes or deletes at PATH comes back to DIR with the return sync.
+- The job's record names the replaced root and DIR in `root_from` beside `extra_trees`, and
+  `slot status` shows `roots: /srv/u/cir (from /srv/u/worktrees/cir/topic)`.
+
+Fails before anything is sent, exit 2:
+
+- a PATH or DIR that does not exist or is no directory
+  (``slot: --root-from ../cir=../nope: directory /srv/u/nope does not exist``), an entry
+  without `=`, DIR the same as PATH, a PATH named twice, a PATH that is the job's own tree,
+  lies in it or holds it;
+- a job that would run on this machine: no build node (`SLOT_HOST`), `--here`, `--local`, a
+  command `.slot.toml` lists as local, a device the job needs, a gate's sandbox, a tree or root
+  refused by a deny list. The replacement exists only on a node, so the job does not run.
+
+A remote start that fails ends with exit 3 and the job does not run, also with
+`SLOT_REMOTE_FALLBACK=local`. So does a PATH that lies in another root of the job: that root's
+sync would bring its own copy there.
+
+While the job runs, PATH on that node holds DIR's files. A remote job of this machine that would
+sync other files to PATH on the same node in that time, the checkout at PATH itself or another
+replacement, does not start (exit 3): `slot: remote build on buildbox did not start (/srv/u/cir
+on buildbox holds the files of /srv/u/worktrees/cir/topic for the job of pid 4242 on this
+machine; this job would sync /srv/u/cir there while that job runs)`. The same holds the other
+way round. Every remote job names the trees it lands, from before its first sync to its end,
+in `$XDG_RUNTIME_DIR/slot-landing/<pid>`. A job the daemon handed to a node goes back to the
+queue instead. Jobs that land the same files there run as before.
+
 ## Tests that need local services
 
 Tests that talk to docker, a database, a local cluster or a port on localhost fail on the server.

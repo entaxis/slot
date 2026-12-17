@@ -94,6 +94,19 @@ pub struct Cli {
     #[arg(long = "root", global = true, value_name = "PATH")]
     pub roots: Vec<PathBuf>,
 
+    /// For this job only, the root at PATH gets the files of DIR, such as a
+    /// worktree of a branch in place of the checkout `.slot.toml` names
+    /// (`--root-from ../cir=../wt/cir-topic`). On the build node DIR is
+    /// synced to PATH, where the job reads it; PATH becomes a root of the
+    /// job if nothing else names it. Its `.slot.toml`, checks and git
+    /// state (`SLOT_GIT_ROOT_<n>_*`) are DIR's, and the job's record names
+    /// both (`root_from`). Both paths are relative to the working
+    /// directory; one that does not exist ends the call with exit 2. Only
+    /// on a build node in same-path mode: a job that would run on this
+    /// machine does not run. Repeat for more roots.
+    #[arg(long = "root-from", global = true, value_name = "PATH=DIR")]
+    pub root_from: Vec<String>,
+
     /// Subcommand, or the build command to run.
     #[command(subcommand)]
     pub command: Cmd,
@@ -1288,6 +1301,18 @@ mod tests {
         assert!(matches!(cli.command, Cmd::External(_)));
         let cli = parse(&["run", "--root", "/w/c", "--", "make"]).unwrap();
         assert_eq!(cli.roots, [PathBuf::from("/w/c")]);
+        let cli = parse(&[
+            "--root-from",
+            "../c=../wt/c",
+            "--root-from",
+            "/w/d=/w/e",
+            "cargo",
+            "test",
+        ])
+        .unwrap();
+        assert_eq!(cli.root_from, ["../c=../wt/c", "/w/d=/w/e"]);
+        let cli = parse(&["run", "--root-from", "/w/d=/w/e", "--", "make"]).unwrap();
+        assert_eq!(cli.root_from, ["/w/d=/w/e"]);
         assert_eq!(parse(&["make"]).unwrap().roots, Vec::<PathBuf>::new());
     }
 

@@ -96,6 +96,7 @@ fn row(id: i64, req: &Request, t: &Track, now: i64) -> Job {
         sync_ms: None,
         sync_bytes: None,
         extra_trees: Vec::new(),
+        root_from: Vec::new(),
         back_ms: None,
         compile_ms: None,
         test_ms: None,

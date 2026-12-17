@@ -98,6 +98,11 @@ pub struct Request {
     /// it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub root_paths: Vec<String>,
+    /// A remote request: each root of `extra_trees` that got, for this
+    /// job, the files of another directory on the client (`--root-from`);
+    /// the record's `root_from`. A daemon that predates it ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub root_from: Vec<crate::types::RootFrom>,
     /// The roots the caller named with `--root`, absolute, links not
     /// resolved (issue #234): a daemon that hands the job to a node names
     /// them to the client it starts (`crate::server::spill::child_argv`). A

@@ -40,6 +40,7 @@ fn main() -> ExitCode {
             s.priority = Some(slot::types::Priority::Low);
             s.timeout = args.timeout.or(cli.timeout);
             s.roots.clone_from(&cli.roots);
+            s.root_from.clone_from(&cli.root_from);
             Ok(client::run(&args.command, &s))
         }
         Cmd::Warm(args) => warm(args.dir.as_deref(), cli.timeout),
@@ -52,6 +53,7 @@ fn main() -> ExitCode {
             args.timeout.or(cli.timeout),
             cli.here,
             &cli.roots,
+            &cli.root_from,
             &cli.needs,
         )),
         Cmd::Status(args) => slot::status::fetch(&args.http).map(|s| {
@@ -131,6 +133,7 @@ fn main() -> ExitCode {
                 cli.timeout,
                 cli.here,
                 &cli.roots,
+                &cli.root_from,
                 &cli.needs,
             ))
         }
@@ -154,8 +157,15 @@ fn build(
     timeout: Option<u64>,
     here: bool,
     roots: &[std::path::PathBuf],
+    root_from: &[String],
     needs: &[String],
 ) -> i32 {
+    if local && !root_from.is_empty() {
+        eprintln!(
+            "slot: --root-from replaces a root only on a build node in same-path mode, and --local runs the job here; the job did not run"
+        );
+        return 2;
+    }
     if local {
         return client::run_requested_local(argv);
     }
@@ -169,6 +179,7 @@ fn build(
     let mut s = Settings::from_env();
     s.here = here;
     s.roots = roots.to_vec();
+    s.root_from = root_from.to_vec();
     s.needs = needs.to_vec();
     s.fetch = fetch.to_vec();
     s.tokens = tokens;

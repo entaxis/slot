@@ -260,6 +260,12 @@ pub struct Job {
     /// client or daemon.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_trees: Vec<String>,
+    /// A remote job: each root of `extra_trees` that got, for this job,
+    /// the files of another directory (`--root-from PATH=DIR`), with that
+    /// directory. Absent when no root was replaced, and from an older
+    /// client or daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub root_from: Vec<RootFrom>,
     /// A remote job: milliseconds its client took to copy the cargo
     /// products and the `--fetch` paths back after the job ended. Absent
     /// when nothing was copied back, and from a client that does not say.
@@ -338,6 +344,17 @@ pub struct Job {
     /// nothing of it. `node` is the server's ssh host.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub direct: bool,
+}
+
+/// A root of a remote job that got, for that job only, the files of
+/// another directory (`--root-from PATH=DIR`, [`Job::root_from`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct RootFrom {
+    /// The root: its path on the client and on the node, where the job read
+    /// it.
+    pub path: String,
+    /// The directory on the client whose files were synced there.
+    pub from: String,
 }
 
 /// Where a cargo job in a tree view saw its tree and its target directory

@@ -15,6 +15,21 @@
   the cargo job of a client older than this release at its real path, with
   `slot: warning: tree view not used: the client predates the view's own target directory …`:
   that client would fetch the products from the target directory itself.
+- `--root-from PATH=DIR` gives a root of the job the files of another directory, for that job
+  only: `slot --root-from ../cir=../worktrees/cir/topic task check` runs a gate against a branch
+  of a sibling checkout before it merges, with no change to any `.slot.toml`. On the build node
+  DIR is synced to PATH, where the job reads it; PATH becomes a root if nothing else names it.
+  DIR's `.slot.toml`, checks and git state (`SLOT_GIT_ROOT_<n>_*`) apply, its git directories
+  are not synced and the node's `PATH/.git` stays. What the job changes there comes back to DIR.
+  The record names it in `root_from` (`{"path", "from"}`) and `slot status` as
+  `roots: PATH (from DIR)`; the sync line ends `(root PATH, files of DIR)`. A PATH or DIR that
+  does not exist ends the call with exit 2 before anything is sent, naming the path. The
+  replacement exists only on a node: a job that would run on this machine (no `SLOT_HOST`,
+  `--here`, `--local`, a deny list, a local command, a device, a failed start with
+  `SLOT_REMOTE_FALLBACK=local`) does not run. While a job has landed DIR's files at PATH on a
+  node, another job of this machine that would sync other files there does not start (exit 3),
+  named by pid: every same-path client now claims the trees it lands in
+  `$XDG_RUNTIME_DIR/slot-landing/` for its life.
 - A remote job gets the git state of every root of its workspace, not only of its own tree:
   root `n` after the first (from 1, in the order of the record's `extra_trees`) sets
   `SLOT_GIT_ROOT_<n>_TOPLEVEL`, its path where the job runs (its place in a tree view), and

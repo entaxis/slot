@@ -144,6 +144,9 @@ pub struct Settings {
     /// `--root`: roots of the job's workspace beside the repository of the
     /// working directory, as named (`crate::roots`).
     pub roots: Vec<PathBuf>,
+    /// `--root-from PATH=DIR`: roots that get, for this job, the files of
+    /// another directory, as named (`crate::roots::replaced`).
+    pub root_from: Vec<String>,
     /// `--needs`: the devices the job needs, as named; the job then goes to
     /// this machine's daemon, which places it, whatever `SLOT_HOST` says,
     /// unless this client runs a job that daemon handed to a node
@@ -300,6 +303,7 @@ impl Settings {
                 var(return_sync::WRAPPER_ENV).as_deref(),
             ),
             roots: Vec::new(),
+            root_from: Vec::new(),
             needs: Vec::new(),
             handed: crate::server::spill::handed(),
         }
@@ -343,6 +347,16 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
             return 2;
         }
     };
+    // The roots `--root-from` replaces for this job: an entry that does not
+    // name two directories ends the call.
+    let replaced = match crate::roots::replaced(&cwd, top.as_deref().unwrap_or(&cwd), &s.root_from)
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("slot: {e}");
+            return 2;
+        }
+    };
     let mut req = new_request(argv, s, repo, checkout);
     // The devices `--needs` names and those `.slot.toml` names for the
     // command; a name that is no device ends the call.
@@ -369,6 +383,7 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
         std::env::var_os("HOME").map(PathBuf::from).as_deref(),
         same_path_root().as_deref(),
         &never_sync::denied,
+        &replaced,
     );
     req.roots = s
         .roots
@@ -403,6 +418,7 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
             same_path_root().as_deref(),
             &node_vars(argv, s),
             std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+            &replaced,
         ),
         Some(_) => Ok(Vec::new()),
     };
@@ -416,6 +432,25 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
         && req.local_reason.is_empty()
     {
         req.local_reason.clone_from(why);
+    }
+    // A replaced root exists only on a node: a job that would run here
+    // does not run.
+    if !replaced.is_empty() {
+        let here = if crate::gate::dir_from_env().is_some() {
+            Some("it runs in a gate's sandbox".to_string())
+        } else if let Some(reason) = &never {
+            Some(reason.clone())
+        } else if s.host.is_none() {
+            Some("no build node: SLOT_HOST is not set".into())
+        } else if s.here {
+            Some("--here".into())
+        } else {
+            None
+        };
+        if let Some(why) = here {
+            eprintln!("slot: {}", replaced_here(&why));
+            return 2;
+        }
     }
     if let Some(dir) = crate::gate::dir_from_env() {
         local_fields(&mut req, &cwd);
@@ -436,6 +471,15 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
     } else {
         remote_host(&mut req, s, || listed_local(top.as_deref(), argv))
     };
+    if host.is_none() && !replaced.is_empty() {
+        let why = if req.local_reason.is_empty() {
+            format!("it needs {}", req.needs.join(", "))
+        } else {
+            req.local_reason.clone()
+        };
+        eprintln!("slot: {}", replaced_here(&why));
+        return 2;
+    }
     if let Some(host) = host {
         // A root that lies in another root goes with that root's sync, not
         // its own: said once, so its own rules are not taken to apply.
@@ -446,6 +490,7 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
                 &named,
                 &node_vars(argv, s),
                 std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+                &replaced,
             ) {
                 eprintln!("{}", h.line());
             }
@@ -486,7 +531,10 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
         // the node before the job. The return sync compares both with what
         // the job left.
         let mut back_before = Vec::new();
-        let mut sent_files: Vec<(PathBuf, return_sync::Sent)> = Vec::new();
+        let mut sent_files: Vec<SentRoot> = Vec::new();
+        // What the job lands on the node, claimed from before its first
+        // sync to its end (`sync::Landing`).
+        let mut landing: Option<sync::Landing> = None;
         // The tree is synced once; the request is sent until the server's
         // daemon answers, each time with a collector of its own.
         let mut collector = None;
@@ -496,11 +544,11 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
         // a daemon that does not answer or is queued there, nor when it runs
         // here.
         let mut tree_jobs: Option<Vec<sync::TreeJob>> = None;
-        let register = |roots: &[(PathBuf, return_sync::Sent)]| {
+        let register = |roots: &[SentRoot]| {
             let dir = sync::tree_jobs_dir();
             roots
                 .iter()
-                .filter_map(|(root, _)| sync::TreeJob::register(dir.as_deref()?, root))
+                .filter_map(|r| sync::TreeJob::register(dir.as_deref()?, &r.at))
                 .collect::<Vec<_>>()
         };
         // A job the route placed moves to another node with room while it
@@ -531,6 +579,8 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
                 &cwd,
                 &declared,
                 &named_roots,
+                &replaced,
+                &mut landing,
                 &mut req,
                 s,
             )
@@ -538,8 +588,8 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
                 track.phase(&crate::track::queued_on(host));
                 sent_files = files;
                 if s.return_sync && !s.warm {
-                    for (root, _) in &sent_files {
-                        let tree = mirror_path(root, &req, s);
+                    for r in &sent_files {
+                        let tree = mirror_path(&r.at, &req, s);
                         let node = artifacts::Source {
                             host,
                             ssh: &s.ssh,
@@ -643,14 +693,14 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
                 // they are.
                 if !back_before.is_empty() && ran && job_code != crate::server::spill::INFRA_EXIT {
                     came_back = true;
-                    for ((root, sent), before) in sent_files.iter().zip(&back_before) {
-                        let tree = mirror_path(root, &req, s);
+                    for (r, before) in sent_files.iter().zip(&back_before) {
+                        let tree = mirror_path(&r.at, &req, s);
                         let node = artifacts::Source {
                             host,
                             ssh: &s.ssh,
                             target: &tree,
                         };
-                        return_sync::back(&node, root, before, sent, &s.sync);
+                        return_sync::back(&node, &r.from, before, &r.sent, &s.sync);
                     }
                 }
                 let skipped = skipped
@@ -680,13 +730,21 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
         // The job did not run on the node: it names no tree there, and its
         // row there ends.
         drop(tree_jobs);
+        drop(landing);
         drop(track);
         // A job the daemon handed to a node goes back to the daemon's queue.
         if std::env::var_os(crate::server::spill::SPILLED_ENV).is_some_and(|v| !v.is_empty()) {
             eprintln!("slot: remote build on {host} did not start ({why})");
             return crate::server::spill::INFRA_EXIT;
         }
-        // A job sent to a server runs here only when the caller asks for it.
+        // A job sent to a server runs here only when the caller asks for it,
+        // and never one whose roots `--root-from` replaces.
+        if !replaced.is_empty() {
+            eprintln!(
+                "slot: remote build on {host} did not start ({why}); the job did not run (--root-from: a replaced root exists only on a node)"
+            );
+            return crate::server::spill::INFRA_EXIT;
+        }
         if !local_fallback() {
             eprintln!(
                 "slot: remote build on {host} did not start ({why}); the job did not run (set {FALLBACK_ENV}=local to run it on this machine's daemon instead)"
@@ -703,6 +761,27 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
     local_fields(&mut req, &cwd);
     past_the_node_route(&mut req, s);
     submit_local(&s.socket, &req, &Waits::of(s))
+}
+
+/// The line that ends a job whose roots `--root-from` replaces when it would
+/// run on this machine, for `why`: the replacement exists only on a node.
+fn replaced_here(why: &str) -> String {
+    format!(
+        "--root-from replaces a root only on a build node in same-path mode, and this job would \
+         run on this machine ({why}); the job did not run"
+    )
+}
+
+/// One root a remote job synced ([`remote`]).
+struct SentRoot {
+    /// The root's path: where it is on the node in same-path mode, the job's
+    /// tree's mirror otherwise.
+    at: PathBuf,
+    /// The directory here its files came from: `at`, but for a root the job
+    /// replaced (`--root-from`). What the job changes there comes back here.
+    from: PathBuf,
+    /// What its sync sent.
+    sent: return_sync::Sent,
 }
 
 /// `req`, a job that needs a device and goes to this machine's daemon
@@ -730,6 +809,7 @@ fn here_after_remote(req: &mut Request, argv: &[String], why: &str) {
     req.sync_bytes = None;
     req.extra_trees.clear();
     req.root_paths.clear();
+    req.root_from.clear();
     req.local_reason = sync_failed(why);
 }
 
@@ -1133,6 +1213,7 @@ fn record_phases(host: &str, s: &Settings, req: &Request, argv: &[String], back_
         sync_ms: req.sync_ms,
         sync_bytes: req.sync_bytes,
         extra_trees: req.extra_trees.clone(),
+        root_from: req.root_from.clone(),
         back_ms,
         node_target_dir: (cargo && !target.is_empty()).then_some(target),
         seeded_from: if cargo {
@@ -1776,17 +1857,24 @@ fn same_path_extras(
 /// job that runs in the first there; each root with the files its sync
 /// sent, the first first. In same-path mode the links on the paths the job
 /// names its roots by (`names`) are made there after the syncs, and the
-/// request names each root also by that path (issue #234). The connection
-/// is the caller's ([`proxy`]).
+/// request names each root also by that path (issue #234). A root in
+/// `replaced` gets the files of its source at its own path
+/// ([`sync::sync_from`]) and none of its git directories; the request names
+/// it in `root_from`. Before the first sync the trees it lands are claimed
+/// in `landing` for the job's life ([`sync::Landing`]). The connection is
+/// the caller's ([`proxy`]).
+#[allow(clippy::too_many_arguments)]
 fn remote(
     host: &str,
     top: Option<&Path>,
     cwd: &Path,
     others: &Result<Vec<PathBuf>, crate::roots::Problem>,
     names: &crate::roots::Names,
+    replaced: &[crate::roots::Replaced],
+    landing: &mut Option<sync::Landing>,
     req: &mut Request,
     s: &Settings,
-) -> Result<Vec<(PathBuf, return_sync::Sent)>> {
+) -> Result<Vec<SentRoot>> {
     let top = top.ok_or_else(|| anyhow!("remote mode needs a git repository"))?;
     if let Some(why) = same_path::tree_refusal(top, same_path_root().as_deref()) {
         return Err(anyhow!(why));
@@ -1805,6 +1893,33 @@ fn remote(
             extra.len() + 1,
             crate::server::spill::SAME_PATH_ENV
         ));
+    }
+    // The directory each root's files come from: its own, but for a root
+    // `--root-from` replaces.
+    let from = |r: &Path| crate::roots::source(r, replaced).to_path_buf();
+    // What lands where on the node, claimed before the first sync and for
+    // the job's life: another live job of this machine that landed other
+    // files at one of these paths keeps this job from the node.
+    *landing = None;
+    if same_path {
+        let trees: Vec<sync::Lands> = std::iter::once(top)
+            .chain(extra.iter().map(PathBuf::as_path))
+            .map(|r| sync::Lands {
+                at: r.to_path_buf(),
+                from: from(r),
+            })
+            .collect();
+        let claimed = match sync::landing_dir() {
+            Some(dir) => sync::Landing::claim(&dir, host, &trees).map_err(|e| anyhow!(e))?,
+            None => None,
+        };
+        if claimed.is_none() && !replaced.is_empty() {
+            return Err(anyhow!(
+                "--root-from: the landing registry of this machine cannot be written, so no \
+                 other job is known to be safe from the replaced files; nothing is synced"
+            ));
+        }
+        *landing = claimed;
     }
     let rel = cwd
         .strip_prefix(top)
@@ -1827,7 +1942,9 @@ fn remote(
     // copied.
     let lists = crate::git_deps::lists()
         .map_err(|e| anyhow!("{}list unreadable ({e})", crate::git_deps::REASON_PREFIX))?;
-    let roots = std::iter::once((top, cwd)).chain(extra.iter().map(|r| (r.as_path(), r.as_path())));
+    let sources: Vec<PathBuf> = extra.iter().map(|r| from(r)).collect();
+    let roots =
+        std::iter::once((top, cwd)).chain(sources.iter().map(|r| (r.as_path(), r.as_path())));
     for (root, dir) in roots {
         if let Some(line) = crate::git_deps::carry(root, dir, &req.argv, &lists, &target, &s.sync)
             .map_err(|e| anyhow!("{e}"))?
@@ -1847,10 +1964,17 @@ fn remote(
     )?;
     eprintln!("{}", synced.line(host));
     let mut bytes = synced.bytes;
-    let mut sent = vec![(top.to_path_buf(), synced.sent)];
-    // Every other root goes by the same sync, to its own path.
+    let mut sent = vec![SentRoot {
+        at: top.to_path_buf(),
+        from: top.to_path_buf(),
+        sent: synced.sent,
+    }];
+    // Every other root goes by the same sync, to its own path: a replaced
+    // one with the files of its source.
     for root in extra {
-        let synced = sync::sync(
+        let src = from(root);
+        let synced = sync::sync_from(
+            &src,
             root,
             &workspace_id(root),
             tc.sync_excludes(),
@@ -1859,15 +1983,31 @@ fn remote(
             jobs.as_deref(),
         )
         .with_context(|| format!("sync of the root {}", root.display()))?;
-        eprintln!("{} (root {})", synced.line(host), root.display());
+        if src == *root {
+            eprintln!("{} (root {})", synced.line(host), root.display());
+        } else {
+            eprintln!(
+                "{} (root {}, files of {})",
+                synced.line(host),
+                root.display(),
+                src.display()
+            );
+        }
         bytes = bytes.zip(synced.bytes).map(|(a, b)| a + b);
-        sent.push((root.clone(), synced.sent));
+        sent.push(SentRoot {
+            at: root.clone(),
+            from: src,
+            sent: synced.sent,
+        });
     }
     // Where the job builds, for the record, eviction and the products; and
     // whether cargo finds that directory by itself, so the server need not
     // export it.
     let job_target = if same_path {
-        same_path_extras(top, cwd, tc.sync_excludes(), extra, &target, s)?;
+        // A replaced root's git directories stay here: the node keeps the
+        // git directory of the checkout at its path.
+        let own: Vec<PathBuf> = extra.iter().filter(|r| from(r) == **r).cloned().collect();
+        same_path_extras(top, cwd, tc.sync_excludes(), &own, &target, s)?;
         // A root named through a link: the node gets the link, so the
         // path resolves there to the root's synced copy as it does here.
         // Only for roots whose resolved directory a sync sent: the job's
@@ -1907,6 +2047,14 @@ fn remote(
         if req.root_paths == req.extra_trees {
             req.root_paths.clear();
         }
+        req.root_from = extra
+            .iter()
+            .filter_map(|r| replaced.iter().find(|x| x.path == *r))
+            .map(|x| crate::types::RootFrom {
+                path: x.path.to_string_lossy().into_owned(),
+                from: x.from.to_string_lossy().into_owned(),
+            })
+            .collect();
         same_path::target_dir(
             &req.argv,
             cwd,
@@ -1937,7 +2085,7 @@ fn remote(
         .iter()
         .map(|r| crate::git_state::Root {
             at: r.clone(),
-            from: r.clone(),
+            from: from(r),
         })
         .collect();
     crate::git_state::set_roots(&mut req.env, &git_roots);
