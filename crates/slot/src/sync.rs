@@ -76,7 +76,10 @@ const POLL: Duration = Duration::from_millis(100);
 
 #[cfg(test)]
 thread_local! {
-    /// A test's rsync in place of the one on `PATH`, on its own thread.
+    /// A test's rsync in place of the one on `PATH`, on its own thread: a
+    /// script that `/bin/sh` runs. It is read, never exec'd, so a
+    /// descriptor another test's fork still holds on it cannot fail the
+    /// spawn with ETXTBSY.
     pub(crate) static TEST_RSYNC: std::cell::RefCell<Option<std::path::PathBuf>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -85,7 +88,9 @@ thread_local! {
 fn rsync_command() -> Command {
     #[cfg(test)]
     if let Some(p) = TEST_RSYNC.with(|r| r.borrow().clone()) {
-        return Command::new(p);
+        let mut c = Command::new("/bin/sh");
+        c.arg(p);
+        return c;
     }
     Command::new("rsync")
 }
@@ -2796,18 +2801,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let wrapper = dir.join("rsync-counted");
-        std::fs::write(
-            &wrapper,
-            format!("#!/bin/sh\nexec sh '{}' \"$@\"\n", script.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(
-            &wrapper,
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .unwrap();
-        TEST_RSYNC.with(|r| *r.borrow_mut() = Some(wrapper));
+        TEST_RSYNC.with(|r| *r.borrow_mut() = Some(script));
         log
     }
 
@@ -3297,14 +3291,9 @@ mod tests {
 
     /// An rsync on this thread that runs the real one with `extra` first.
     fn rsync_adding(dir: &Path, extra: &str) {
-        let wrapper = dir.join("rsync-adding");
-        std::fs::write(&wrapper, format!("#!/bin/sh\nexec rsync {extra} \"$@\"\n")).unwrap();
-        std::fs::set_permissions(
-            &wrapper,
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .unwrap();
-        TEST_RSYNC.with(|r| *r.borrow_mut() = Some(wrapper));
+        let script = dir.join("rsync-adding");
+        std::fs::write(&script, format!("exec rsync {extra} \"$@\"\n")).unwrap();
+        TEST_RSYNC.with(|r| *r.borrow_mut() = Some(script));
     }
 
     /// Issue #234: the link a root is named through goes as a link. An

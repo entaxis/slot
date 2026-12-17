@@ -4454,19 +4454,34 @@ const CARGO_VARS: &str = "env | grep '^CARGO_' | grep -v '^CARGO_MAKEFLAGS=' | L
 /// A `cargo` under `dir` whose `fetch` succeeds and whose every other
 /// subcommand prints [`CARGO_VARS`].
 fn printing_cargo(dir: &Path) -> String {
-    use std::os::unix::fs::PermissionsExt;
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let cargo = bin.join("cargo");
     if !cargo.exists() {
-        std::fs::write(
+        write_executable(
             &cargo,
-            format!("#!/bin/sh\n[ \"$1\" = fetch ] && exit 0\n{CARGO_VARS}\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\n[ \"$1\" = fetch ] && exit 0\n{CARGO_VARS}\n"),
+        );
     }
     cargo.to_string_lossy().into_owned()
+}
+
+/// Writes the script `text` as the executable `path`, for a fake that a
+/// job or the daemon executes by its own path (a `cargo` the daemon tells
+/// by its name, the exec shim), where `/bin/sh` in front would change what
+/// is tested. `install` writes it in a process of its own: this process
+/// never holds the file open for writing, so no fork of another test holds
+/// that descriptor while the file is executed (ETXTBSY).
+fn write_executable(path: &Path, text: &str) {
+    let source = path.with_extension("text");
+    std::fs::write(&source, text).unwrap();
+    let st = std::process::Command::new("install")
+        .args(["-m", "0755"])
+        .arg(&source)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(st.success(), "install {}: {st}", path.display());
 }
 
 /// A job as a client sends it for a tree mirrored at its own path, with a
@@ -5328,12 +5343,11 @@ fn the_cpu_limit_counts_the_pool_and_the_compile_cache_not_work_outside_them() {
 /// execs the program; each call appends its arguments to `dir/calls`.
 /// `slot-cli/tests/handover.rs` runs the real one.
 fn exec_shim(dir: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let calls = dir.join("calls");
     let script = dir.join("exec-shim");
-    std::fs::write(
+    write_executable(
         &script,
-        format!(
+        &format!(
             "#!/bin/sh\n\
              echo \"$*\" >> '{}'\n\
              soft=${{3%%:*}}; hard=${{3##*:}}\n\
@@ -5343,9 +5357,7 @@ fn exec_shim(dir: &Path) -> PathBuf {
              exec \"$@\"\n",
             calls.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     script
 }
 

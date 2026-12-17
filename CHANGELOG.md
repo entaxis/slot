@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Tests: no test of the `b10x-slot` crate executes a script it just wrote while another test's
+  fork may still hold it open for writing, which failed the spawn with `Text file busy` (seen
+  once in `server::nodes`, a node stub whose poll stayed `Joining`). The stub node and the test
+  rsync are read by `/bin/sh`; the fake `cargo` and exec shim, which the daemon runs by their own
+  path, are made executable by `install` in a process of its own.
+
 ## 0.64.0 — 2026-12-17
 
 - Fixed: a remote job whose root another job of this machine had landed on the node with other

@@ -1166,16 +1166,20 @@ mod tests {
         );
     }
 
-    /// A stub node in `dir`: an executable named `name` that prints `answer`
-    /// whatever its arguments; the ssh line `<stub> <name>` reaches it.
+    /// A stub node in `dir`: a script named `name` that prints `answer`
+    /// whatever its arguments; the ssh line `/bin/sh <stub> <name>` reaches
+    /// it. The script is read by `/bin/sh`, never exec'd, so a descriptor
+    /// another test's fork still holds on it cannot fail the poll with
+    /// ETXTBSY.
     fn stub(dir: &Path, name: &str, answer: &Answer) -> String {
-        use std::os::unix::fs::PermissionsExt as _;
         let json = dir.join(format!("{name}.json"));
         std::fs::write(&json, serde_json::to_string(answer).unwrap()).unwrap();
-        let exe = dir.join(name);
-        std::fs::write(&exe, format!("#!/bin/sh\nexec cat {}\n", json.display())).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        format!("[remote.{name}]\nssh = \"{} {name}\"\n", exe.display())
+        let script = dir.join(name);
+        std::fs::write(&script, format!("exec cat {}\n", json.display())).unwrap();
+        format!(
+            "[remote.{name}]\nssh = \"/bin/sh {} {name}\"\n",
+            script.display()
+        )
     }
 
     /// Writes `text` to `path` with a modification time `secs` ahead, so
