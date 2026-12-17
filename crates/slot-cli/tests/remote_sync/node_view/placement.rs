@@ -127,6 +127,7 @@ fn route(p: &Pair, tree: &Path) -> Vec<(String, String)> {
         .arg(tree)
         .env("SLOT_CLUSTER_FILE", &p.cluster)
         .env("SLOT_SOCKET", p.hd.join("sock"))
+        .env("SLOT_HTTP", &p.hub.http)
         .env_remove("SLOT_NODE")
         .env_remove("SLOT_PLACED")
         .output()

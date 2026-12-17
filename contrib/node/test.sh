@@ -5001,6 +5001,99 @@ run "$RU" check
 ! grep -q '^drift: bench' "$W/out" && ok "after that apply: no bench drift" || bad "unbench after apply: $(grep bench "$W/out")"
 conf
 
+# 6zj. An apply whose restart of slot-node waits leaves the daemon on the slot it started with.
+# On 2026-12-17 the apply of 0.60.0 to a node queued the restart (jobs ran), said so on standard
+# error only and exited 0; the daemon ran 0.56.1 until an apply with --drain, and nothing showed
+# it. Now the line before apply's count names the slot the daemon runs, the slot installed and
+# what the restart waits for, while the two differ. `apply --wait` ends only once the daemon runs
+# the installed slot: it waits for a drain of slot-node (its bound and WAIT_GRACE at most) and
+# exits 1 when the daemon then runs another slot; a restart that waits for jobs without a drain is
+# not waited for (exit 1 at once). NODE_TEST=1: a pause moves the clock (file now) on; the file
+# drain-ends is the time the draining daemon exits and systemd starts the unit again, and the
+# bound's timer runs at its time.
+conf
+RW=$W/rwait
+mkdir -p "$RW"
+wrun() { NODE_TEST=1 NODE_ROOT=$RW sh "$P" apply "$W/node.conf" "$@" >"$W/out" 2>"$W/err"; }
+wcalls() { grep 'systemctl.*slot-node\|systemd-run\|^sleep ' "$RW/.calls" | tr '\n' ','; }
+wver() { cat "$RW/.state/running-version/slot-node.service" 2>/dev/null; }
+wpid() { cat "$RW/.state/mainpid/slot-node.service" 2>/dev/null; }
+wto() { sed -i "s/^SLOT_VERSION=.*/SLOT_VERSION=$1/" "$W/node.conf"; }
+wrun
+echo 0 >"$RW/.state/jobs"
+echo 1700000000 >"$RW/.state/now"
+: >"$RW/.calls"
+wrun --wait
+st=$?
+[ $st -eq 0 ] && [ "$(wver)" = 'slot 0.36.0' ] && [ "$(tail -n 2 "$W/out" | head -n 1)" = 'running: slot-node: the daemon runs slot 0.36.0, as installed' ] && ! grep -q '^pending: slot-node' "$W/out" && [ -z "$(wcalls)" ] && ok "apply --wait on a node whose daemon runs the installed slot: a running line before the count, exit 0, no pause" || bad "wait, nothing to do: exit $st $(wcalls) $(cat "$W/out" "$W/err")"
+wrun
+! grep -q 'slot-node: the daemon' "$W/out" && ok "apply without --wait says nothing of a daemon that runs the installed slot" || bad "apply, nothing to do: $(cat "$W/out")"
+# The case of 2026-12-17: a new release while jobs run.
+wto 0.37.0
+echo 3 >"$RW/.state/jobs"
+: >"$RW/.calls"
+wrun
+st=$?
+pend='pending: slot-node: the daemon runs slot 0.36.0, slot 0.37.0 is installed: it restarts when no job runs (3 now), or after its jobs with apply --drain'
+[ $st -eq 0 ] && grep -q '^changed: slot: slot 0.37.0 installed at /srv/slot/bin/slot' "$W/out" && [ "$(tail -n 2 "$W/out" | head -n 1)" = "$pend" ] && [ "$(wver)" = 'slot 0.36.0' ] && [ -z "$(wcalls)" ] && ok "a new release while 3 jobs run: the restart waits, and the line before the count names the slot the daemon runs, the slot installed and what the restart waits for, on standard output" || bad "pending restart: exit $st $(wcalls) $(cat "$W/out" "$W/err")"
+wrun
+[ $? -eq 0 ] && [ "$(tail -n 2 "$W/out" | head -n 1)" = "$pend" ] && ok "the next apply says it again: the daemon still runs slot 0.36.0" || bad "second apply: $(cat "$W/out")"
+: >"$RW/.calls"
+wrun --wait
+st=$?
+[ $st -eq 1 ] && grep -qx 'failed: slot-node: the daemon runs slot 0.36.0, slot 0.37.0 is installed: it restarts when no job runs (3 now), or after its jobs with apply --drain; --wait waits only for a drain' "$W/err" && ! grep -q '^pending: slot-node' "$W/out" && [ -z "$(wcalls)" ] && [ "$(wver)" = 'slot 0.36.0' ] && ok "apply --wait while jobs run and nothing drains: a failed line at once, exit 1; nothing paused, signalled or restarted" || bad "wait without a drain: exit $st $(wcalls) $(cat "$W/out" "$W/err")"
+wrun --drain
+st=$?
+[ $st -eq 0 ] && grep -qx 'draining: slot-node: 3 job(s), restart by 2023-11-14T22:43:20Z' "$W/out" && [ "$(tail -n 2 "$W/out" | head -n 1)" = 'pending: slot-node: the daemon runs slot 0.36.0, slot 0.37.0 is installed: it drains, restart by 2023-11-14T22:43:20Z' ] && ok "apply --drain without --wait: the line names the drain and the time of its bound" || bad "drain without wait: exit $st $(cat "$W/out" "$W/err")"
+# --wait alone during that drain; the daemon exits after 35 s and systemd starts the unit again.
+echo 1700000035 >"$RW/.state/drain-ends"
+p0=$(wpid)
+: >"$RW/.calls"
+wrun --wait
+st=$?
+[ $st -eq 0 ] && grep -qx 'waiting: slot-node: for the end of its drain, by 2023-11-14T22:43:20Z and 120 s more at most' "$W/out" && [ "$(tail -n 2 "$W/out" | head -n 1)" = 'running: slot-node: the daemon runs slot 0.37.0, as installed (after 40 s)' ] && [ "$(wver)" = 'slot 0.37.0' ] && [ "$(wpid)" != "$p0" ] && [ "$(grep -c '^sleep 10$' "$RW/.calls")" -eq 4 ] && [ ! -e "$RW/run/slot-node/drain" ] && ! grep -q 'systemctl restart slot-node\|systemctl kill' "$RW/.calls" && ok "apply --wait during a drain an earlier apply started: it waits in steps of 10 s until systemd started the daemon again, which runs the installed slot; exit 0, no signal and no restart of its own" || bad "wait for a drain: exit $st $(wcalls) '$p0' '$(wpid)' $(cat "$W/out" "$W/err")"
+# A drain that does not end before its bound: the bound's timer restarts the unit, and the wait
+# sees the daemon of the installed slot.
+wto 0.38.0
+echo 2 >"$RW/.state/jobs"
+: >"$RW/.calls"
+wrun --drain --wait
+st=$?
+[ $st -eq 0 ] && [ "$(tail -n 2 "$W/out" | head -n 1)" = 'running: slot-node: the daemon runs slot 0.38.0, as installed (after 1800 s)' ] && grep -qx 'systemctl restart slot-node.service' "$RW/.calls" && grep -q '^slot-node: the drain reached its bound' "$RW/.state/journal" && [ "$(grep -c '^sleep 10$' "$RW/.calls")" -eq 180 ] && ok "apply --drain --wait with a drain that reaches its bound: the bound restarts the unit, the wait ends with the installed slot, exit 0" || bad "wait for the bound: exit $st $(wcalls) $(cat "$W/out" "$W/err")"
+# The restart at the bound fails: the daemon of slot 0.38.0 runs on, and --wait fails.
+wto 0.39.0
+: >"$RW/.state-start-fails-slot-node.service"
+: >"$RW/.calls"
+wrun --drain --wait
+st=$?
+[ $st -eq 1 ] && grep -qx 'failed: slot-node: after 1800 s the daemon runs slot 0.38.0, slot 0.39.0 is installed: it restarts when no job runs (2 now), or after its jobs with apply --drain' "$W/err" && ! grep -q '^running: slot-node' "$W/out" && [ "$(wver)" = 'slot 0.38.0' ] && ok "apply --drain --wait whose restart at the bound fails: a failed line with the time waited and both slots, exit 1" || bad "wait, restart fails: exit $st $(wcalls) $(cat "$W/out" "$W/err")"
+rm -f "$RW/.state-start-fails-slot-node.service"
+echo 0 >"$RW/.state/jobs"
+: >"$RW/.calls"
+wrun --wait
+st=$?
+[ $st -eq 0 ] && grep -qx 'systemctl restart slot-node.service' "$RW/.calls" && [ "$(tail -n 2 "$W/out" | head -n 1)" = 'running: slot-node: the daemon runs slot 0.39.0, as installed' ] && ! grep -q '^sleep' "$RW/.calls" && ok "no job: apply --wait restarts the unit at once and says the daemon runs the installed slot" || bad "wait, no job: exit $st $(wcalls) $(cat "$W/out" "$W/err")"
+# The option: apply takes --wait with the others in any order; check does not; a bundle carries it.
+NODE_TEST=1 NODE_ROOT=$RW sh "$P" check "$W/node.conf" --wait >"$W/out" 2>"$W/err"
+[ $? -eq 2 ] && grep -q 'provision.sh apply CONF \[--open\] \[--drain\] \[--wait\]' "$W/err" && ok "check --wait is refused, and the usage names --wait" || bad "check --wait: $(cat "$W/out" "$W/err" | head -3)"
+wrun --wait --open --drain
+[ $? -eq 0 ] && ok "apply takes --wait, --open and --drain together, in any order" || bad "apply --wait --open --drain: $(cat "$W/err")"
+wrun
+sh "$P" bundle "$W/node.conf" apply --drain --wait >"$W/bundle-wait.sh"
+grep -qx 'sh "$d/provision.sh" apply "$d/node.conf" --drain --wait' "$W/bundle-wait.sh" && sh -n "$W/bundle-wait.sh" && ok "an apply bundle carries --wait" || bad "bundle --wait: $(tail -4 "$W/bundle-wait.sh" | head -1)"
+sh "$P" bundle "$W/node.conf" check --wait >"$W/out" 2>"$W/err"
+[ $? -eq 2 ] && ok "a check bundle with --wait is refused" || bad "bundle check --wait: $(head -2 "$W/out")"
+sh "$P" bundle "$W/node.conf" apply --wait --wait >"$W/out" 2>"$W/err"
+[ $? -eq 2 ] && ok "a bundle with an option twice is refused" || bad "bundle --wait --wait: $(head -2 "$W/out")"
+pz=$(
+  eval "$(fn a_pause)"
+  T=
+  sleep() { echo "sleep $*"; }
+  a_pause 10
+)
+[ "$pz" = 'sleep 10' ] && ok "without NODE_TEST a pause is sleep" || bad "a_pause: $pz"
+conf
+
 # 7. Nothing private in the repository's node files: no home of a real user, no cloud ids, no
 # addresses but loopback and the metadata service.
 leaks=$(grep -nE '/home/[a-z]|\b(i|vol|subnet|sg|vpc|ami)-0?[0-9a-f]{8,}\b|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,}|\b[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b' \

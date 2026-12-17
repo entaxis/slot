@@ -49,7 +49,10 @@ differ from the workstation's (the node installs go and node at pinned releases)
 version parity report, not an integrity check: it runs as the build user, and a job that runs as
 that user can alter what the node reports. Every download `provision.sh` makes is checked against
 a pinned SHA-256 before anything is unpacked or run, and `provision.sh check` names a running unit
-whose definition or slot binary is not the one on disk. Names, keys and paths come from a config
+whose definition or slot binary is not the one on disk. `provision.sh apply` ends with a line that
+names the slot the daemon runs and the slot installed while its restart still waits for jobs or a
+drain, and `apply --wait` ends only once the daemon runs the installed slot (exit 1 when it does
+not). Names, keys and paths come from a config
 file outside the repository. A node whose jobs are timed, a bench node, is set up by the same
 script with `ROLE=bench` (perf counters, one thread per core, the jobs on CPUs of their own, the
 timers off, one timed job at a time through the device `bench`), and `launch.sh` makes its
@@ -1260,6 +1263,23 @@ polls, the last after 4.0 s (no answer within 4 s); the last answer took 3.6 s, 
 is 4 s`. A last answer close to 4 s points at a slow link rather than a node that is down. A key
 of the file that the shape does not declare is refused, and the daemon then polls no node.
 
+`slot status` names the slot version each daemon runs, under the pool's lines: its own build, as
+the daemon answers it, not the `slot` installed on the node's disk. An upgrade installs the new
+binary first, and the daemon runs the old release until it restarts:
+
+```text
+daemon: slot 0.63.0
+node build-1: daemon slot 0.56.1, Ready, 5 running, 0 queued
+```
+
+A node before its first answer is `node build-1: Joining, no answer yet`; a node that is `Gone`
+shows the version of its last answer. The node's row in `GET /api/nodes` carries the same
+version (`slot_version`), never the version of the `slot` that answered the poll. On a node,
+`provision.sh apply` says when its daemon still runs another slot than the one installed, and
+`apply --wait` waits for the restart: the paragraph "Which slot the daemon runs" in the section
+[What check compares](https://github.com/entaxis/slot/blob/main/contrib/node/README.md#what-check-compares)
+of the README of `contrib/node/`.
+
 ## One registry of build nodes
 
 The host configuration file is the one list of a host's build nodes: the daemon, `slot
@@ -1350,6 +1370,7 @@ so it has none. A node with a hold file beside the cluster file (`node-hold`, or
   SLOT_NODE_END=
   SLOT_PLACED=build-2
   SLOT_PLACED_WHY='holds the newest build of its tree'
+  SLOT_NODE_VERSION=0.63.0
   export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_NODE_END SLOT_PLACED SLOT_PLACED_WHY
   ```
 
@@ -1359,7 +1380,10 @@ so it has none. A node with a hold file beside the cluster file (`node-hold`, or
   not stay set. `SLOT_PLACED` is the node's name when the route placed the job, so its client
   may move it; it is empty when the caller's own `SLOT_NODE` pinned the node. `SLOT_PLACED_WHY`
   is the daemon's reason for the node, shown on the job's row; empty when the file's route or
-  the caller chose it. With no entry
+  the caller chose it. `SLOT_NODE_VERSION` is the slot version the node's daemon runs, its own
+  build as its last answer to this machine's daemon named it (`GET /api/nodes` at `--http` or
+  `SLOT_HTTP`, 2 s at most), not the `slot` installed on the node; it is empty when the daemon
+  does not answer or the node has not answered yet, and it is not exported. With no entry
   for the repository and no `default_node`, or a `default_node` without an entry, it prints
   one line naming the file and exits 3. A wrapper in front of `slot` sources it and names no
   node of its own: `eval "$(slot nodes route)" && exec slot "$@"`.

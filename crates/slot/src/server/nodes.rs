@@ -53,7 +53,9 @@ const DONE_SENT: usize = 30;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Answer {
-    /// The slot version of the step.
+    /// The slot version of the step: the slot installed at the node's
+    /// `slot_path`, not the one its daemon runs (the daemon's own row
+    /// names that).
     pub slot_version: String,
     /// The node daemon's clock, Unix milliseconds.
     pub now_ms: i64,
@@ -454,13 +456,14 @@ impl Remotes {
             }
             Ok(a) => {
                 e.rules = a.rules;
+                // The row's slot version is the daemon's own build. The
+                // answer's `slot_version` is the step's, the slot installed
+                // at `slot_path`: an upgrade replaces it before the daemon
+                // restarts, so it never stands in for the daemon's.
                 let mut row: Node = a
                     .node
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
-                if row.slot_version.is_empty() {
-                    row.slot_version = a.slot_version;
-                }
                 configure(&mut row, &e.conf, cluster);
                 // A daemon that drains says so; any other answer is Ready.
                 if row.state != NodeState::Draining {
@@ -1048,6 +1051,30 @@ mod tests {
             [step("bulk", "high")],
             "a changed rule is sent again"
         );
+    }
+
+    /// The slot version of a node's row is the one its daemon runs, from
+    /// the daemon's own row, never the version of the `state` step: that
+    /// is the slot installed at `slot_path`, which an upgrade replaces
+    /// before the daemon restarts. A daemon that names none runs an
+    /// unknown version.
+    #[test]
+    fn a_nodes_version_is_the_one_its_daemon_runs_not_the_installed_slot() {
+        let r = remotes(FILE);
+        let mut a = answer(vec![], vec![]);
+        a.slot_version = "0.60.0".into();
+        a.node.as_mut().unwrap()["slot_version"] = "0.56.1".into();
+        r.record("build-1", Ok(a), 10, "endpoint");
+        assert_eq!(r.rows()[0].slot_version, "0.56.1");
+        let mut a = answer(vec![], vec![]);
+        a.slot_version = "0.60.0".into();
+        a.node
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+            .unwrap()
+            .remove("slot_version");
+        r.record("build-1", Ok(a), 20, "endpoint");
+        assert_eq!(r.rows()[0].slot_version, "", "not the installed slot");
     }
 
     /// A node whose daemon drains is listed as draining, not Ready, and

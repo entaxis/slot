@@ -156,6 +156,94 @@ fn an_endpoint_shows_a_nodes_counts_and_the_output_of_its_job() {
     assert!(get(&hub.http, "/api/jobs/1/output?node=node-b").is_none());
 }
 
+/// `slot status` and `slot nodes route` name the slot version a node's
+/// daemon runs: its own build, from the row it answers, never the version
+/// of the slot the `state` step ran, the binary installed at `slot_path`.
+/// On 2026-12-17 an upgrade replaced that binary and queued the daemon's
+/// restart; the daemon ran the old release and no view said so. Here the
+/// step's own version is rewritten to `0.0.0-installed`, as on such a node.
+#[test]
+fn status_and_route_name_the_slot_version_a_nodes_daemon_runs() {
+    let t = tempfile::tempdir().unwrap();
+    let (nd, hd) = (t.path().join("node"), t.path().join("hub"));
+    std::fs::create_dir_all(&nd).unwrap();
+    std::fs::create_dir_all(&hd).unwrap();
+    let node = serve(&nd, "off");
+    let ssh = t.path().join("ssh");
+    script(
+        &ssh,
+        &format!(
+            "shift\nSSH_ORIGINAL_COMMAND=\"$*\" {SLOT} shell --socket {sock} --state-dir {state} --http {http} \
+             | sed 's/\"slot_version\":\"[^\"]*\"/\"slot_version\":\"0.0.0-installed\"/'",
+            sock = nd.join("sock").display(),
+            state = nd.join("state").display(),
+            http = node.http,
+        ),
+    );
+    let cluster = t.path().join("cluster.toml");
+    std::fs::write(
+        &cluster,
+        format!(
+            "default_node = \"node-a\"\n\n[remote.node-a]\nssh = \"{} node-a\"\nslot_path = \"{SLOT}\"\n\
+             deadline = \"2030-01-01T00:00:00Z\"\n",
+            ssh.display()
+        ),
+    )
+    .unwrap();
+    let hub = serve(&hd, cluster.to_str().unwrap());
+    let ready = || {
+        get(&hub.http, "/api/nodes").is_some_and(|b| {
+            serde_json::from_str::<Vec<serde_json::Value>>(&b).is_ok_and(|rows| {
+                rows.iter()
+                    .any(|r| r["node_id"] == "node-a" && r["state"] == "Ready")
+            })
+        })
+    };
+    assert!(until(ready), "the node did not answer a poll");
+    let version = Command::new(SLOT).arg("--version").output().unwrap();
+    let version = String::from_utf8_lossy(&version.stdout);
+    let version = version.trim().strip_prefix("slot ").unwrap();
+
+    let status = Command::new(SLOT)
+        .args(["status", "--http", &hub.http])
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status.contains(&format!("\ndaemon: slot {version}\n")),
+        "this machine's daemon: {status}"
+    );
+    assert!(
+        status.contains(&format!(
+            "\nnode node-a: daemon slot {version}, Ready, 0 running, 0 queued\n"
+        )),
+        "the node's daemon: {status}"
+    );
+    assert!(!status.contains("0.0.0-installed"), "{status}");
+
+    let route = Command::new(SLOT)
+        .args(["nodes", "route"])
+        .arg(t.path())
+        .env("SLOT_CLUSTER_FILE", &cluster)
+        .env("SLOT_SOCKET", hd.join("sock"))
+        .env("SLOT_HTTP", &hub.http)
+        .env_remove("SLOT_NODE")
+        .env_remove("SLOT_PLACED")
+        .output()
+        .unwrap();
+    assert!(route.status.success(), "{route:?}");
+    let route = String::from_utf8_lossy(&route.stdout);
+    assert!(route.contains("SLOT_NODE=node-a\n"), "{route}");
+    assert!(
+        route
+            .lines()
+            .any(|l| l == format!("SLOT_NODE_VERSION={version}")),
+        "{route}"
+    );
+    assert!(!route.contains("0.0.0-installed"), "{route}");
+}
+
 /// A client of the node's daemon in `cwd`, as a direct `SLOT_HOST`
 /// client's job runs there: writes its shell's pid to `pid` and sleeps.
 fn node_job(nd: &Path, cwd: &Path, session: &str) -> Child {

@@ -21,6 +21,33 @@ use crate::types::{Checkout, HeadroomBase, Job, JobState, Priority, State};
 fn request(addr: &str, method: &str, path: &str, body: Option<&str>) -> Result<String> {
     let mut s = TcpStream::connect(addr).with_context(|| format!("connect {addr}"))?;
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
+    exchange(&mut s, addr, method, path, body)
+}
+
+/// [`request`] that waits at most `limit` to connect and for each read and
+/// write: for a caller that goes on without the answer.
+fn request_within(addr: &str, path: &str, limit: Duration) -> Result<String> {
+    use std::net::ToSocketAddrs as _;
+    let to = addr
+        .to_socket_addrs()
+        .with_context(|| format!("address {addr}"))?
+        .next()
+        .with_context(|| format!("address {addr}: none"))?;
+    let mut s =
+        TcpStream::connect_timeout(&to, limit).with_context(|| format!("connect {addr}"))?;
+    s.set_read_timeout(Some(limit))?;
+    s.set_write_timeout(Some(limit))?;
+    exchange(&mut s, addr, "GET", path, None)
+}
+
+/// Sends one request on `s` and reads the answer to its end.
+fn exchange(
+    s: &mut TcpStream,
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<String> {
     match body {
         Some(b) => write!(
             s,
@@ -78,6 +105,12 @@ pub fn fetch_usage(addr: &str, since_ms: i64, by: crate::usage::By) -> Result<cr
 /// Reads `GET /api/nodes` from the daemon's web address.
 pub fn fetch_nodes(addr: &str) -> Result<Vec<crate::types::Node>> {
     let body = request(addr, "GET", "/api/nodes", None)?;
+    serde_json::from_str(&body).with_context(|| format!("{addr}: /api/nodes"))
+}
+
+/// [`fetch_nodes`] that gives up after `limit` at each step.
+pub fn fetch_nodes_within(addr: &str, limit: Duration) -> Result<Vec<crate::types::Node>> {
+    let body = request_within(addr, "/api/nodes", limit)?;
     serde_json::from_str(&body).with_context(|| format!("{addr}: /api/nodes"))
 }
 
@@ -870,10 +903,62 @@ fn spill_lines(s: &State) -> String {
     out
 }
 
+/// The slot version each daemon of `rows` (`GET /api/nodes`) runs, one
+/// line each: its own build, as the daemon answers it, not the binary
+/// installed on its disk, which an upgrade replaces before the daemon
+/// restarts. `daemon: slot 0.63.0` for this machine's daemon, and per
+/// remote node `node build-1d: daemon slot 0.63.0, Ready, 3 running, 0
+/// queued` as at its last answer; a node that never answered says so.
+pub fn node_lines(rows: &[crate::types::Node]) -> String {
+    use crate::types::{NodeKind, NodeState};
+    use std::fmt::Write as _;
+    let slot = |v: &str| {
+        if v.is_empty() {
+            "slot of an unknown version".to_string()
+        } else {
+            format!("slot {v}")
+        }
+    };
+    let mut out = String::new();
+    for r in rows {
+        if r.kind == NodeKind::Local {
+            let _ = writeln!(out, "daemon: {}", slot(&r.slot_version));
+            continue;
+        }
+        let id = &r.node_id;
+        let _ = match r.state {
+            NodeState::Joining => writeln!(out, "node {id}: Joining, no answer yet"),
+            NodeState::Gone if r.slot_version.is_empty() => {
+                writeln!(out, "node {id}: Gone, no answer")
+            }
+            NodeState::Gone => writeln!(
+                out,
+                "node {id}: Gone, daemon {} at its last answer",
+                slot(&r.slot_version)
+            ),
+            _ => writeln!(
+                out,
+                "node {id}: daemon {}, {:?}, {} running, {} queued",
+                slot(&r.slot_version),
+                r.state,
+                r.running_jobs,
+                r.queued_jobs
+            ),
+        };
+    }
+    out
+}
+
 /// The pool line, then one line per queued or running job, queued first,
 /// in the order they get slots: by level, then the job's place in its
 /// level, then arrival.
 pub fn render(s: &State) -> String {
+    render_with(s, &[])
+}
+
+/// [`render`] with the version lines of the daemons `nodes`
+/// ([`node_lines`]) under the pool's lines.
+pub fn render_with(s: &State, nodes: &[crate::types::Node]) -> String {
     let mut queued: Vec<&Job> = s
         .active
         .iter()
@@ -933,6 +1018,7 @@ pub fn render(s: &State) -> String {
         out.push_str(&l);
     }
     out.push_str(&spill_lines(s));
+    out.push_str(&node_lines(nodes));
     let w = &s.sccache;
     if w.enabled && (w.servers > 0 || w.refills > 0) {
         out.push_str(&sccache_line(w, s.now_ms));
@@ -1045,6 +1131,57 @@ mod tests {
         ];
         assert_eq!(spill_lines(&s), "spill: 2 jobs to node-1\n");
         assert!(render(&s).contains("spill: 2 jobs to node-1\n"));
+    }
+
+    /// `slot status` names the slot version each daemon runs, as the
+    /// daemon answers it: this machine's, and each node's at its last
+    /// answer. A node with no answer yet, or none any more, says so.
+    #[test]
+    fn status_names_the_slot_version_each_daemon_runs() {
+        use crate::types::{Node, NodeKind, NodeState};
+        let s: State = serde_json::from_value(serde_json::json!({
+            "host": "h", "cores": 1, "tokens": 1, "free": 1, "active": [], "done": [],
+            "now_ms": 1, "toolchains": [],
+        }))
+        .unwrap();
+        let remote = |id: &str, state, v: &str| Node {
+            node_id: id.into(),
+            kind: NodeKind::Remote,
+            state,
+            slot_version: v.into(),
+            running_jobs: 3,
+            ..Node::default()
+        };
+        let rows = [
+            Node {
+                node_id: crate::types::LOCAL_NODE.into(),
+                slot_version: "0.63.0".into(),
+                ..Node::default()
+            },
+            remote("build-1d", NodeState::Ready, "0.56.1"),
+            remote("build-2", NodeState::Draining, ""),
+            remote("build-3", NodeState::Joining, ""),
+            remote("build-4", NodeState::Gone, "0.62.0"),
+            remote("build-5", NodeState::Gone, ""),
+        ];
+        assert_eq!(
+            node_lines(&rows),
+            "daemon: slot 0.63.0\n\
+             node build-1d: daemon slot 0.56.1, Ready, 3 running, 0 queued\n\
+             node build-2: daemon slot of an unknown version, Draining, 3 running, 0 queued\n\
+             node build-3: Joining, no answer yet\n\
+             node build-4: Gone, daemon slot 0.62.0 at its last answer\n\
+             node build-5: Gone, no answer\n"
+        );
+        let out = render_with(&s, &rows[..2]);
+        assert!(
+            out.starts_with(
+                "1 slots, 1 free, 0 running, 0 queued\ndaemon: slot 0.63.0\n\
+                 node build-1d: daemon slot 0.56.1, Ready, 3 running, 0 queued\n"
+            ),
+            "{out}"
+        );
+        assert!(!render(&s).contains("daemon"), "no rows, no lines");
     }
 
     #[test]

@@ -77,7 +77,7 @@ The instance store is empty after every stop and start; the root volume keeps th
 
 A root channel that takes one script, such as SSM Run Command, gets it from
 `provision.sh bundle CONF apply` (or `check`, or `check --canary`): one script with the config
-inside. `bundle CONF apply` takes `--open` and `--drain` as `apply` does.
+inside. `bundle CONF apply` takes `--open`, `--drain` and `--wait` as `apply` does.
 
 `apply --open` also lets `SETUP_KEY` into `authorized_keys`. Removing the setup key does not end
 an ssh connection that is already logged in, and a control connection (`ControlMaster`,
@@ -555,6 +555,33 @@ does, and without `--drain` nothing changes.
 - The marks are files of root in `/run/slot-node` (`drain`: the daemon process, the time of the
   bound, the reason; `sccache-restart`; `docker-restart`). After the restart nothing of the drain is left; a mark
   that outlived its drain is one `drift: drain:` line, and `apply` removes it.
+
+Which slot the daemon runs: a restart that waits leaves the daemon on the slot it started with,
+while the new release is already installed. On 2026-12-17 the apply of 0.60.0 to a node queued
+its restart behind running jobs, said so only on standard error and exited 0; the daemon ran
+0.56.1 until an `apply --drain` hours later. While the slot that `slot-node.service` runs (the
+binary its process executes) differs from the one installed for it (`STORE/bin/slot
+--version`), `apply` prints one line on standard output before its count:
+
+```text
+pending: slot-node: the daemon runs slot 0.56.1, slot 0.60.0 is installed: it restarts when no job runs (5 now), or after its jobs with apply --drain
+pending: slot-node: the daemon runs slot 0.56.1, slot 0.60.0 is installed: it drains, restart by 2026-12-17T15:23:00Z
+```
+
+`apply --wait` (also `bundle CONF apply --drain --wait`) ends only once the daemon runs the
+installed slot. It waits for a drain of `slot-node`, one this run started or an earlier one:
+`waiting: slot-node: for the end of its drain, by <UTC time> and 120 s more at most`, looking
+every 10 s, until another daemon process runs or the bound of the drain and 120 s have passed
+(the bound restarts the unit, whose stop may take systemd's stop timeout). A daemon that then
+runs the installed slot is the line `running: slot-node: the daemon runs slot 0.63.0, as
+installed (after 40 s)` before the count. One that runs another slot is `failed: slot-node:
+after <n> s the daemon runs slot ..., slot ... is installed: ...`, and a unit that is not active
+`failed: slot-node: after <n> s slot-node.service is not active, ...`; both exit 1. A restart that waits
+for jobs without a drain is not waited for: `apply --wait` without `--drain` while jobs run is
+`failed: slot-node: ...; --wait waits only for a drain`, exit 1 at once. With no job the unit
+restarts at once, as `apply` does, and `--wait` reads the slot of the new daemon. The workstation
+shows the version each node's daemon runs in `slot status` (`node build-1: daemon slot 0.56.1,
+Ready, ...`) and `slot nodes route` (`SLOT_NODE_VERSION`).
 
 Core dumps: a bare node has `kernel.core_pattern` as a pipe to `systemd-coredump`, and the kernel
 runs a pipe handler whatever the core limit of the process is. A process killed by SIGABRT was

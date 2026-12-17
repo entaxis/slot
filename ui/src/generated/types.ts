@@ -1210,7 +1210,9 @@ running_jobs: number,
  */
 queued_jobs: number, 
 /**
- * The slot version the node runs.
+ * The slot version the node's daemon runs: its own build, as the
+ * daemon answers it, not the binary installed on its disk; empty when
+ * its answer names none.
  */
 slot_version: string, 
 /**

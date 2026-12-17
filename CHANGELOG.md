@@ -32,6 +32,28 @@
   `took over …` counts them. The reload from 0.63.0 or older to this release still drops them:
   the old process does the handing. A re-exec without a handover (the bounded hold) still drops
   them, with a line naming them.
+- Fixed: a node's `provision.sh apply` that installed a new slot release while jobs ran queued the
+  daemon's restart, said so only on standard error and exited 0, so the old daemon ran on unseen.
+  On 2026-12-17 the apply of 0.60.0 to a node left its daemon on 0.56.1 until an `apply --drain`
+  hours later. While the slot `slot-node.service` runs differs from the one installed for it,
+  `apply` now prints one line on standard output before its count: `pending: slot-node: the
+  daemon runs slot 0.56.1, slot 0.60.0 is installed: it restarts when no job runs (5 now), or
+  after its jobs with apply --drain` (or `it drains, restart by <UTC time>`).
+- `provision.sh apply --wait` (also in a bundle) ends only once the daemon runs the installed
+  slot. It waits for a drain of `slot-node`, one this run started or an earlier one, looking
+  every 10 s, until another daemon process runs or the drain's bound and 120 s have passed, then
+  prints `running: slot-node: the daemon runs slot 0.63.0, as installed (after 40 s)`. A daemon
+  that still runs another slot, or a restart that waits for jobs without a drain, is a `failed:
+  slot-node: ...` line and exit 1.
+- `slot status` names the slot version each daemon runs, under the pool's lines: `daemon: slot
+  0.63.0` for this machine's daemon and `node build-1: daemon slot 0.56.1, Ready, 5 running, 0
+  queued` per build node, from the daemon's own answer, not the binary on the node's disk.
+  `slot nodes route` prints it as `SLOT_NODE_VERSION` before its `export` line (not exported;
+  empty without an answer), read from the daemon's `GET /api/nodes` (`--http`, `SLOT_HTTP`) in
+  2 s at most.
+- Fixed: a node row whose daemon named no version took the version of the `slot` that answered
+  the poll, the binary installed at `slot_path`. The row's `slot_version` is now only the
+  daemon's own, empty when it names none.
 
 ## 0.63.0 — 2026-12-17
 

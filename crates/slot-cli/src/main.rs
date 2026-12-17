@@ -57,7 +57,10 @@ fn main() -> ExitCode {
             &cli.needs,
         )),
         Cmd::Status(args) => slot::status::fetch(&args.http).map(|s| {
-            print!("{}", slot::status::render(&s));
+            // The versions the daemons run; none from a daemon without
+            // `GET /api/nodes`.
+            let nodes = slot::status::fetch_nodes(&args.http).unwrap_or_default();
+            print!("{}", slot::status::render_with(&s, &nodes));
             0
         }),
         Cmd::Headroom(args) => {
@@ -474,10 +477,23 @@ fn nodes(cmd: &slot::cli::NodesCmd) -> Result<i32> {
                 var("SLOT_NODE").as_deref(),
                 var(hostconfig::PLACED_ENV).as_deref(),
             );
+            // The slot version the node's daemon runs, as the daemon here
+            // last heard it; empty when it does not answer within 2 s.
+            let version = |name: &str| {
+                slot::status::fetch_nodes_within(&a.http, std::time::Duration::from_secs(2))
+                    .ok()
+                    .and_then(|rows| rows.into_iter().find(|r| r.node_id == name))
+                    .map(|r| r.slot_version)
+                    .unwrap_or_default()
+            };
             let routed = read(&path).map_err(|e| format!("{e:#}")).and_then(|text| {
-                hostconfig::route_with(&text, &dir, pin.as_deref(), |ask| {
-                    slot::client::ask_place(&a.socket, ask)
-                })
+                hostconfig::route_with(
+                    &text,
+                    &dir,
+                    pin.as_deref(),
+                    |ask| slot::client::ask_place(&a.socket, ask),
+                    version,
+                )
             });
             match routed {
                 Ok(lines) => {

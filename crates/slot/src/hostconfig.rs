@@ -395,14 +395,27 @@ pub const PLACED_WHY_ENV: &str = "SLOT_PLACED_WHY";
 /// one, so a value of an earlier `eval` is cleared), `SLOT_PLACED` (the
 /// node's name when the route placed the job, empty when the caller pinned
 /// it), `SLOT_PLACED_WHY` (why the daemon placed it there, empty without
-/// one), then an `export` line of all seven. Refused for an ssh line without a
-/// word before the host, or with a word a client could not split again.
+/// one), `SLOT_NODE_VERSION` (empty here; see [`assignments_why`]), then an
+/// `export` line of all but `SLOT_NODE_VERSION`. Refused for an ssh line
+/// without a word before the host, or with a word a client could not split
+/// again.
 pub fn assignments(node: &RemoteNode, placed: bool) -> Result<String, String> {
-    assignments_why(node, placed, "")
+    assignments_why(node, placed, "", "")
 }
 
-/// [`assignments`] with `why` as `SLOT_PLACED_WHY`.
-pub fn assignments_why(node: &RemoteNode, placed: bool, why: &str) -> Result<String, String> {
+/// Set by `slot nodes route`: the slot version the node's daemon runs, its
+/// own build as it answered this machine's daemon; empty without an answer.
+/// Not exported: it says what the node runs and is no setting of a job.
+pub const NODE_VERSION_ENV: &str = "SLOT_NODE_VERSION";
+
+/// [`assignments`] with `why` as `SLOT_PLACED_WHY` and `version` as
+/// [`NODE_VERSION_ENV`].
+pub fn assignments_why(
+    node: &RemoteNode,
+    placed: bool,
+    why: &str,
+    version: &str,
+) -> Result<String, String> {
     use std::fmt::Write as _;
     let name = &node.name;
     let (host, ssh) = node
@@ -439,6 +452,12 @@ pub fn assignments_why(node: &RemoteNode, placed: bool, why: &str) -> Result<Str
         sh_quote(why)
     };
     let _ = writeln!(out, "{PLACED_WHY_ENV}={why}");
+    let version = if version.is_empty() {
+        String::new()
+    } else {
+        sh_quote(version)
+    };
+    let _ = writeln!(out, "{NODE_VERSION_ENV}={version}");
     out += "export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_NODE_END SLOT_PLACED SLOT_PLACED_WHY\n";
     Ok(out)
 }
@@ -447,7 +466,7 @@ pub fn assignments_why(node: &RemoteNode, placed: bool, why: &str) -> Result<Str
 /// a job in `dir` goes to. The repository is the one `slot status` names:
 /// the directory of the checkout's common git directory.
 pub fn route_in(text: &str, dir: &Path) -> Result<String, String> {
-    route_with(text, dir, None, |_| None)
+    route_with(text, dir, None, |_| None, |_| String::new())
 }
 
 /// `slot nodes route`: the assignments of the node a job in `dir` goes to.
@@ -455,12 +474,14 @@ pub fn route_in(text: &str, dir: &Path) -> Result<String, String> {
 /// it is, and the job is not marked placed: it never moves. Else the node
 /// `place` names for the job's repository and tree (the daemon's
 /// placement, by the nodes' last answers and records), with its reason,
-/// when the file has it; else the file's route.
+/// when the file has it; else the file's route. `version` names the slot
+/// version the chosen node's daemon runs ([`NODE_VERSION_ENV`]).
 pub fn route_with(
     text: &str,
     dir: &Path,
     pin: Option<&str>,
     place: impl FnOnce(crate::proto::PlaceAsk) -> Option<crate::proto::Placed>,
+    version: impl FnOnce(&str) -> String,
 ) -> Result<String, String> {
     let reg = parse_registry(text)?;
     if let Some(name) = pin {
@@ -469,7 +490,7 @@ pub fn route_with(
             .iter()
             .find(|n| n.name == name)
             .ok_or_else(|| format!("SLOT_NODE `{name}` has no [remote.{name}] entry"))?;
-        return assignments(node, false);
+        return assignments_why(node, false, "", &version(&node.name));
     }
     let (repo, checkout) = crate::client::git_tree(dir);
     let ask = crate::proto::PlaceAsk {
@@ -480,10 +501,11 @@ pub fn route_with(
     };
     let placed =
         place(ask).and_then(|p| Some((reg.nodes.iter().find(|n| n.name == p.node)?, p.why)));
-    match placed {
-        Some((node, why)) => assignments_why(node, true, &why),
-        None => route(&reg, repo.as_deref()).and_then(|n| assignments(n, true)),
-    }
+    let (node, why) = match placed {
+        Some((node, why)) => (node, why),
+        None => (route(&reg, repo.as_deref())?, String::new()),
+    };
+    assignments_why(node, true, &why, &version(&node.name))
 }
 
 /// The node a caller pinned: its `SLOT_NODE` when that is not the node an
@@ -828,13 +850,13 @@ repositories = ["repo-b", "repo-c"]
         assert_eq!(
             assignments(route(&reg, Some("repo-b")).unwrap(), true).unwrap(),
             "SLOT_NODE=build-2\nSLOT_HOST=build-2.example\nSLOT_SSH=ssh\nSLOT_REMOTE=/opt/slot/bin/slot\n\
-             SLOT_NODE_END=1893499200\nSLOT_PLACED=build-2\nSLOT_PLACED_WHY=\n\
+             SLOT_NODE_END=1893499200\nSLOT_PLACED=build-2\nSLOT_PLACED_WHY=\nSLOT_NODE_VERSION=\n\
              export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_NODE_END SLOT_PLACED SLOT_PLACED_WHY\n"
         );
         assert_eq!(
             assignments(route(&reg, Some("repo-a")).unwrap(), false).unwrap(),
             "SLOT_NODE=build-1\nSLOT_HOST=build-1.example\nSLOT_SSH='ssh -o BatchMode=yes'\nSLOT_REMOTE=slot\n\
-             SLOT_NODE_END=\nSLOT_PLACED=\nSLOT_PLACED_WHY=\n\
+             SLOT_NODE_END=\nSLOT_PLACED=\nSLOT_PLACED_WHY=\nSLOT_NODE_VERSION=\n\
              export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_NODE_END SLOT_PLACED SLOT_PLACED_WHY\n",
             "a pinned node is not marked placed, and an earlier mark is cleared"
         );
@@ -897,11 +919,23 @@ repositories = ["repo-b", "repo-c"]
             why: "holds the newest build of its tree".into(),
             ..Default::default()
         };
-        let placed = route_with(ROUTED, dir, None, |ask| {
-            assert_eq!(ask.repo, None, "not a checkout");
-            assert_eq!(ask.cwd, dir.to_string_lossy(), "its tree is the directory");
-            Some(to("build-2"))
-        })
+        // The version of each node's daemon, as the daemon here last heard
+        // it; build-1 has not answered.
+        let runs = |name: &str| match name {
+            "build-2" => "0.63.0+g31e76f1".to_string(),
+            _ => String::new(),
+        };
+        let placed = route_with(
+            ROUTED,
+            dir,
+            None,
+            |ask| {
+                assert_eq!(ask.repo, None, "not a checkout");
+                assert_eq!(ask.cwd, dir.to_string_lossy(), "its tree is the directory");
+                Some(to("build-2"))
+            },
+            runs,
+        )
         .unwrap();
         assert!(placed.starts_with("SLOT_NODE=build-2\n"), "{placed}");
         assert!(placed.contains("\nSLOT_PLACED=build-2\n"), "{placed}");
@@ -909,17 +943,37 @@ repositories = ["repo-b", "repo-c"]
             placed.contains("\nSLOT_PLACED_WHY='holds the newest build of its tree'\n"),
             "{placed}"
         );
-        let unknown = route_with(ROUTED, dir, None, |_| Some(to("build-9"))).unwrap();
+        assert!(
+            placed.contains("\nSLOT_NODE_VERSION=0.63.0+g31e76f1\nexport "),
+            "the version of the node's daemon, before the export line: {placed}"
+        );
+        assert!(
+            !placed.contains(" SLOT_NODE_VERSION"),
+            "not exported: {placed}"
+        );
+        let unknown = route_with(ROUTED, dir, None, |_| Some(to("build-9")), runs).unwrap();
         assert!(unknown.starts_with("SLOT_NODE=build-1\n"), "{unknown}");
         assert!(unknown.contains("\nSLOT_PLACED=build-1\n"), "{unknown}");
         assert!(unknown.contains("\nSLOT_PLACED_WHY=\n"), "{unknown}");
-        let pinned = route_with(ROUTED, dir, Some("build-2"), |_| {
-            panic!("a pinned job is not placed")
-        })
+        assert!(
+            unknown.contains("\nSLOT_NODE_VERSION=\n"),
+            "a node with no answer: empty, so an earlier value is cleared: {unknown}"
+        );
+        let pinned = route_with(
+            ROUTED,
+            dir,
+            Some("build-2"),
+            |_| panic!("a pinned job is not placed"),
+            runs,
+        )
         .unwrap();
         assert!(pinned.starts_with("SLOT_NODE=build-2\n"), "{pinned}");
         assert!(pinned.contains("\nSLOT_PLACED=\n"), "{pinned}");
-        assert!(route_with(ROUTED, dir, Some("build-9"), |_| None).is_err());
+        assert!(
+            pinned.contains("\nSLOT_NODE_VERSION=0.63.0+g31e76f1\n"),
+            "{pinned}"
+        );
+        assert!(route_with(ROUTED, dir, Some("build-9"), |_| None, runs).is_err());
 
         assert_eq!(pinned_node(Some("build-2"), None), Some("build-2".into()));
         assert_eq!(

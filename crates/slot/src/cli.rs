@@ -152,7 +152,9 @@ pub enum Cmd {
     CargoGit(CargoGitArgs),
     /// Run a build command; use this when the command's name is also a slot subcommand.
     Run(RunArgs),
-    /// Show the pool and every queued and running job.
+    /// Show the pool, the slot version each daemon runs (this machine's and
+    /// each build node's, its own build as it answers it) and every queued
+    /// and running job.
     Status(StatusArgs),
     /// Show or set the headroom: the share of the CPU kept free for you.
     Headroom(HeadroomArgs),
@@ -1023,10 +1025,14 @@ pub enum NodesCmd {
     /// Print the node a job in DIR goes to, as shell assignments of
     /// `SLOT_NODE` (the entry's name), `SLOT_HOST`, `SLOT_SSH`,
     /// `SLOT_REMOTE`, `SLOT_NODE_END` (the node's deadline, Unix seconds;
-    /// empty without one, so an earlier value is cleared) and
-    /// `SLOT_PLACED` (the node's name when the route placed the job, empty
-    /// for a pinned node) and an `export` line of all six, for
-    /// `eval "$(slot nodes route)"`.
+    /// empty without one, so an earlier value is cleared), `SLOT_PLACED`
+    /// (the node's name when the route placed the job, empty for a pinned
+    /// node), `SLOT_PLACED_WHY` (why the daemon placed it there) and an
+    /// `export` line of these seven, for `eval "$(slot nodes route)"`.
+    /// Before the `export` line, `SLOT_NODE_VERSION` names the slot version
+    /// the node's daemon runs, its own build as it answered the daemon here
+    /// at its last poll (`--http`, 2 s at most), not the binary installed on
+    /// the node; it is empty without an answer and is not exported.
     ///
     /// The nodes of a repository are the entries whose `repositories` list
     /// it (the name `slot status` shows), else `default_node`. The daemon
@@ -1095,6 +1101,9 @@ pub struct NodeRouteArgs {
     /// The daemon's socket, asked where the job goes.
     #[arg(long, env = "SLOT_SOCKET", default_value_os_t = paths::default_socket())]
     pub socket: PathBuf,
+    /// The daemon's web address, asked which slot version the node runs.
+    #[arg(long, env = "SLOT_HTTP", default_value = "127.0.0.1:7411")]
+    pub http: String,
 }
 
 /// `slot nodes add` arguments.

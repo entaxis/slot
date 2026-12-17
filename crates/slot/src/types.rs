@@ -471,7 +471,9 @@ pub struct Node {
     pub running_jobs: u32,
     /// Queued jobs.
     pub queued_jobs: u32,
-    /// The slot version the node runs.
+    /// The slot version the node's daemon runs: its own build, as the
+    /// daemon answers it, not the binary installed on its disk; empty when
+    /// its answer names none.
     pub slot_version: String,
     /// CPUs the pool's jobs and the compile cache used over the last 10 s,
     /// in thousandths of a CPU.

@@ -7,16 +7,18 @@
 #                                     then `<n> drift`; exit 0 with 0 drift, 1 otherwise.
 #                                     --canary also tries the node: a container against its
 #                                     role, an aborted process, the load, a musl-gcc compile
-#   provision.sh apply CONF [--open] [--drain]
+#   provision.sh apply CONF [--open] [--drain] [--wait]
 #                                     change every part that drifts, print `changed: ...` per
 #                                     change; --open also lets SETUP_KEY in (a setup login);
 #                                     --drain starts a restart of slot-node that waits for its
 #                                     jobs: the daemon takes no new job, ends when its jobs have
 #                                     ended and starts again, DRAIN_MAX at most; no job is
-#                                     signalled before that bound
+#                                     signalled before that bound; --wait ends only when the
+#                                     daemon runs the installed slot: it waits for a drain (its
+#                                     bound and 2 minutes at most), else exit 1
 #   provision.sh storage CONF         the boot step of slot-storage.service: instance store
 #                                     array, its mount, the job tmp filesystem and the binds
-#   provision.sh bundle CONF MODE [--open] [--drain] [--canary]
+#   provision.sh bundle CONF MODE [--open] [--drain] [--wait] [--canary]
 #                                     print one self-contained script (this script, conf.sh,
 #                                     toolchains.sh and CONF) that runs MODE with the options
 #                                     MODE takes, for a root channel that takes one script,
@@ -52,19 +54,21 @@ cf=${2:-}
 open=
 canary=
 drain=
+waitr=
 usage() {
-  sed -n '2,30p' "$here/provision.sh" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,32p' "$here/provision.sh" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 # An option a mode does not know is refused: a misspelled --canary would be a check without it.
-# apply takes its two options in either order.
+# apply takes its three options in any order.
 if [ "$mode" != bundle ]; then
-  [ $# -le 4 ] || usage
-  for opt in "${3:-}" "${4:-}"; do
+  [ $# -le 5 ] || usage
+  for opt in "${3:-}" "${4:-}" "${5:-}"; do
     case $mode:$opt in
       *:) ;;
       apply:--open) open=1 ;;
       apply:--drain) drain=1 ;;
+      apply:--wait) waitr=1 ;;
       check:--canary) canary=1 ;;
       *) usage ;;
     esac
@@ -303,6 +307,11 @@ METRICS_URL=http://127.0.0.1:7411/metrics
 # after a boot, and the name of the transient timer that is its bound.
 DRAIN_DIR=/run/slot-node
 DRAIN_UNIT=slot-node-drain
+# apply --wait: how long it still waits for the daemon once the bound of a drain has passed (the
+# bound restarts the unit, and a stop waits up to systemd's stop timeout, 90 s by default), and
+# the seconds between two looks.
+WAIT_GRACE=120
+WAIT_STEP=10
 # The config file of the node's dockerd (DOCKER_CONTAINERD_STORE).
 DOCKER_JSON=/etc/docker/daemon.json
 # The packages of the tools that EXTRA_TOOLS names (EXTRA_TOOL_PACKAGES).
@@ -365,13 +374,19 @@ if [ "$mode" = bundle ]; then
   go_root_pins || exit 2
   extra_tools_conf || exit 2
   m=${3:-}
-  o=${4:-}
-  [ $# -le 5 ] || usage
-  case $m:$o:${5:-} in
-    check:: | check:--canary: | apply:: | apply:--open: | apply:--drain: | apply:--open:--drain | apply:--drain:--open) ;;
-    *) usage ;;
-  esac
-  o=$o${5:+ $5}
+  [ $# -le 6 ] || usage
+  case $m in check | apply) ;; *) usage ;; esac
+  # The options MODE takes, each once, in the order given.
+  o=
+  for opt in "${4:-}" "${5:-}" "${6:-}"; do
+    [ -n "$opt" ] || continue
+    case $m:$opt in
+      apply:--open | apply:--drain | apply:--wait | check:--canary) ;;
+      *) usage ;;
+    esac
+    case " $o " in *" $opt "*) usage ;; esac
+    o=${o:+$o }$opt
+  done
   b=$(mktemp -d "${TMPDIR:-/tmp}/slot-node-bundle.XXXXXX") || exit 1
   cp "$here/provision.sh" "$here/conf.sh" "$here/toolchains.sh" "$b/" && cp "$cf" "$b/node.conf" || exit 1
   blob=$(cd "$b" && tar -czf - provision.sh conf.sh toolchains.sh node.conf | base64 -w0)
@@ -591,6 +606,8 @@ q_running_version() {
     [ -n "$qm" ] && [ "$qm" != 0 ] && as_user "/proc/$qm/exe" --version 2>/dev/null </dev/null | head -n 1
   fi
 }
+# The version line of the slot a start of slot-node.service runs: the file of its ExecStart.
+q_installed_version() { as_user "$R$STORE/bin/slot" --version 2>/dev/null </dev/null | head -n 1; }
 # Which build of slot the file $1 is, as the target of its release archive (SLOT_TARGET): both
 # builds answer the same `--version`. The build against glibc names a program interpreter (the
 # loader); the static musl build has program headers and none. Read with readelf (binutils, which
@@ -991,6 +1008,27 @@ a_drain_disarm() {
     systemctl stop "$DRAIN_UNIT.timer" 2>/dev/null
     return 0
   fi
+}
+# Pauses $1 seconds (apply --wait). NODE_TEST=1: no pause; the clock (file now) moves $1 s on, and
+# what systemd does meanwhile happens: at the time in the file drain-ends the daemon that drains
+# has exited and the unit starts again (a_start, with the step before the start), and once the
+# bound of a drain has come its timer runs drain_bound. Their lines go to the file journal.
+a_pause() {
+  if [ -z "$T" ]; then
+    sleep "$1"
+    return 0
+  fi
+  calls "sleep $1"
+  ap_t=$(($(q_now) + $1))
+  mkdir -p "$S" && echo "$ap_t" >"$S/now"
+  if [ -f "$S/drain-ends" ] && [ "$ap_t" -ge "$(cat "$S/drain-ends")" ]; then
+    rm -f "$S/drain-ends" "$S/active/slot-node.service"
+    a_start slot-node.service
+  elif [ -e "$S/drain-timer" ]; then
+    drain_read
+    [ "$ap_t" -lt "$dr_until" ] || drain_bound >>"$S/journal"
+  fi
+  return 0
 }
 # The ssh logins of this boot with the key of fingerprint $1 that still run, one line each:
 # `session <id> <leader pid>` or, without a logind session, `pid <pid>`.
@@ -4197,6 +4235,77 @@ p_services() {
   return 0
 }
 
+# The slot the daemon of slot-node.service runs against the slot installed for it
+# (q_installed_version), after p_services. A restart that waits, for the jobs of the pool or for
+# the end of a drain, leaves the daemon on the slot it started with: slot_note, printed on
+# standard output before apply's count, names both and what the restart waits for. On 2026-12-17
+# the apply of 0.60.0 to a node queued its restart and said so on standard error only; the daemon
+# ran 0.56.1 until a later apply with --drain.
+#
+# --wait (waitr) waits for a drain of slot-node, the one started now or an earlier one, until
+# another daemon process runs or the bound and WAIT_GRACE have passed, looking every WAIT_STEP s.
+# Then a daemon that runs the installed slot is a `running:` line, and one that runs another slot
+# is a failed line (exit 1). A restart that waits for jobs without a drain is not waited for: with
+# --wait it is a failed line at once.
+slot_note=
+p_slot_running() {
+  [ "$mode" = apply ] || return 0
+  sr_i=$(q_installed_version)
+  sr_t0=$(q_now)
+  sr_w=
+  sr_j=
+  drain_read
+  if [ -n "$waitr" ] && [ -n "$draining" ]; then
+    sr_end=$((dr_until + WAIT_GRACE))
+    echo "waiting: slot-node: for the end of its drain, by $(utc_of "$dr_until") and $WAIT_GRACE s more at most"
+    while :; do
+      drain_read
+      [ -n "$draining" ] || [ -z "$(q_main_id slot-node.service)" ] || break
+      [ "$(q_now)" -lt "$sr_end" ] || break
+      a_pause "$WAIT_STEP"
+    done
+    sr_w=$(($(q_now) - sr_t0))
+  fi
+  sr_r=
+  q_active slot-node.service && sr_r=$(q_running_version slot-node.service)
+  if [ -n "$sr_r" ] && [ "$sr_r" = "$sr_i" ]; then
+    [ -z "$waitr" ] || slot_note="running: slot-node: the daemon runs $sr_r, as installed${sr_w:+ (after $sr_w s)}"
+    return 0
+  fi
+  # No version of the running daemon: a unit that is not active (p_services named why), or a
+  # binary that does not answer. Only --wait has a line for it.
+  if [ -z "$sr_r" ]; then
+    [ -z "$waitr" ] && return 0
+    if q_active slot-node.service; then
+      failed slot-node "${sr_w:+after $sr_w s }the running daemon gives no version, ${sr_i:-no slot} is installed"
+    else
+      failed slot-node "${sr_w:+after $sr_w s }slot-node.service is not active, ${sr_i:-no slot} is installed"
+    fi
+    return 0
+  fi
+  drain_read
+  if [ -n "$draining" ]; then
+    sr_how="it drains, restart by $(utc_of "$dr_until")"
+  else
+    sr_j=$(q_jobs)
+    if [ "${sr_j:-1}" != 0 ]; then
+      sr_how="it restarts when no job runs (${sr_j:-?} now), or after its jobs with apply --drain"
+    else
+      sr_how="it was not restarted"
+    fi
+  fi
+  sr_what="the daemon runs $sr_r, ${sr_i:-no slot} is installed: $sr_how"
+  if [ -z "$waitr" ]; then
+    slot_note="pending: slot-node: $sr_what"
+  elif [ -n "$sr_w" ]; then
+    failed slot-node "after $sr_w s $sr_what"
+  elif [ -n "$sr_j" ] && [ "$sr_j" = 0 ]; then
+    failed slot-node "$sr_what"
+  else
+    failed slot-node "$sr_what; --wait waits only for a drain"
+  fi
+}
+
 # The CPU limit of the node's pool. Slots bound how many jobs run, not what they use: on a node
 # of 32 CPUs and 32 slots, 14 jobs ran about 76 threads at a load of 68 to 97, and `slot
 # cpu-limit` said `no CPU limit`. With a limit the daemon holds a queued job while the pool's
@@ -4848,6 +4957,7 @@ case $mode in
     [ -n "$imds_open" ] || p_clang
     [ -n "$imds_open" ] || p_keys
     p_services
+    p_slot_running
     p_bench
     p_unbench
     p_power
@@ -4868,6 +4978,7 @@ case $mode in
       echo "$ndrift drift"
       [ "$ndrift" -eq 0 ] || exit 1
     else
+      [ -z "$slot_note" ] || echo "$slot_note"
       echo "$nchanged changed"
       [ "$nfailed" -eq 0 ] || exit 1
     fi
