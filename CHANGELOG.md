@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.61.0 — 2026-12-17
+
 - A root brings the roots its own `.slot.toml` names, and those bring theirs: a job started in
   one tree with `--root ../adapters`, whose `.slot.toml` names `../systems`, syncs both, and stays
   the job of the tree it was started in (its repository, checkout and project). Before, only the
