@@ -12,6 +12,19 @@
   a node, `slot cancel` has the daemon poll that node too: a job the node no longer has answers
   `slot: job 9979 on build-1d: gone on node; it is off this host's list`, exit 0, and leaves the
   list.
+- Added: `slot history reset --repo <name|path> [--node <node>] [-- <command…>]` drops the peak
+  memory samples memory admission expects a command's peak from, for one command of a
+  repository or every command of it, with the same runs among the toolchain's samples, so the
+  next estimate is the toolchain's until 3 new runs, and estimates that command's queued and
+  running jobs again at once. Before it a command that came to need far less memory kept its old
+  figure (cir's `task gate`: 59.2 GB after a change to 0.48 GB a scan) and, on a node with
+  60 GB available, its jobs waited whenever another job ran, so no new run corrected it. The
+  reset is a line of the daemon's `jobs.jsonl`, replayed at start and after a reload; `slot
+  status` shows it for 24 hours with the client and session that asked. `--node` (default
+  `SLOT_NODE`) goes over the node's ssh line to a new forced-command step, `history-reset`; the
+  daemon serves `POST /api/history-reset`. A memory wait reason now names its source and count
+  (``the job needs about 59.2 GB (p90 of 20 runs of `task gate` in cir) and 4.0 GB stays free``).
+  The node-mode wrapper passes `slot history` to the real slot.
 - Tests: no test of the `b10x-slot` crate executes a script it just wrote while another test's
   fork may still hold it open for writing, which failed the spawn with `Text file busy` (seen
   once in `server::nodes`, a node stub whose poll stayed `Joining`). The stub node and the test

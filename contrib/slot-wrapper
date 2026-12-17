@@ -231,7 +231,7 @@ EOF
 esac
 case $cmd in
   serve | proxy | shell | gate | status | headroom | priority | run-limit | job-parallel | evict-below | \
-  cpu-limit | admission | cancel | sessions | usage | hook | help | state | "") exec "$real" "$@" ;;
+  cpu-limit | admission | cancel | sessions | usage | history | hook | help | state | "") exec "$real" "$@" ;;
 esac
 # The host's rule: nothing under ~/.cache (session scratch, agent temporary files) goes to a node.
 # A script stored there (~/.cache/scratch, ~/.cache/claude-tmp) and run on a tree outside it: the

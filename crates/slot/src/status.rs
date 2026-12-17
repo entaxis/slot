@@ -309,6 +309,30 @@ pub fn evict_below(
     serde_json::from_str(&answer).with_context(|| format!("{addr}: {path}"))
 }
 
+/// `slot history reset` against the daemon at `addr`: the answer as the
+/// daemon sent it, JSON, which a node's `history-reset` step prints.
+pub fn history_reset_raw(addr: &str, req: &crate::history_reset::Request) -> Result<String> {
+    let path = crate::history_reset::PATH;
+    let body = serde_json::to_string(req)?;
+    request(addr, "POST", path, Some(&body)).map_err(|e| {
+        let text = e.to_string();
+        if text.contains(" 404") || text.contains(" 405") {
+            e.context("the daemon is older than this slot and has no history reset")
+        } else {
+            e
+        }
+    })
+}
+
+/// `slot history reset` against the daemon at `addr`.
+pub fn history_reset(
+    addr: &str,
+    req: &crate::history_reset::Request,
+) -> Result<crate::history_reset::Answer> {
+    let answer = history_reset_raw(addr, req)?;
+    serde_json::from_str(&answer).with_context(|| format!("{addr}: {}", crate::history_reset::PATH))
+}
+
 /// Reads the disk floors (`slot min-free-disk`), or first sets or forgets
 /// them.
 pub fn min_free_disk(
@@ -1021,6 +1045,10 @@ pub fn render_with(s: &State, nodes: &[crate::types::Node]) -> String {
     if let Some(l) = lost_line(s) {
         out.push_str(&l);
     }
+    out.push_str(&crate::history_reset::status_lines(
+        &s.history_resets,
+        s.now_ms,
+    ));
     out.push_str(&spill_lines(s));
     out.push_str(&node_lines(nodes));
     let w = &s.sccache;

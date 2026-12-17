@@ -7,6 +7,9 @@
 //! runs), else of the same toolchain (at least 5 runs), else
 //! [`DEFAULT_EXPECTED`]. A job alone in the pool runs whatever the memory
 //! says: waiting would not free any, so the queue cannot stall on memory.
+//! `slot history reset` drops the samples of a command or a repository
+//! ([`History::reset_peaks`], [`crate::history_reset`]) once they no longer
+//! say what it needs.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -49,11 +52,17 @@ type OkRun = (u64, f64);
 /// command's ok runs was served from a cache: it is no best run.
 const CACHE_HIT_FRACTION: f64 = 0.5;
 
+/// A repository and a command of it: what a command's history is kept by.
+type Key = (String, Vec<String>);
+
 /// Peak memory of earlier jobs.
 #[derive(Debug, Default)]
 pub struct History {
-    by_command: HashMap<(String, Vec<String>), VecDeque<u64>>,
-    by_toolchain: HashMap<String, VecDeque<u64>>,
+    by_command: HashMap<Key, VecDeque<u64>>,
+    /// Peaks of the toolchain's runs, each with the command it came from
+    /// (none without a repository), so a reset of that command drops it
+    /// here too.
+    by_toolchain: HashMap<String, VecDeque<(u64, Option<Key>)>>,
     /// Run times of jobs that ended on their own (ok or failed), ms.
     runtime: HashMap<(String, Vec<String>), VecDeque<u64>>,
     /// CPUs those jobs used over their run: CPU seconds over run time
@@ -68,9 +77,71 @@ pub struct History {
 }
 
 fn p90(v: &VecDeque<u64>) -> u64 {
-    let mut s: Vec<u64> = v.iter().copied().collect();
+    p90_of(v.iter().copied().collect())
+}
+
+fn p90_of(mut s: Vec<u64>) -> u64 {
     s.sort_unstable();
     s[(s.len() * 9 / 10).min(s.len() - 1)]
+}
+
+/// Whether the command `key` is one of `repo`'s, `argv` when given.
+fn names(key: &Key, repo: &str, argv: Option<&[String]>) -> bool {
+    key.0 == repo && argv.is_none_or(|a| a == key.1.as_slice())
+}
+
+/// What a reset dropped ([`History::reset_peaks`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Dropped {
+    /// Peak samples of the commands.
+    pub samples: usize,
+    /// Commands that had samples.
+    pub commands: usize,
+    /// The same commands' runs among the samples of their toolchains.
+    pub toolchain_samples: usize,
+}
+
+/// Runs of a command its expected peak needs before it is the command's
+/// own: with fewer it is the toolchain's.
+pub const COMMAND_RUNS: usize = 3;
+
+/// Runs of a toolchain its expected peak needs: with fewer it is
+/// [`DEFAULT_EXPECTED`].
+pub const TOOLCHAIN_RUNS: usize = 5;
+
+/// What an expected peak comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Basis {
+    /// The 90th percentile of this many runs of the same command in its
+    /// repository.
+    Command(usize),
+    /// The 90th percentile of this many runs of the job's toolchain.
+    Toolchain(usize),
+    /// No history: [`DEFAULT_EXPECTED`].
+    #[default]
+    Default,
+}
+
+/// A job's expected peak memory and what it comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Estimate {
+    /// Bytes.
+    pub bytes: u64,
+    /// Where the figure comes from.
+    pub basis: Basis,
+}
+
+impl Estimate {
+    /// The source of the figure in words, for a waiting line: `p90 of 20
+    /// runs of `task gate` in cir`, which names the history `slot history
+    /// reset` drops.
+    pub fn source(&self, repo: &str, argv: &[String], toolchain: &str) -> String {
+        match self.basis {
+            Basis::Command(n) => format!("p90 of {n} runs of `{}` in {repo}", argv.join(" ")),
+            Basis::Toolchain(n) => format!("p90 of {n} runs of toolchain {toolchain}"),
+            Basis::Default => "no runs to go by".into(),
+        }
+    }
 }
 
 impl History {
@@ -128,18 +199,16 @@ impl History {
         if j.peak_rss == 0 || j.started_ms == 0 {
             return;
         }
-        if !j.repo.is_empty() {
-            let c = self
-                .by_command
-                .entry((j.repo.clone(), j.argv.clone()))
-                .or_default();
+        let key = (!j.repo.is_empty()).then(|| (j.repo.clone(), j.argv.clone()));
+        if let Some(k) = &key {
+            let c = self.by_command.entry(k.clone()).or_default();
             c.push_back(j.peak_rss);
             if c.len() > KEEP_PER_COMMAND {
                 c.pop_front();
             }
         }
         let t = self.by_toolchain.entry(j.toolchain.clone()).or_default();
-        t.push_back(j.peak_rss);
+        t.push_back((j.peak_rss, key));
         if t.len() > KEEP_PER_TOOLCHAIN {
             t.pop_front();
         }
@@ -203,17 +272,71 @@ impl History {
 
     /// Expected peak memory of a job, bytes.
     pub fn expected(&self, repo: &str, argv: &[String], toolchain: &str) -> u64 {
+        self.estimate(repo, argv, toolchain).bytes
+    }
+
+    /// Expected peak memory of a job and what it comes from: the 90th
+    /// percentile of the last [`KEEP_PER_COMMAND`] runs of the command in its
+    /// repository with at least [`COMMAND_RUNS`], else of the last
+    /// [`KEEP_PER_TOOLCHAIN`] runs of its toolchain with at least
+    /// [`TOOLCHAIN_RUNS`], else [`DEFAULT_EXPECTED`].
+    pub fn estimate(&self, repo: &str, argv: &[String], toolchain: &str) -> Estimate {
         if let Some(v) = self.by_command.get(&(repo.to_string(), argv.to_vec()))
-            && v.len() >= 3
+            && v.len() >= COMMAND_RUNS
         {
-            return p90(v);
+            return Estimate {
+                bytes: p90(v),
+                basis: Basis::Command(v.len()),
+            };
         }
         if let Some(v) = self.by_toolchain.get(toolchain)
-            && v.len() >= 5
+            && v.len() >= TOOLCHAIN_RUNS
         {
-            return p90(v);
+            return Estimate {
+                bytes: p90_of(v.iter().map(|(peak, _)| *peak).collect()),
+                basis: Basis::Toolchain(v.len()),
+            };
         }
-        DEFAULT_EXPECTED
+        Estimate {
+            bytes: DEFAULT_EXPECTED,
+            basis: Basis::Default,
+        }
+    }
+
+    /// The peak memory samples kept for the commands of `repo`, of command
+    /// `argv` alone when given: what [`History::reset_peaks`] would drop.
+    pub fn peak_samples(&self, repo: &str, argv: Option<&[String]>) -> Dropped {
+        let (samples, commands) = self
+            .by_command
+            .iter()
+            .filter(|(k, v)| names(k, repo, argv) && !v.is_empty())
+            .fold((0, 0), |(s, c), (_, v)| (s + v.len(), c + 1));
+        let toolchain_samples = self
+            .by_toolchain
+            .values()
+            .flatten()
+            .filter(|(_, k)| k.as_ref().is_some_and(|k| names(k, repo, argv)))
+            .count();
+        Dropped {
+            samples,
+            commands,
+            toolchain_samples,
+        }
+    }
+
+    /// Drops the peak memory samples of the commands of `repo`, of command
+    /// `argv` alone when given (`slot history reset`), and the same runs
+    /// from the samples of their toolchains, so they do not hold the
+    /// fallback up: until [`COMMAND_RUNS`] new runs are recorded, such a
+    /// command's expected peak is its toolchain's. The other commands'
+    /// samples, run times, CPUs and compiles stay.
+    pub fn reset_peaks(&mut self, repo: &str, argv: Option<&[String]>) -> Dropped {
+        let dropped = self.peak_samples(repo, argv);
+        self.by_command.retain(|k, _| !names(k, repo, argv));
+        for t in self.by_toolchain.values_mut() {
+            t.retain(|(_, k)| !k.as_ref().is_some_and(|k| names(k, repo, argv)));
+        }
+        dropped
     }
 }
 
@@ -306,12 +429,14 @@ pub fn disk_wait(free: &[(String, u64)], limits: Limits, light: bool) -> Option<
 
 /// Why a job must wait for memory: what is available, less what jobs that
 /// started moments ago will still take (`reserved`), is below its expected
-/// peak plus the floor. `others` is whether any other job runs; without one
-/// the job runs anyway.
+/// peak plus the floor. `source` says where the expected peak comes from
+/// ([`Estimate::source`]). `others` is whether any other job runs; without
+/// one the job runs anyway.
 pub fn memory_wait(
     available: u64,
     reserved: u64,
     expected: u64,
+    source: &str,
     limits: Limits,
     others: bool,
 ) -> Option<String> {
@@ -321,7 +446,7 @@ pub fn memory_wait(
     let left = available.saturating_sub(reserved);
     (left < expected + limits.min_free_memory).then(|| {
         format!(
-            "{} memory available{}, the job needs about {} and {} stays free",
+            "{} memory available{}, the job needs about {} ({source}) and {} stays free",
             gb(available),
             if reserved > 0 {
                 format!(" ({} promised to jobs that just started)", gb(reserved))
@@ -596,19 +721,145 @@ mod tests {
             min_free_disk: 0,
             min_free_disk_light: 0,
         };
-        assert_eq!(memory_wait(50 * GB, 0, 4 * GB, l, true), None);
-        assert!(memory_wait(7 * GB, 0, 4 * GB, l, true).is_some());
+        let from = "p90 of 20 runs of `task gate` in cir";
+        assert_eq!(memory_wait(50 * GB, 0, 4 * GB, from, l, true), None);
+        assert_eq!(
+            memory_wait(7 * GB, 0, 4 * GB, from, l, true).as_deref(),
+            Some(
+                "7.0 GB memory available, the job needs about 4.0 GB \
+                 (p90 of 20 runs of `task gate` in cir) and 4.0 GB stays free"
+            ),
+            "the line names the history the figure comes from"
+        );
         assert!(
-            memory_wait(20 * GB, 14 * GB, 4 * GB, l, true)
+            memory_wait(20 * GB, 14 * GB, 4 * GB, from, l, true)
                 .unwrap()
                 .contains("promised to jobs that just started")
         );
-        assert_eq!(memory_wait(1, 0, 4 * GB, l, false), None, "alone: runs");
         assert_eq!(
-            memory_wait(1, 0, 4 * GB, Limits::default(), true),
+            memory_wait(1, 0, 4 * GB, from, l, false),
+            None,
+            "alone: runs"
+        );
+        assert_eq!(
+            memory_wait(1, 0, 4 * GB, from, Limits::default(), true),
             None,
             "off"
         );
+    }
+
+    /// The source of an estimate names the command and its repository with
+    /// the count of runs, the toolchain with its count, or no runs.
+    #[test]
+    fn an_estimate_names_its_history_and_the_count_of_runs() {
+        let mut h = History::default();
+        let argv: Vec<String> = vec!["task".into(), "gate".into()];
+        let src = |h: &History| {
+            h.estimate("cir", &argv, "other")
+                .source("cir", &argv, "other")
+        };
+        assert_eq!(src(&h), "no runs to go by");
+        for _ in 0..5 {
+            h.record(&job("b", "task check", "other", GB));
+        }
+        assert_eq!(src(&h), "p90 of 5 runs of toolchain other");
+        for _ in 0..3 {
+            h.record(&job("cir", "task gate", "other", 29 * GB));
+        }
+        assert_eq!(src(&h), "p90 of 3 runs of `task gate` in cir");
+    }
+
+    /// A reset drops the peak samples of one command, or of every command
+    /// of a repository, with the same runs among its toolchain's samples,
+    /// and nothing else: the estimate falls back to the toolchain's without
+    /// them until 3 new runs, other repositories and commands keep theirs,
+    /// and the run times stay.
+    #[test]
+    fn a_reset_drops_the_peaks_of_a_command_or_a_repository_and_falls_back() {
+        let argv = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let gate = argv("task gate");
+        let fill = |h: &mut History| {
+            for _ in 0..5 {
+                h.record(&job("other-repo", "task check", "other", 3 * GB));
+            }
+            for _ in 0..20 {
+                h.record(&job("cir", "task gate", "other", 59 * GB));
+                h.record(&job("cir", "task test", "other", 10 * GB));
+                h.record(&job("spec", "task gate", "other", 8 * GB));
+            }
+        };
+        let dropped = |samples, commands, toolchain_samples| Dropped {
+            samples,
+            commands,
+            toolchain_samples,
+        };
+        let mut h = History::default();
+        fill(&mut h);
+        assert_eq!(h.expected("cir", &gate, "other"), 59 * GB);
+        assert_eq!(
+            h.estimate("x", &gate, "other").bytes,
+            59 * GB,
+            "the stale runs hold the toolchain's p90 up too"
+        );
+        assert_eq!(h.peak_samples("cir", Some(&gate)), dropped(20, 1, 20));
+        assert_eq!(h.peak_samples("cir", None), dropped(40, 2, 40));
+
+        assert_eq!(
+            h.reset_peaks("cir", Some(&gate)),
+            dropped(20, 1, 20),
+            "one command"
+        );
+        assert_eq!(
+            h.estimate("cir", &gate, "other"),
+            Estimate {
+                bytes: 10 * GB,
+                basis: Basis::Toolchain(45)
+            },
+            "the toolchain's p90 without the dropped runs"
+        );
+        assert_eq!(h.expected("cir", &argv("task test"), "other"), 10 * GB);
+        assert_eq!(h.expected("spec", &gate, "other"), 8 * GB);
+        assert!(h.expected_runtime("cir", &gate).is_some(), "run times stay");
+        assert_eq!(
+            h.reset_peaks("cir", Some(&gate)),
+            Dropped::default(),
+            "nothing left"
+        );
+
+        for _ in 0..2 {
+            h.record(&job("cir", "task gate", "other", GB / 2));
+        }
+        assert_eq!(
+            h.estimate("cir", &gate, "other").basis,
+            Basis::Toolchain(47),
+            "2 new runs"
+        );
+        h.record(&job("cir", "task gate", "other", GB / 2));
+        assert_eq!(
+            h.estimate("cir", &gate, "other"),
+            Estimate {
+                bytes: GB / 2,
+                basis: Basis::Command(3)
+            },
+            "3 new runs: the command's own"
+        );
+
+        let mut h = History::default();
+        fill(&mut h);
+        assert_eq!(
+            h.reset_peaks("cir", None),
+            dropped(40, 2, 40),
+            "the repository"
+        );
+        assert!(matches!(
+            h.estimate("cir", &gate, "other").basis,
+            Basis::Toolchain(_)
+        ));
+        assert!(matches!(
+            h.estimate("cir", &argv("task test"), "other").basis,
+            Basis::Toolchain(_)
+        ));
+        assert_eq!(h.expected("spec", &gate, "other"), 8 * GB, "another repo");
     }
 
     #[test]

@@ -14,7 +14,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use futures_util::stream::{self, Stream, StreamExt};
 use include_dir::{Dir, include_dir};
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,7 @@ pub(super) async fn serve(s: Arc<Server>, addr: SocketAddr) -> Result<()> {
         )
         .route("/api/cpu-limit", get(cpu_limit_get).put(cpu_limit_put))
         .route("/api/admission", get(admission_get).put(admission_put))
+        .route(crate::history_reset::PATH, post(history_reset_post))
         .fallback(fallback)
         .with_state(s);
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -288,6 +289,27 @@ pub(super) async fn min_free_disk_put(
         Err(e) => return (StatusCode::BAD_REQUEST, format!("slot: {e}\n")).into_response(),
     };
     match s.set_min_free_disk(&req) {
+        Ok(v) => axum::Json(v).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, format!("{e}\n")).into_response(),
+    }
+}
+
+/// `POST /api/history-reset`: `slot history reset`, from the daemon's own
+/// origin only, as every change.
+pub(super) async fn history_reset_post(
+    State(s): State<Arc<Server>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let port = s.cfg.http.map_or(0, |a| a.port());
+    if let Some(r) = refuse_change(&headers, port) {
+        return r.into_response();
+    }
+    let req: crate::history_reset::Request = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("slot: {e}\n")).into_response(),
+    };
+    match s.reset_history(&req) {
         Ok(v) => axum::Json(v).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, format!("{e}\n")).into_response(),
     }

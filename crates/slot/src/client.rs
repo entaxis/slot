@@ -1588,7 +1588,8 @@ fn hostname() -> String {
         .unwrap_or_default()
 }
 
-fn client_id() -> String {
+/// `host:pid` of this process's parent: who a job or a call came from.
+pub fn client_id() -> String {
     format!("{}:{}", hostname(), nix::unistd::getppid())
 }
 

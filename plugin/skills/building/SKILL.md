@@ -103,6 +103,12 @@ A pool may give every job a bound of its own on build processes (`slot status` s
 build processes per job` in its header). The job then has `CARGO_BUILD_JOBS` and `MAKEFLAGS=-j`
 set by the daemon. Do not override them, and do not pass `-j` yourself.
 
+A job may wait for memory: ``waiting: … the job needs about 59.2 GB (p90 of 20 runs of `task
+gate` in cir) and 4.0 GB stays free``. The figure comes from the command's earlier runs. When a
+change made the command need far less, `slot history reset --repo cir -- task gate` (with
+`--node <node>` for a build node's daemon) drops those runs and the job is estimated again at
+once. Do not reset a history only to get a job through: the figure is what its runs took.
+
 A pool may hold the start of a queued job while its own jobs and the compile cache use many CPUs
 (`slot status` shows `starts held while the pool and the compile cache use more than N CPUs` in its header, and the
 job's line says `host busy: pool … + compile cache … of … CPUs, mark …`). The job starts when

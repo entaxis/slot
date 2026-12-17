@@ -330,8 +330,9 @@ struct Live {
     cores: f64,
     rss: u64,
     procs: usize,
-    /// Peak memory the job is expected to reach, from earlier runs.
-    expect_rss: u64,
+    /// Peak memory the job is expected to reach, from earlier runs, and
+    /// what that comes from; `slot history reset` estimates it again.
+    expect: admission::Estimate,
     /// CPUs the job is expected to use while it runs, from earlier runs.
     expect_cores: f64,
     /// The job's CPUs over the last seconds, as the sampler saw them.
@@ -600,6 +601,8 @@ struct Inner {
     controller: policy::Controller,
     /// Peak memory of finished jobs, for admission.
     memory: admission::History,
+    /// The last `slot history reset` calls, oldest first, from the job log.
+    resets: VecDeque<crate::history_reset::Reset>,
     /// Set once a handover took the job table: nothing finishes, reaps,
     /// starts or answers a client after it in this process.
     handing_over: bool,
@@ -842,6 +845,7 @@ impl Server {
         let mut done = VecDeque::new();
         let mut next_id = 0;
         let mut memory = admission::History::default();
+        let mut resets = VecDeque::new();
         let mut targets = HashMap::new();
         let mut ran_in = HashMap::new();
         let mut built = HashMap::new();
@@ -864,6 +868,15 @@ impl Server {
                     && let Some(d) = done.iter_mut().rev().find(|d| d.job.id == a.amend)
                 {
                     a.apply(&mut d.job);
+                } else if let Ok(l) = serde_json::from_str::<crate::history_reset::Line>(&line) {
+                    // In its place: the samples before it stay dropped,
+                    // the runs after it count.
+                    let r = l.history_reset;
+                    memory.reset_peaks(&r.repo, r.argv.as_deref());
+                    resets.push_back(r);
+                    if resets.len() > crate::history_reset::KEEP {
+                        resets.pop_front();
+                    }
                 }
             }
         }
@@ -939,6 +952,7 @@ impl Server {
                     pool_size,
                 )),
                 memory,
+                resets,
                 handing_over: false,
                 resuming: BTreeMap::new(),
                 tracked: BTreeMap::new(),
@@ -1661,9 +1675,9 @@ impl Server {
         let pumps = self.start_pumps([out, err], &tx, &ring, &rewrite);
         {
             let mut g = self.inner.lock().expect("server lock");
-            let expect_rss = g
+            let expect = g
                 .memory
-                .expected(&r.job.repo, &r.job.argv, &r.job.toolchain);
+                .estimate(&r.job.repo, &r.job.argv, &r.job.toolchain);
             let expect_cores = self.expected_cores(&g.memory, &r.job.repo, &r.job.argv);
             let mut tracker = Tracker::default();
             tracker.sample(snap, r.pid, &[], 0.0);
@@ -1685,7 +1699,7 @@ impl Server {
                     cores: 0.0,
                     rss: 0,
                     procs: 0,
-                    expect_rss,
+                    expect,
                     expect_cores,
                     recent: cpu_limit::Recent::default(),
                     cpu_wait: false,
@@ -2321,7 +2335,7 @@ impl Server {
                 g.next_id += 1;
                 (g.next_id, now_ms(), Vec::new())
             };
-            let expect_rss = g.memory.expected(&req.repo, &shown, tc.name());
+            let expect = g.memory.estimate(&req.repo, &shown, tc.name());
             let expect_cores = self.expected_cores(&g.memory, &req.repo, &shown);
             let (priority, promoted) =
                 self.level_of(&req.repo, req.priority, enqueued_ms, req.warm);
@@ -2418,7 +2432,7 @@ impl Server {
                     cores: 0.0,
                     rss: 0,
                     procs: 0,
-                    expect_rss,
+                    expect,
                     expect_cores,
                     recent: cpu_limit::Recent::default(),
                     cpu_wait: false,
@@ -3439,9 +3453,14 @@ impl Server {
         }
         let available = admission::mem_available()?;
         let now = now_ms();
-        let (expected, reserved, others) = {
+        let (expected, source, reserved, others) = {
             let g = self.inner.lock().expect("server lock");
-            let expected = g.active.get(&id).map_or(0, |l| l.expect_rss);
+            let (expected, source) = g.active.get(&id).map_or((0, String::new()), |l| {
+                (
+                    l.expect.bytes,
+                    l.expect.source(&l.job.repo, &l.job.argv, &l.job.toolchain),
+                )
+            });
             let mut reserved = 0;
             let mut others = false;
             for (other, l) in &g.active {
@@ -3450,12 +3469,12 @@ impl Server {
                 }
                 others = true;
                 if now - l.job.started_ms < STARTING_MS {
-                    reserved += l.expect_rss.saturating_sub(l.rss);
+                    reserved += l.expect.bytes.saturating_sub(l.rss);
                 }
             }
-            (expected, reserved, others)
+            (expected, source, reserved, others)
         };
-        admission::memory_wait(available, reserved, expected, limits, others)
+        admission::memory_wait(available, reserved, expected, &source, limits, others)
     }
 
     /// Waits until job `id` may start as far as disk, memory and the host's
@@ -4560,6 +4579,76 @@ impl Server {
         self.save_limits();
         self.evict_set.notify_one();
         Ok(self.min_free_disk_view())
+    }
+
+    /// `slot history reset` (`POST /api/history-reset`): drops the peak
+    /// memory samples of the commands `req` names
+    /// ([`admission::History::reset_peaks`]) and estimates their queued and
+    /// running jobs again. The reset is written to the job log first, which
+    /// the next start and reload replay; when that write fails nothing is
+    /// dropped, since a restart would undo it.
+    pub fn reset_history(
+        &self,
+        req: &crate::history_reset::Request,
+    ) -> Result<crate::history_reset::Answer, String> {
+        use crate::history_reset::{Answer, Estimated, KEEP, Line, Reset};
+        req.checked()?;
+        let argv = req.argv.as_deref();
+        let mut g = self.inner.lock().expect("server lock");
+        let would = g.memory.peak_samples(&req.repo, argv);
+        let reset = Reset {
+            at_ms: now_ms(),
+            repo: req.repo.clone(),
+            argv: req.argv.clone(),
+            client: req.client.clone(),
+            session: req.session.clone(),
+            samples: would.samples,
+            commands: would.commands,
+            toolchain_samples: would.toolchain_samples,
+        };
+        let mut line = serde_json::to_vec(&Line {
+            history_reset: reset.clone(),
+        })
+        .map_err(|e| format!("slot: {e}"))?;
+        line.push(b'\n');
+        g.log.write_all(&line).map_err(|e| {
+            format!("slot: the job log could not keep the reset ({e}); nothing was dropped")
+        })?;
+        let inner = &mut *g;
+        inner.memory.reset_peaks(&req.repo, argv);
+        let mut jobs = Vec::new();
+        for (id, l) in &mut inner.active {
+            if l.job.repo != req.repo || argv.is_some_and(|a| a != l.job.argv.as_slice()) {
+                continue;
+            }
+            l.expect = inner
+                .memory
+                .estimate(&l.job.repo, &l.job.argv, &l.job.toolchain);
+            jobs.push(Estimated {
+                id: *id,
+                queued: l.job.state == JobState::Queued,
+                expected: l.expect.bytes,
+                source: l.expect.source(&l.job.repo, &l.job.argv, &l.job.toolchain),
+            });
+        }
+        inner.resets.push_back(reset.clone());
+        if inner.resets.len() > KEEP {
+            inner.resets.pop_front();
+        }
+        drop(g);
+        eprintln!(
+            "slot: history reset of {}: {} peak samples of {} commands and {} toolchain samples dropped, by {}",
+            reset.what(),
+            reset.samples,
+            reset.commands,
+            reset.toolchain_samples,
+            reset.who()
+        );
+        Ok(Answer {
+            host: self.host.clone(),
+            reset,
+            jobs,
+        })
     }
 
     /// The mark and the floor of the CPU limit in force.
@@ -5801,6 +5890,14 @@ impl Server {
                 .lock()
                 .expect("upgrade lock")
                 .describe(Instant::now()),
+            history_resets: {
+                let now = now_ms();
+                g.resets
+                    .iter()
+                    .filter(|r| now - r.at_ms < crate::history_reset::SHOWN_MS)
+                    .cloned()
+                    .collect()
+            },
         }
     }
 

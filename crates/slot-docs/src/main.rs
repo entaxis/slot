@@ -181,6 +181,7 @@ fn ts_types() -> String {
         slot::evict::Report::decl(),
         slot::shares::Mode::decl(),
         slot::shares::View::decl(),
+        slot::history_reset::Reset::decl(),
         State::decl(),
         slot::usage::By::decl(),
         slot::usage::UsageRow::decl(),

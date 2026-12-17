@@ -423,6 +423,30 @@ slot nodes forget [OPTIONS] <NAME> <PATH>
 - `<PATH>`: The tree on the node
 - `--cluster-file`: The host configuration file (env `SLOT_CLUSTER_FILE`)
 
+### `slot history`
+
+The run history memory admission expects a job's peak from: drop the samples of a command that no longer needs what its earlier runs took
+
+```text
+slot history [OPTIONS] <COMMAND>
+```
+
+#### `slot history reset`
+
+Drop the peak memory samples of one command of a repository, or of every command of it, so its jobs are no longer held for memory its earlier runs took.
+
+A job's expected peak is the 90th percentile of the peak memory of the last 20 runs of the same command in the same repository; while memory is short of it and another job runs, the job waits, and its waiting line names that history: the command, its repository and the count of runs. The reset drops those samples, and the same runs among the toolchain's, on the daemon that keeps them: the next estimate is the toolchain's until 3 new runs. Queued and running jobs of the command are estimated again at once and listed. The reset is a line of that daemon's job log (`jobs.jsonl`), so it holds across reloads and restarts, and `slot status` there shows it for 24 hours with the client and session that asked.
+
+```text
+slot history reset [OPTIONS] --repo <NAME|PATH> [-- <COMMAND>...]
+```
+
+- `--repo`: The repository: its name as `slot status` shows it (`cir`), or a path in its checkout (one with a `/`, or `.`), which names the repository a job there gets
+- `--node`: The build node whose daemon keeps the history, as the host configuration file names it: the call goes to the node's forced command over its ssh line (no credential crosses). Without it, or with `local`, this host's daemon (env `SLOT_NODE`)
+- `<COMMAND>`: The command, after `--`, as `slot status` shows it (`-- task gate`); without one, every command of the repository
+- `--http`: The daemon's web address, for this host's daemon (env `SLOT_HTTP`, default `127.0.0.1:7411`)
+- `--cluster-file`: The host configuration file, for the ssh line of a node (env `SLOT_CLUSTER_FILE`)
+
 ### `slot hook`
 
 Agent hooks: refuse a build command that would run outside the pool

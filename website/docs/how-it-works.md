@@ -415,7 +415,12 @@ The client prints why it waits, once per reason:
 
 ```text
 slot: job 12 waiting: 18.0 GB free on the filesystem of /srv/build/repo, builds need 25.0 GB
+slot: job 14 waiting: 41.0 GB memory available, the job needs about 59.2 GB (p90 of 20 runs of `task gate` in cir) and 4.0 GB stays free
 ```
+
+A memory reason names where the expected peak comes from: the runs of the command in its
+repository with their count, as above, else `p90 of 200 runs of toolchain other`, else `no runs
+to go by`.
 
 `slot status` shows the reason under the queued job, and the web UI's queue marks it `disk` or
 `memory`. The check runs again every 2 seconds, and once more after the slots are granted: a job
@@ -439,6 +444,30 @@ the state directory across reloads and restarts, and the eviction mark below fol
 floor in force. The daemon serves them at `GET` and `PUT /api/min-free-disk`
 (`{"min_free_disk_gb": 10, "min_free_disk_light_gb": 2}`; a field left out stays as it is, `null`
 forgets it).
+
+A command that needs far less memory after a change keeps the peak of its earlier runs until 20
+new runs push them out, and while memory is short of that figure its jobs wait whenever another
+job runs, so the new runs may never come. `slot history reset` drops those samples on the daemon
+that keeps them:
+
+```sh
+slot history reset --repo cir -- task gate          # one command, as the wait reason names it
+slot history reset --repo . -- task gate            # the repository of this checkout
+slot history reset --repo cir                       # every command of the repository
+slot history reset --node build-1d --repo cir -- task gate   # on a build node
+```
+
+The daemon drops the command's peak samples and the same runs among its toolchain's, so the next
+estimate is the toolchain's without them until 3 new runs, and estimates the command's queued and
+running jobs again at once; the answer lists them with their new figure. The reset is a line of
+the daemon's job log (`{"history_reset": {…}}` in `jobs.jsonl`), so it holds across reloads and
+restarts, and `slot status` on that daemon shows it for 24 hours with the client and session that
+asked. Only the peak samples go: run times, CPUs and the light disk floor's record stay. A node
+is reached over its ssh line in the host configuration file, through its forced command's
+`history-reset` step; `--node` defaults to `SLOT_NODE`, and `--node local` is this host's daemon.
+The daemon serves it at `POST /api/history-reset` (`{"repo": "cir", "argv": ["task", "gate"]}`;
+leave `argv` out for every command). It is a call to the daemon, never an option of a job: a job
+cannot lower its own estimate.
 
 A cargo build (`cargo build`, `check`, `clippy`, `test` and the like) also waits, without a
 slot, while another job of the pool compiles in the same target directory: cargo would only

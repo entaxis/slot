@@ -703,6 +703,36 @@ the same `(repo, argv)` with at least 3, else of the last 200 runs of the toolch
 sample) and updated as jobs end. Toolchain 90th percentiles then: rust 3.9 GiB, other 3.5 GiB,
 node-test 1.8 GiB, go 0.8 GiB.
 
+The memory wait reason names the figure's source and its count of runs (``the job needs about
+59.2 GB (p90 of 20 runs of `task gate` in cir)``, `(p90 of 200 runs of toolchain other)`, `(no
+runs to go by)`), which is the key `slot history reset` takes.
+
+**Reset (`slot history reset`).** Need: on 2026-12-17 cir's `task gate` dropped from two
+ELF scans of 26–29 GB each to 0.48 GB a scan (cir 2b2a25c), but its expected peak stayed at
+59.2 GB: on build-1d (60–62 GB available, 4 GB floor) every gate waited until the node was
+nearly idle, so no new run came to correct the figure. `slot history reset --repo <name|path>
+[--node <node>] [-- <command…>]` (`POST /api/history-reset`, `history_reset.rs`) drops the peak
+samples of that command, or of every command of the repository, and the same runs among the
+toolchain's samples (`History::reset_peaks`; each toolchain sample carries its `(repo, argv)`):
+the stale runs would otherwise hold the toolchain's 90th percentile, the fallback, up as well.
+The next estimate is the toolchain's until 3 new runs. Queued and running jobs of the command get
+their estimate again at once (`Live.expect`), and the answer lists them. Run times, CPUs and the
+light disk floor's record stay: a reset is about memory only.
+
+Durability: the reset is written to `jobs.jsonl` as `{"history_reset": {at_ms, repo, argv,
+client, session, samples, commands, toolchain_samples}}` before anything is dropped (a failed
+write refuses the reset). The log is replayed in order at start and after a reload, so samples
+before the line stay dropped and runs after it count. A reader that knows only job lines skips
+it (no `id`). `GET /api/state` carries the resets of the last 24 hours (`history_resets`, at
+most 20 kept), and `slot status` prints one line each with the client (`host:pid`) and session
+that asked.
+
+Who may: a reset is a call to the daemon's web address (the same origin and JSON rules as every
+change) or a node's forced command step `slot history-reset '<request JSON>'`, sent by `--node`
+over the node's ssh line from the host configuration file; `--node` defaults to `SLOT_NODE`,
+`local` is this host's daemon. No credential crosses, and nothing new needs one. It is never a
+field of a job's request, so a client cannot lower its own job's estimate.
+
 The check repeats every 2 s and once more after the slots are granted: a job that finds memory
 gone gives its slots back and waits again. The client gets one `slot: job N waiting: …` line per
 kind of reason; the job carries `wait_reason` for `slot status` and the UI.

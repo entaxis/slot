@@ -23,6 +23,7 @@ pub mod evict;
 pub mod gate;
 pub mod git_deps;
 pub mod git_state;
+pub mod history_reset;
 pub mod hook;
 pub mod hostconfig;
 pub mod job_parallel;

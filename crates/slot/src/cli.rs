@@ -210,6 +210,11 @@ pub enum Cmd {
     /// host configuration file, and which node a repository's jobs go to.
     #[command(subcommand)]
     Nodes(NodesCmd),
+    /// The run history memory admission expects a job's peak from: drop
+    /// the samples of a command that no longer needs what its earlier runs
+    /// took.
+    #[command(subcommand)]
+    History(HistoryCmd),
     /// Agent hooks: refuse a build command that would run outside the pool.
     #[command(subcommand)]
     Hook(HookCmd),
@@ -1068,6 +1073,63 @@ pub enum NodesCmd {
     Forget(NodeForgetArgs),
 }
 
+/// `slot history` subcommands.
+#[derive(Debug, Clone, Subcommand)]
+pub enum HistoryCmd {
+    /// Drop the peak memory samples of one command of a repository, or of
+    /// every command of it, so its jobs are no longer held for memory its
+    /// earlier runs took.
+    ///
+    /// A job's expected peak is the 90th percentile of the peak memory of
+    /// the last 20 runs of the same command in the same repository; while
+    /// memory is short of it and another job runs, the job waits, and its
+    /// waiting line names that history: the command, its repository and the
+    /// count of runs. The reset drops those samples, and the same
+    /// runs among the toolchain's, on the daemon that keeps them: the next
+    /// estimate is the toolchain's until 3 new runs. Queued and running
+    /// jobs of the command are estimated again at once and listed. The
+    /// reset is a line of that daemon's job log (`jobs.jsonl`), so it holds
+    /// across reloads and restarts, and `slot status` there shows it for 24
+    /// hours with the client and session that asked.
+    Reset(HistoryResetArgs),
+}
+
+/// `slot history reset` arguments.
+#[derive(Debug, Clone, Args)]
+pub struct HistoryResetArgs {
+    /// The repository: its name as `slot status` shows it (`cir`), or a
+    /// path in its checkout (one with a `/`, or `.`), which names the
+    /// repository a job there gets.
+    #[arg(long, value_name = "NAME|PATH")]
+    pub repo: String,
+    /// The build node whose daemon keeps the history, as the host
+    /// configuration file names it: the call goes to the node's forced
+    /// command over its ssh line (no credential crosses). Without it, or
+    /// with `local`, this host's daemon.
+    #[arg(long, env = "SLOT_NODE", value_name = "NAME", hide_env_values = true)]
+    pub node: Option<String>,
+    /// The command, after `--`, as `slot status` shows it (`-- task gate`);
+    /// without one, every command of the repository.
+    #[arg(last = true, value_name = "COMMAND")]
+    pub command: Vec<String>,
+    /// The daemon's web address, for this host's daemon.
+    #[arg(long, env = "SLOT_HTTP", default_value = "127.0.0.1:7411")]
+    pub http: String,
+    /// The host configuration file, for the ssh line of a node.
+    #[arg(long, env = "SLOT_CLUSTER_FILE", default_value_os_t = crate::hostconfig::default_path())]
+    pub cluster_file: PathBuf,
+}
+
+impl HistoryResetArgs {
+    /// The build node the call goes to; `None` for this host's daemon.
+    pub fn node(&self) -> Option<&str> {
+        self.node
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && *n != crate::types::LOCAL_NODE)
+    }
+}
+
 /// `slot nodes forget` arguments.
 #[derive(Debug, Clone, Args)]
 pub struct NodeForgetArgs {
@@ -1277,6 +1339,38 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("slot").chain(args.iter().copied()))
+    }
+
+    /// `slot history reset` takes a repository, a node and a command after
+    /// `--`; `local` and an empty node are this host's daemon.
+    #[test]
+    fn history_reset_takes_a_repository_a_node_and_a_command() {
+        let reset = |args: &[&str]| match parse(args).unwrap().command {
+            Cmd::History(HistoryCmd::Reset(r)) => r,
+            c => panic!("not history reset: {c:?}"),
+        };
+        let r = reset(&[
+            "history", "reset", "--repo", "cir", "--node", "build-1d", "--", "task", "gate",
+        ]);
+        assert_eq!(
+            (r.repo.as_str(), r.node(), r.command.as_slice()),
+            (
+                "cir",
+                Some("build-1d"),
+                &["task".to_string(), "gate".to_string()][..]
+            )
+        );
+        let r = reset(&["history", "reset", "--repo", "cir"]);
+        assert!(r.command.is_empty(), "every command");
+        for node in ["local", "", " "] {
+            let r = reset(&["history", "reset", "--repo", "cir", "--node", node]);
+            assert_eq!(r.node(), None, "{node:?}");
+        }
+        assert!(parse(&["history", "reset"]).is_err(), "no repository");
+        assert!(
+            parse(&["history", "reset", "--repo", "cir", "task", "gate"]).is_err(),
+            "a command only after --"
+        );
     }
 
     #[test]

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::{SLOT, repository, script};
 
+mod history;
 mod placement;
 mod reload;
 

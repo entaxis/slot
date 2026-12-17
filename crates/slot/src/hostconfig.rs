@@ -199,6 +199,21 @@ impl RemoteNode {
         Ok(argv)
     }
 
+    /// The command that runs the `history-reset` step on the node: the
+    /// request as one word the node's forced command takes
+    /// ([`crate::history_reset::step_word`]). An error for a request the
+    /// node would refuse.
+    pub fn history_reset_command(
+        &self,
+        req: &crate::history_reset::Request,
+    ) -> Result<Vec<String>, String> {
+        let word = crate::history_reset::step_word(req)?;
+        let mut argv = self.state_command();
+        argv.pop();
+        argv.extend([crate::history_reset::STEP.to_string(), word]);
+        Ok(argv)
+    }
+
     /// The command that runs the `cancel` step on the node for its job
     /// `id`: the node daemon ends the job as its client going away would.
     pub fn cancel_command(&self, id: i64) -> Vec<String> {

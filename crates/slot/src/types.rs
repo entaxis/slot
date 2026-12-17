@@ -898,6 +898,11 @@ pub struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub shares: Option<crate::shares::View>,
+    /// The `slot history reset` calls of the last 24 hours, oldest first:
+    /// which commands' peak memory samples were dropped, when and by whom.
+    /// Absent without one and from a daemon without the reset.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_resets: Vec<crate::history_reset::Reset>,
 }
 
 /// One message on `GET /api/events`.

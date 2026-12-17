@@ -30,6 +30,11 @@
 //! - `slot priority-rule <pattern> <level|unset>`, read-write: sets or
 //!   removes one priority rule on the node daemon (read from `--http`);
 //!   an endpoint passes its rules on with it;
+//! - `slot history-reset '<request>'`, read-write: drops the peak memory
+//!   samples of one command of a repository, or of all of them, on the
+//!   node daemon (read from `--http`) and prints its answer as JSON; the
+//!   request is one JSON word (`crate::history_reset::step_word`), `slot
+//!   history reset --node` sends it;
 //! - `slot proxy`, `slot cancel <id>` and `slot __siblings <ws-root> <id>
 //!   <key> [<tree>]`, run by this binary whatever path the client named; the
 //!   workspace root must be this server's;
@@ -136,6 +141,9 @@ pub enum Plan {
         /// The level; `None` removes the rule.
         level: Option<crate::types::Priority>,
     },
+    /// Drop the peak memory samples the request names, on the node
+    /// daemon's web address (`slot history reset --node`).
+    HistoryReset(crate::history_reset::Request),
 }
 
 /// The directories a client's paths may name.
@@ -331,6 +339,9 @@ pub fn plan(line: &str, home: &Path, roots: &Roots<'_>) -> Result<Plan, String> 
                     pattern: pattern.clone(),
                     level,
                 })
+            }
+            [c, req] if c == crate::history_reset::STEP => {
+                crate::history_reset::from_step(req).map(Plan::HistoryReset)
             }
             [c, words @ ..] if c == "__cargo-git" && !words.is_empty() => {
                 crate::git_deps::parse_words(words)
@@ -1288,6 +1299,33 @@ mod tests {
             assert_eq!(p(&argv[2..].join(" ")), Ok(rule(pattern, level)));
         }
         assert!(node.priority_command("a b", None).is_err());
+    }
+
+    /// The `history-reset` step takes one request word as the endpoint
+    /// writes it, and nothing else.
+    #[test]
+    fn the_history_reset_step_takes_one_request() {
+        let req = crate::history_reset::Request {
+            repo: "cir".into(),
+            argv: Some(vec!["task".into(), "gate".into()]),
+            client: "ws:42".into(),
+            session: String::new(),
+        };
+        let word = crate::history_reset::step_word(&req).unwrap();
+        assert_eq!(
+            p(&format!("/srv/u/.local/bin/slot history-reset {word}")),
+            Ok(Plan::HistoryReset(req))
+        );
+        for bad in [
+            "slot history-reset",
+            "slot history-reset cir",
+            r#"slot history-reset '{"repo":""}'"#,
+            r#"slot history-reset '{"repo":"cir","argv":[]}'"#,
+            r#"slot history-reset '{"repo":"cir"}' x"#,
+            r#"slot history-reset '{"repo":"cir"}'; id"#,
+        ] {
+            assert!(p(bad).is_err(), "accepted: {bad}");
+        }
     }
 
     #[test]

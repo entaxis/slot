@@ -1390,6 +1390,185 @@ fn memory_short_holds_a_job_only_while_another_runs() {
     assert!(second.info.contains("memory available"), "{}", second.info);
 }
 
+/// A job-log line of an ended run of `argv` in repository `repo` with peak
+/// memory `peak`, toolchain `other`.
+fn run_line(id: i64, repo: &str, argv: &[&str], peak: u64) -> String {
+    serde_json::json!({
+        "id": id, "argv": argv, "cwd": "/w", "repo": repo, "toolchain": "other",
+        "remote": false, "tokens": 1, "state": "ok", "enqueued_ms": 1_000,
+        "started_ms": 2_000, "ended_ms": 3_000, "exit": 0, "cpu_s": 1.0,
+        "compile_server_cpu_s": 0.0, "peak_rss": peak, "node": "local",
+    })
+    .to_string()
+}
+
+fn history_req(repo: &str, argv: Option<&[&str]>) -> crate::history_reset::Request {
+    crate::history_reset::Request {
+        repo: repo.into(),
+        argv: argv.map(|a| a.iter().map(|w| (*w).to_string()).collect()),
+        client: "ws:42".into(),
+        session: "s-1".into(),
+    }
+}
+
+/// The expected peak of `argv` in `repo` on `server`.
+fn estimate(server: &Server, repo: &str, argv: &[&str]) -> crate::admission::Estimate {
+    let argv: Vec<String> = argv.iter().map(|w| (*w).to_string()).collect();
+    server
+        .inner
+        .lock()
+        .unwrap()
+        .memory
+        .estimate(repo, &argv, "other")
+}
+
+/// `slot history reset` drops the peak samples of a command, then of a
+/// repository, and the estimate falls back to the toolchain's without
+/// them. The resets are lines of the job log: a restart replays them in
+/// their place, so the samples before them stay dropped, the runs after
+/// them count, and `slot status` still shows them.
+#[test]
+fn a_history_reset_drops_the_peaks_and_holds_across_a_restart() {
+    use crate::admission::{Basis, GB};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let cfg = config(&root, 1);
+    std::fs::create_dir_all(&cfg.state_dir).unwrap();
+    let (gate, test) = (["task", "gate"], ["task", "test"]);
+    let mut lines = Vec::new();
+    for i in 0..20 {
+        lines.push(run_line(3 * i + 1, "cir", &gate, 59 * GB));
+        lines.push(run_line(3 * i + 2, "cir", &test, 6 * GB));
+        lines.push(run_line(3 * i + 3, "spec", &gate, 2 * GB));
+    }
+    std::fs::write(cfg.state_dir.join("jobs.jsonl"), lines.join("\n") + "\n").unwrap();
+    let server = Server::new(cfg.clone()).unwrap();
+    assert_eq!(
+        estimate(&server, "cir", &gate).basis,
+        Basis::Command(20),
+        "the 59 GB runs"
+    );
+
+    let a = server
+        .reset_history(&history_req("cir", Some(&gate)))
+        .unwrap();
+    assert_eq!(
+        (a.reset.samples, a.reset.commands, a.reset.toolchain_samples),
+        (20, 1, 20)
+    );
+    let fell = estimate(&server, "cir", &gate);
+    assert_eq!(
+        (fell.bytes, fell.basis),
+        (6 * GB, Basis::Toolchain(40)),
+        "the toolchain's p90 without the 59 GB runs"
+    );
+    assert_eq!(estimate(&server, "cir", &test).basis, Basis::Command(20));
+    assert_eq!(estimate(&server, "spec", &gate).basis, Basis::Command(20));
+    let st = server.state();
+    assert_eq!(st.history_resets.len(), 1);
+    assert_eq!(st.history_resets[0].client, "ws:42");
+    assert!(
+        crate::status::render(&st).contains(
+            " ago: `task gate` in cir, 20 peak samples dropped, \
+             and 20 of their runs among the toolchain's (by client ws:42, session s-1)\n"
+        ),
+        "{}",
+        crate::status::render(&st)
+    );
+    drop(server);
+
+    // Runs after the reset count again; a restart keeps the reset.
+    let mut log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(cfg.state_dir.join("jobs.jsonl"))
+        .unwrap();
+    for i in 0..3 {
+        writeln!(log, "{}", run_line(100 + i, "cir", &gate, GB / 2)).unwrap();
+    }
+    drop(log);
+    let server = Server::new(cfg.clone()).unwrap();
+    assert_eq!(
+        estimate(&server, "cir", &gate),
+        crate::admission::Estimate {
+            bytes: GB / 2,
+            basis: Basis::Command(3)
+        },
+        "the 3 runs after the reset, not the 20 before it"
+    );
+    assert_eq!(server.state().history_resets.len(), 1, "after the restart");
+
+    // The whole repository.
+    let a = server.reset_history(&history_req("cir", None)).unwrap();
+    assert_eq!((a.reset.samples, a.reset.commands), (23, 2));
+    drop(server);
+    let server = Server::new(cfg).unwrap();
+    assert!(matches!(
+        estimate(&server, "cir", &gate).basis,
+        Basis::Toolchain(_)
+    ));
+    assert!(matches!(
+        estimate(&server, "cir", &test).basis,
+        Basis::Toolchain(_)
+    ));
+    assert_eq!(estimate(&server, "spec", &gate).basis, Basis::Command(20));
+    assert_eq!(server.state().history_resets.len(), 2);
+    assert!(
+        server.reset_history(&history_req("", None)).is_err(),
+        "no repository"
+    );
+}
+
+/// A job held for memory by the peak of its command's runs is estimated
+/// again at the reset, and its waiting line says where the figure comes
+/// from before and after.
+#[test]
+fn a_history_reset_estimates_a_queued_job_again() {
+    use crate::admission::GB;
+    let f = start_with(
+        2,
+        crate::admission::Limits {
+            min_free_memory: u64::MAX / 4,
+            min_free_disk: 0,
+            min_free_disk_light: 0,
+        },
+    );
+    let mut second = second_after_first(&f);
+    second.repo = "cir".into();
+    let words = second.argv.clone();
+    let argv: Vec<&str> = words.iter().map(String::as_str).collect();
+    {
+        let mut g = f.server.inner.lock().unwrap();
+        for _ in 0..3 {
+            let line = run_line(0, "cir", &argv, 59 * GB);
+            g.memory.record(&serde_json::from_str(&line).unwrap());
+        }
+    }
+    let first = first_until_go(&f);
+    let (second, b) = submit(&f, second);
+    let shown = format!("p90 of 3 runs of `{}` in cir", argv.join(" "));
+    wait_for("the second job to wait for its command's peak", || {
+        reason_of(&f, b).contains(&format!("the job needs about 59.0 GB ({shown})"))
+    });
+
+    let a = f
+        .server
+        .reset_history(&history_req("cir", Some(&argv)))
+        .unwrap();
+    assert_eq!(a.reset.samples, 3);
+    assert_eq!(a.jobs.len(), 1, "{a:?}");
+    assert_eq!(
+        (a.jobs[0].id, a.jobs[0].queued, a.jobs[0].expected),
+        (b, true, crate::admission::DEFAULT_EXPECTED),
+        "no runs left: the toolchain's 3 were the same"
+    );
+    wait_for("the waiting line to follow the reset", || {
+        reason_of(&f, b).contains("the job needs about 1.0 GB (no runs to go by)")
+    });
+    std::fs::write(f.root.join("go"), "").unwrap();
+    assert_eq!(collect(first).code, 0);
+    assert_eq!(collect(second).code, 0);
+}
+
 #[test]
 fn the_call_headroom_is_saved_beside_the_headroom() {
     let f = start(2);

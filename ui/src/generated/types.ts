@@ -665,6 +665,40 @@ pressure: number,
  */
 braking: boolean, };
 
+export type Reset = { 
+/**
+ * When the daemon took it, Unix ms.
+ */
+at_ms: number, 
+/**
+ * The repository.
+ */
+repo: string, 
+/**
+ * The command; absent for every command of the repository.
+ */
+argv?: Array<string>, 
+/**
+ * `host:pid` of the caller's parent.
+ */
+client: string, 
+/**
+ * The caller's agent session.
+ */
+session: string, 
+/**
+ * Peak samples dropped.
+ */
+samples: number, 
+/**
+ * Commands those samples were kept for.
+ */
+commands: number, 
+/**
+ * The same runs, dropped from their toolchains' samples.
+ */
+toolchain_samples: number, };
+
 export type State = { 
 /**
  * Host name.
@@ -819,7 +853,13 @@ tokens_unaccounted_since_ms: number,
  * free share and what idle jobs lend. Absent with admission by slots
  * and from a daemon without shares.
  */
-shares?: SharesView, };
+shares?: SharesView, 
+/**
+ * The `slot history reset` calls of the last 24 hours, oldest first:
+ * which commands' peak memory samples were dropped, when and by whom.
+ * Absent without one and from a daemon without the reset.
+ */
+history_resets?: Array<Reset>, };
 
 export type By = "project" | "repo" | "session" | "node";
 

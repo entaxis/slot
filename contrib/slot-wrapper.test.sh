@@ -273,6 +273,11 @@ rm -f "$T/rc"
   ok "lease: a job that ends with exit 3 after its node's end says so" || bad "lease end: rc=$rc $out"
 route n1 "$end_soon"
 
+# `slot history reset` is a call to a daemon, not a job: it goes to the real slot as it is.
+run "$repo" history reset --repo app -- task gate
+{ [ $rc -eq 0 ] && ran "args=history reset --repo app -- task gate" && ran "host=" && ran "reason="; } &&
+  ok "history reset: goes to the real slot, not to a node" || bad "history reset: rc=$rc $out"
+
 # Help names the node.
 run "$repo" --help
 said "This tree's node is n1." && ok "help: names this tree's node" || bad "help: $out"

@@ -121,6 +121,7 @@ fn main() -> ExitCode {
         Cmd::Usage(args) => usage(&args),
         Cmd::Cache(slot::cli::CacheCmd::Refused(args)) => cache_refused(&args),
         Cmd::Nodes(cmd) => nodes(&cmd),
+        Cmd::History(slot::cli::HistoryCmd::Reset(args)) => history_reset(&args),
         Cmd::Hook(slot::cli::HookCmd::ClaudePreToolUse) => return slot::hook::run(),
         Cmd::External(argv) => {
             let argv: Vec<String> = argv
@@ -331,6 +332,16 @@ fn shell(args: &slot::cli::ShellArgs) -> i32 {
                 }
             }
         }
+        Ok(Plan::HistoryReset(req)) => match slot::status::history_reset_raw(&args.http, &req) {
+            Ok(answer) => {
+                println!("{answer}");
+                0
+            }
+            Err(e) => {
+                eprintln!("slot shell: history-reset: {e:#}");
+                1
+            }
+        },
         Ok(Plan::Forget(path)) => {
             match slot::shell::forget_step(&args.http, &path, &home.join(&ws)) {
                 Ok(lines) => {
@@ -561,6 +572,54 @@ fn nodes(cmd: &slot::cli::NodesCmd) -> Result<i32> {
             Ok(st.code().unwrap_or(1))
         }
     }
+}
+
+/// `slot history reset`: drops the peak memory samples of a command of a
+/// repository, or of all of them, on this host's daemon or, with a node, on
+/// that node's daemon through its forced command.
+fn history_reset(args: &slot::cli::HistoryResetArgs) -> Result<i32> {
+    use slot::history_reset::{Answer, Request, repo_of};
+    let req = Request {
+        repo: repo_of(&args.repo).map_err(anyhow::Error::msg)?,
+        argv: (!args.command.is_empty()).then(|| args.command.clone()),
+        client: client::client_id(),
+        session: std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default(),
+    };
+    req.checked().map_err(anyhow::Error::msg)?;
+    let Some(name) = args.node() else {
+        let answer = slot::status::history_reset(&args.http, &req)?;
+        print!("{}", answer.render(None));
+        return Ok(0);
+    };
+    let path = &args.cluster_file;
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("{}: {e}: no node {name}", path.display()))?;
+    let reg = slot::hostconfig::parse_registry(&text)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    let node = reg
+        .nodes
+        .iter()
+        .find(|n| n.name == name)
+        .ok_or_else(|| anyhow::anyhow!("{}: no node {name}", path.display()))?;
+    let argv = node
+        .history_reset_command(&req)
+        .map_err(anyhow::Error::msg)?;
+    let (prog, rest) = argv
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("node {name}: empty ssh line"))?;
+    let out = std::process::Command::new(prog)
+        .args(rest)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .with_context(|| prog.clone())?;
+    if !out.status.success() {
+        return Ok(out.status.code().unwrap_or(1));
+    }
+    let answer = Answer::read(&out.stdout)
+        .map_err(|e| anyhow::anyhow!("node {name}: the answer of its history-reset step: {e}"))?;
+    print!("{}", answer.render(Some(name)));
+    Ok(0)
 }
 
 fn cache_refused(args: &slot::cli::CacheRefusedArgs) -> Result<i32> {
