@@ -719,6 +719,7 @@ pub(crate) fn line(j: &Job, now: i64) -> String {
             .extra_trees
             .iter()
             .map(|t| match j.root_from.iter().find(|r| r.path == *t) {
+                Some(r) if r.bound => format!("{t} (from {}, bound for this job)", r.from),
                 Some(r) => format!("{t} (from {})", r.from),
                 None => t.clone(),
             })
@@ -1921,12 +1922,27 @@ mod tests {
         j.root_from = vec![crate::types::RootFrom {
             path: "/w/cir".into(),
             from: "/w/wt/cir-topic".into(),
+            bound: false,
         }];
         let out = line(&j, 40_000);
         assert_eq!(
             out.lines().nth(1),
             Some("       roots: /w/specs, /w/cir (from /w/wt/cir-topic)"),
             "{out}"
+        );
+        // Bound in the job's own namespace: the root's copy on the node
+        // stayed as it was.
+        let mut b = j.clone();
+        b.root_from[0].bound = true;
+        let out = line(&b, 40_000);
+        assert_eq!(
+            out.lines().nth(1),
+            Some("       roots: /w/specs, /w/cir (from /w/wt/cir-topic, bound for this job)"),
+            "{out}"
+        );
+        assert_eq!(
+            serde_json::to_value(&b).unwrap()["root_from"],
+            serde_json::json!([{"path": "/w/cir", "from": "/w/wt/cir-topic", "bound": true}])
         );
         let v = serde_json::to_value(&j).unwrap();
         assert_eq!(

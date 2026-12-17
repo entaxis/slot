@@ -29,6 +29,21 @@ impl Daemon {
     /// [`Daemon::start_with`] with `env` added to the daemon's environment.
     /// It has no cluster file unless `env` names one.
     fn start_env(args: &[&std::ffi::OsStr], env: &[(&str, &std::ffi::OsStr)]) -> Self {
+        Self::start_full(1, args, env)
+    }
+
+    /// [`Daemon::start_with`] with a pool of `tokens` slots, so that as many
+    /// jobs run at once.
+    fn start_tokens(tokens: usize, args: &[&std::ffi::OsStr]) -> Self {
+        Self::start_full(tokens, args, &[])
+    }
+
+    /// [`Daemon::start_env`] with a pool of `tokens` slots.
+    fn start_full(
+        tokens: usize,
+        args: &[&std::ffi::OsStr],
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let child = Command::new(SLOT)
             // A job starts from its daemon's environment. When this test is
@@ -37,15 +52,8 @@ impl Daemon {
             .env_remove("CARGO_NET_OFFLINE")
             .env("SLOT_CLUSTER_FILE", "off")
             .envs(env.iter().copied())
-            .args([
-                "serve",
-                "--http",
-                "off",
-                "--tokens",
-                "1",
-                "--cpu-quota",
-                "false",
-            ])
+            .args(["serve", "--http", "off", "--cpu-quota", "false"])
+            .args(["--tokens", &tokens.to_string()])
             .args(["--call-headroom", "0", "--sccache-watch", "false"])
             .args(["--min-free-disk", "0", "--min-free-memory", "0"])
             .arg("--socket")

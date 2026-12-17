@@ -2005,6 +2005,42 @@ fn remote(
     // The directory each root's files come from: its own, but for a root
     // `--root-from` replaces.
     let from = |r: &Path| crate::roots::source(r, replaced).to_path_buf();
+    // A root `--root-from` replaces is bound by the node's daemon at the
+    // root's path for this job alone (`RootFrom::bound`), its replacement
+    // synced to its own path there: the root's own copy on the node stays,
+    // and no job waits for another. Where the daemon cannot bind, the
+    // replacement's files land at the root's path, and every job that uses
+    // the root there waits for this one, as it does for them.
+    let swapped: Vec<&crate::roots::Replaced> = replaced
+        .iter()
+        .filter(|x| extra.contains(&x.path))
+        .collect();
+    let bound = same_path
+        && !swapped.is_empty()
+        && match bind_refusal(host, s, &swapped) {
+            None => true,
+            Some(why) => {
+                for x in &swapped {
+                    eprintln!(
+                        "slot: --root-from: root {} gets the files of {} at its own path on \
+                         {host}, and jobs that use it there wait for this one: {why}",
+                        x.path.display(),
+                        x.from.display()
+                    );
+                }
+                false
+            }
+        };
+    // Where a root's files land on the node: its replacement's own path
+    // when the root is bound, else the root's.
+    let lands_at = |r: &Path| {
+        let src = from(r);
+        if bound && src != r {
+            src
+        } else {
+            r.to_path_buf()
+        }
+    };
     // What lands where on the node, claimed before the first sync and for
     // the job's life: while another live job of this machine has landed
     // other files at one of these paths, or is queued first to, this job
@@ -2014,7 +2050,7 @@ fn remote(
         let trees: Vec<sync::Lands> = std::iter::once(top)
             .chain(extra.iter().map(PathBuf::as_path))
             .map(|r| sync::Lands {
-                at: r.to_path_buf(),
+                at: lands_at(r),
                 from: from(r),
             })
             .collect();
@@ -2079,13 +2115,15 @@ fn remote(
         sent: synced.sent,
     }];
     // Every other root goes by the same sync, to its own path: a replaced
-    // one with the files of its source.
+    // one with the files of its source, to the source's own path when the
+    // daemon binds it there for this job.
     for root in extra {
         let src = from(root);
+        let at = lands_at(root);
         let synced = sync::sync_from(
             &src,
-            root,
-            &workspace_id(root),
+            &at,
+            &workspace_id(&at),
             tc.sync_excludes(),
             &target,
             &s.sync,
@@ -2094,6 +2132,13 @@ fn remote(
         .with_context(|| format!("sync of the root {}", root.display()))?;
         if src == *root {
             eprintln!("{} (root {})", synced.line(host), root.display());
+        } else if at == src {
+            eprintln!(
+                "{} (root {}, files of {} at their own path, bound at the root's for this job)",
+                synced.line(host),
+                root.display(),
+                src.display()
+            );
         } else {
             eprintln!(
                 "{} (root {}, files of {})",
@@ -2104,7 +2149,7 @@ fn remote(
         }
         bytes = bytes.zip(synced.bytes).map(|(a, b)| a + b);
         sent.push(SentRoot {
-            at: root.clone(),
+            at,
             from: src,
             sent: synced.sent,
         });
@@ -2162,6 +2207,7 @@ fn remote(
             .map(|x| crate::types::RootFrom {
                 path: x.path.to_string_lossy().into_owned(),
                 from: x.from.to_string_lossy().into_owned(),
+                bound,
             })
             .collect();
         same_path::target_dir(
@@ -2275,6 +2321,67 @@ fn exit_status(ssh: &Mutex<Child>) -> Option<i32> {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Why the roots `swapped` cannot be bound for the job on `host`, if they
+/// cannot: a root and its replacement that hold one another (the
+/// replacement's own path on the node would be inside the root's copy
+/// there, or hold it), or a daemon that does not bind ([`binds_roots`]).
+fn bind_refusal(host: &str, s: &Settings, swapped: &[&crate::roots::Replaced]) -> Option<String> {
+    if let Some(x) = swapped
+        .iter()
+        .find(|x| x.path.starts_with(&x.from) || x.from.starts_with(&x.path))
+    {
+        return Some(format!(
+            "{} and {} hold one another",
+            x.path.display(),
+            x.from.display()
+        ));
+    }
+    binds_roots(host, s)
+        .err()
+        .map(|why| format!("{host} binds no root ({why})"))
+}
+
+/// Asks the daemon on `host` whether it binds a root `--root-from` replaces
+/// for a job ([`Request::bind_ask`]): `Ok` when it answers exit 0, else
+/// why not. A daemon that predates the question answers "empty command",
+/// and one that does not answer at all binds nothing either.
+fn binds_roots(host: &str, s: &Settings) -> Result<(), String> {
+    let mut c = proxy(host, s, true).map_err(|e| format!("{e:#}"))?;
+    let req = Request {
+        bind_ask: true,
+        ..Request::default()
+    };
+    let mut line = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+    let answer = c
+        .writer
+        .write_all(&line)
+        .and_then(|()| c.writer.flush())
+        .map_err(|e| e.to_string())
+        .and_then(|()| {
+            let mut why = String::new();
+            for l in BufReader::new(&mut c.reader).lines() {
+                match serde_json::from_str::<Frame>(&l.map_err(|e| e.to_string())?) {
+                    Ok(Frame::Exit { code: 0 }) => return Ok(()),
+                    Ok(Frame::Exit { .. }) => break,
+                    Ok(Frame::Info { msg }) => why = msg,
+                    Ok(Frame::Err { b }) => why = b,
+                    _ => {}
+                }
+            }
+            let why = why.trim().trim_start_matches("slot: ").to_string();
+            Err(if why == "empty command" {
+                "its daemon predates binding a root".to_string()
+            } else if why.is_empty() {
+                "its daemon did not answer".to_string()
+            } else {
+                why
+            })
+        });
+    (c.closer)();
+    answer
 }
 
 /// Sends a job to the daemon on `host`: `connect` opens a connection (its

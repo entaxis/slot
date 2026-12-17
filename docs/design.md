@@ -180,7 +180,24 @@ the registry's queue (`wait-<pid>`, a queue number from `.queued`, ties by pid) 
 (`client::land`, every 0.5 s), the job's tracked row queued with the reason
 (`TrackUpdate::root_wait`, `waits::ROOT`); a job skips the places behind its own, so the first
 in line waits only for jobs that hold its paths. A replaced job never runs on the client's
-daemon. A
+daemon. That queue is the fallback since a `--root-from` gate on a node held the shared
+`../cir` of every job of its consumer for its whole run (up to 60 min; a plain build queued
+335 s behind one, 2026-12-17). Before it syncs, the client asks the node's daemon
+(`Request::bind_ask`, answered over `slot proxy`) whether it binds roots, which a daemon with a
+tree view does with the view's `bwrap`. If it does, DIR is synced to its own path (`Lands { at:
+DIR, from: DIR }`, which blocks no job), and the request marks the root `bound` in
+`root_from`. The daemon then binds DIR at PATH in a mount namespace of the job's own: at the
+root's place in the view for a cargo job there (`view::Root::from`), else at PATH itself, around
+any command (`TreeView::bind_roots`, `--dev-bind / /`, then each root outer first, with
+`SCCACHE_CLIENT_SIDE=1`). The node's PATH keeps its files for every other job. The fallback
+remains for a daemon without a tree view or older than the question ("empty command"), and for
+a PATH and DIR that hold one another: DIR's own path would lie in PATH's copy, or hold it, and
+a plain job's sync of PATH would change the files under the bound job. Relocating the job into
+a per-job directory with the tree and the root at their relative places (the view's own
+layout) was not enough. A consumer names its root's crates by absolute path (`path =
+"/…/cir/crates/cir"`), which a relocated layout leaves pointing at the shared root, and a
+worktree is not beside the primary checkout of its roots, so the view refuses it. Binding at
+the real path serves both. A
 working directory the tree sync leaves out (under a toolchain exclude or
 `git check-ignore`) is synced on its own with the `.gitignore` filter (git ignores it whole, so it has no list of git's) and `--exclude=/target/`.
 Outside any git checkout the working directory is the tree, unless it is the same-path root or

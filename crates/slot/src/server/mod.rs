@@ -1926,6 +1926,7 @@ impl Server {
             (Some(id), _) => Some(self.cancel(id, uid).await),
             (None, Some(a)) => Some(self.amend(a)),
             (None, None) if req.warm => Some(self.warm(&req, uid)),
+            (None, None) if req.bind_ask => Some(self.bind_answer()),
             (None, None) => None,
         };
         if let Some((code, msg)) = short {
@@ -2158,6 +2159,76 @@ impl Server {
         )
     }
 
+    /// The answer to [`Request::bind_ask`]: exit 0 when this daemon binds a
+    /// replaced root for a job, which takes the `bwrap` of its tree view;
+    /// else exit 1 and why not.
+    fn bind_answer(&self) -> (i32, String) {
+        if self.cfg.tree_view.is_some() {
+            (0, String::new())
+        } else {
+            (
+                1,
+                "slot: this daemon runs without a tree view (`slot serve --tree-view`), whose \
+                 bwrap would bind the root"
+                    .into(),
+            )
+        }
+    }
+
+    /// The roots this daemon binds for the job `req` (`RootFrom::bound`):
+    /// each root's path and the copy of its replacement at that
+    /// replacement's own path, both below a `--same-path-root`, apart from
+    /// each other, the copy a directory here. An error says why the job may
+    /// not run; a daemon without a tree view binds none.
+    fn root_binds(&self, req: &Request) -> Result<Vec<crate::view::Bind>> {
+        let bound: Vec<&crate::types::RootFrom> =
+            req.root_from.iter().filter(|r| r.bound).collect();
+        if bound.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !req.workspace.as_ref().is_some_and(|w| w.same_path) {
+            bail!("--root-from: a bound root needs a same-path workspace");
+        }
+        if self.cfg.tree_view.is_none() {
+            bail!(
+                "--root-from: this daemon binds no root: it runs without a tree view \
+                 (`slot serve --tree-view`)"
+            );
+        }
+        let mut binds = Vec::new();
+        for r in bound {
+            let (at, from) = (PathBuf::from(&r.path), PathBuf::from(&r.from));
+            for p in [&at, &from] {
+                if !self.below_same_path_root(p) {
+                    bail!(
+                        "--root-from {}={}: {} is not below a --same-path-root of this server",
+                        r.path,
+                        r.from,
+                        p.display()
+                    );
+                }
+            }
+            if at.starts_with(&from) || from.starts_with(&at) {
+                bail!(
+                    "--root-from {}={}: a root and its replacement that hold one another \
+                     cannot be bound",
+                    r.path,
+                    r.from
+                );
+            }
+            if !from.is_dir() {
+                bail!(
+                    "--root-from {}={}: the files of {} are not on this host",
+                    r.path,
+                    r.from,
+                    r.from
+                );
+            }
+            binds.push(crate::view::Bind { from, at });
+        }
+        Ok(binds)
+    }
+
     /// Where the job of workspace `ws` builds: `<cache>/target/<id>`, or a
     /// same-path job's own target directory (else `target` in its tree).
     fn job_target(&self, ws: &crate::proto::Workspace) -> PathBuf {
@@ -2173,6 +2244,7 @@ impl Server {
     }
 
     fn resolve(&self, req: &Request) -> Result<(PathBuf, String, String)> {
+        self.root_binds(req)?;
         let Some(ws) = &req.workspace else {
             let cwd = PathBuf::from(&req.cwd);
             if !cwd.is_absolute() {
@@ -2841,6 +2913,10 @@ impl Server {
             sandbox.prepare(&job);
             argv = sandbox.wrap(&job, argv);
         }
+        // The roots `--root-from` binds for this job (`RootFrom::bound`),
+        // checked as the request came in (`resolve`), and what it is told.
+        let binds = self.root_binds(&req).unwrap_or_default();
+        let mut notes: Vec<String> = Vec::new();
         // A synced cargo job in a tree view (`--tree-view`, `crate::view`):
         // every tree of its repository builds at the same two paths, so the
         // compile cache serves one tree what another compiled. Inside the
@@ -2878,6 +2954,31 @@ impl Server {
                         .to_string(),
                 )
             };
+            // A root `--root-from` binds for this job: its place shows the
+            // copy of its replacement. One without a place of its own (in
+            // the tree or in another root) would show the root's own files
+            // there, so the job runs at its real path, where it is bound.
+            let placed = placed.and_then(|mut roots| {
+                for b in &binds {
+                    let at = req
+                        .extra_trees
+                        .iter()
+                        .position(|t| Path::new(t) == b.at)
+                        .and_then(|i| others.get(i))
+                        .unwrap_or(&b.at);
+                    match roots.iter_mut().find(|r| r.path == *at) {
+                        Some(r) => r.from = Some(b.from.clone()),
+                        None => {
+                            return Err(format!(
+                                "root {}, which --root-from binds for this job, lies in its \
+                                 tree or in another root and has no place of its own",
+                                b.at.display()
+                            ));
+                        }
+                    }
+                }
+                Ok(roots)
+            });
             match placed {
                 Ok(roots) => {
                     let target = self.job_target(ws);
@@ -2909,6 +3010,29 @@ impl Server {
                     view_note = Some(note);
                 }
             }
+        }
+        // A job at its real path with roots `--root-from` binds for it: in a
+        // namespace of its own each root's path shows its replacement, and
+        // the copy there stays for every other job.
+        if job_view.is_none()
+            && !binds.is_empty()
+            && let Some(view) = &self.cfg.tree_view
+        {
+            for b in &binds {
+                // A root not synced here yet: an empty directory to bind on.
+                let _ = std::fs::create_dir_all(&b.at);
+            }
+            let (a, e) = view.bind_roots(&binds, &cwd, env, argv);
+            argv = a;
+            env = e;
+        }
+        for b in &binds {
+            notes.push(format!(
+                "slot: root {} has the files of {} for this job alone, bound in a namespace of \
+                 its own; other jobs see the root's own files there",
+                b.at.display(),
+                b.from.display()
+            ));
         }
         if let Some(mem) = &self.cfg.memory_max {
             let mut wrap: Vec<String> = [
@@ -2980,6 +3104,9 @@ impl Server {
             let _ = tx.send(Frame::Info {
                 msg: format!("slot: warning: {w}"),
             });
+        }
+        for msg in notes {
+            let _ = tx.send(Frame::Info { msg });
         }
         let mut child = match cmd.spawn() {
             Ok(c) => c,

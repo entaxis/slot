@@ -97,9 +97,12 @@ pub struct Cli {
 
     /// For this job only, the root at PATH gets the files of DIR, such as a
     /// worktree of a branch in place of the checkout `.slot.toml` names
-    /// (`--root-from ../cir=../wt/cir-topic`). On the build node DIR is
-    /// synced to PATH, where the job reads it; PATH becomes a root of the
-    /// job if nothing else names it. Its `.slot.toml`, checks and git
+    /// (`--root-from ../cir=../wt/cir-topic`). On a build node whose daemon
+    /// has a tree view DIR is synced to its own path and bound at PATH for
+    /// this job alone: PATH keeps its files for every other job, and no job
+    /// waits for another. On any other node DIR is synced to PATH, and jobs
+    /// that use PATH wait for each other. PATH becomes a root of the job if
+    /// nothing else names it. Its `.slot.toml`, checks and git
     /// state (`SLOT_GIT_ROOT_<n>_*`) are DIR's, and the job's record names
     /// both (`root_from`). Both paths are relative to the working
     /// directory; one that does not exist ends the call with exit 2. Only

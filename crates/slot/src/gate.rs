@@ -210,6 +210,7 @@ pub fn daemon_request(dir: &Path, id: &str, client: Request, exe: &Path) -> Requ
         sync_bytes: None,
         extra_trees: Vec::new(),
         root_from: Vec::new(),
+        bind_ask: false,
         root_paths: Vec::new(),
         roots: Vec::new(),
         amend: None,

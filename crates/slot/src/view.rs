@@ -108,6 +108,20 @@ pub struct Root {
     /// Where the job sees it: `<dir>/src/<rest>` for a root `../<rest>` of
     /// the tree.
     pub view: PathBuf,
+    /// The directory bound at `view` in place of `path`: for a root that
+    /// `--root-from` replaced for this job, the copy of its replacement at
+    /// the replacement's own path on this host (`RootFrom::bound`).
+    pub from: Option<PathBuf>,
+}
+
+/// A root bound for one job at its real path ([`TreeView::bind_roots`]):
+/// in the job's namespace `at` shows the files of `from`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bind {
+    /// The replacement's copy at its own path on this host.
+    pub from: PathBuf,
+    /// The root's path, where the job reads it.
+    pub at: PathBuf,
 }
 
 impl TreeView {
@@ -253,6 +267,7 @@ impl TreeView {
             placed.push(Root {
                 path: r.clone(),
                 view,
+                from: None,
             });
         }
         Ok(placed)
@@ -299,7 +314,8 @@ impl TreeView {
             s(&target),
         ];
         for r in job.roots {
-            a.extend(["--bind".into(), s(&r.path), s(&r.view)]);
+            let from = r.from.as_ref().unwrap_or(&r.path);
+            a.extend(["--bind".into(), s(from), s(&r.view)]);
         }
         a.extend(["--chdir".into(), s(&cwd), "--".into()]);
         if let Some(c) = &job.count {
@@ -371,6 +387,40 @@ impl TreeView {
             },
             target: built,
         }
+    }
+
+    /// `argv` and `env` of a job at its real path whose roots `binds`
+    /// replace for it alone (`--root-from`): it runs in a mount namespace
+    /// of its own where each root's path shows the files of its
+    /// replacement's copy, an outer root bound before a root in it, and
+    /// every other path is the host's. The copy at the root's path stays as
+    /// it is for every other job. The job's sccache clients compile
+    /// themselves ([`CLIENT_SIDE`]): the compile cache server outside the
+    /// namespace would read the root's own files. A process the job starts
+    /// outside its namespace through a daemon (a container) sees the
+    /// root's own files too. `cwd` is the job's working directory.
+    pub fn bind_roots(
+        &self,
+        binds: &[Bind],
+        cwd: &Path,
+        env: Vec<String>,
+        argv: Vec<String>,
+    ) -> (Vec<String>, Vec<String>) {
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let mut binds: Vec<&Bind> = binds.iter().collect();
+        binds.sort_by_key(|b| b.at.components().count());
+        let mut a = vec![s(&self.bwrap), "--dev-bind".into(), "/".into(), "/".into()];
+        for b in binds {
+            a.extend(["--bind".into(), s(&b.from), s(&b.at)]);
+        }
+        a.extend(["--chdir".into(), s(cwd), "--".into()]);
+        a.extend(argv);
+        let env = if toolchain::get(&env, MAX_FRAME_ENV).is_some() {
+            env
+        } else {
+            toolchain::set(env, MAX_FRAME_ENV, MAX_FRAME)
+        };
+        (a, toolchain::set(env, CLIENT_SIDE, "1"))
     }
 }
 
@@ -652,10 +702,12 @@ mod tests {
                 Root {
                     path: roots[0].clone(),
                     view: "/srv/view/src/specs".into(),
+                    from: None,
                 },
                 Root {
                     path: roots[2].clone(),
                     view: "/srv/view/src/ui".into(),
+                    from: None,
                 },
             ]
         );
@@ -665,6 +717,7 @@ mod tests {
             [Root {
                 path: roots[1].clone(),
                 view: "/srv/view/src/ui/app".into(),
+                from: None,
             }]
         );
     }
@@ -853,5 +906,106 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("no such directory"), "{e}");
+    }
+
+    /// A root `--root-from` binds for the job is bound at its place in the
+    /// view from its replacement's copy; its output and its git variable
+    /// still name the root by its own path.
+    #[test]
+    fn a_bound_root_is_at_its_place_with_its_replacements_files() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("core");
+        let target = root.path().join("target");
+        let roots = [Root {
+            path: "/w/specs".into(),
+            view: "/srv/view/src/specs".into(),
+            from: Some("/w/wt/specs-topic".into()),
+        }];
+        let w = view().wrap(
+            &Job {
+                repo: "core",
+                tree: &tree,
+                target: &target,
+                cwd: &tree,
+                client: "/w/core",
+                roots: &roots,
+                count: None,
+            },
+            vec![format!(
+                "{}1_TOPLEVEL=/w/specs",
+                crate::git_state::ROOT_PREFIX
+            )],
+            vec!["true".into()],
+        );
+        let line = w.argv.join(" ");
+        assert!(
+            line.contains("--bind /w/wt/specs-topic /srv/view/src/specs"),
+            "{line}"
+        );
+        assert!(!line.contains("--bind /w/specs "), "{line}");
+        assert!(
+            w.rewrite
+                .contains(&("/srv/view/src/specs".into(), "/w/specs".into())),
+            "{:?}",
+            w.rewrite
+        );
+        assert!(
+            w.env.contains(&format!(
+                "{}1_TOPLEVEL=/srv/view/src/specs",
+                crate::git_state::ROOT_PREFIX
+            )),
+            "{:?}",
+            w.env
+        );
+    }
+
+    /// A job at its real path whose roots are bound for it alone: the host
+    /// as it is, each root's path bound from its replacement, an outer root
+    /// before one in it whatever the order given, the working directory
+    /// kept, and its compile cache clients compiling themselves.
+    #[test]
+    fn roots_bound_at_their_real_paths_go_outer_first() {
+        let binds = [
+            Bind {
+                from: "/w/wt/inner".into(),
+                at: "/w/cir/inner".into(),
+            },
+            Bind {
+                from: "/w/wt/cir-topic".into(),
+                at: "/w/cir".into(),
+            },
+        ];
+        let (argv, env) = view().bind_roots(
+            &binds,
+            Path::new("/w/spec/crates"),
+            vec!["A=1".into()],
+            vec!["cargo".into(), "test".into()],
+        );
+        assert_eq!(
+            argv,
+            [
+                "/usr/bin/bwrap",
+                "--dev-bind",
+                "/",
+                "/",
+                "--bind",
+                "/w/wt/cir-topic",
+                "/w/cir",
+                "--bind",
+                "/w/wt/inner",
+                "/w/cir/inner",
+                "--chdir",
+                "/w/spec/crates",
+                "--",
+                "cargo",
+                "test",
+            ]
+        );
+        assert!(env.contains(&format!("{CLIENT_SIDE}=1")), "{env:?}");
+        assert!(
+            env.contains(&format!("{MAX_FRAME_ENV}={MAX_FRAME}")),
+            "{env:?}"
+        );
+        assert!(env.contains(&"A=1".to_string()), "{env:?}");
     }
 }

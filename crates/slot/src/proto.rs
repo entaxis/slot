@@ -100,9 +100,23 @@ pub struct Request {
     pub root_paths: Vec<String>,
     /// A remote request: each root of `extra_trees` that got, for this
     /// job, the files of another directory on the client (`--root-from`);
-    /// the record's `root_from`. A daemon that predates it ignores it.
+    /// the record's `root_from`. A daemon that predates it ignores it. An
+    /// entry marked `bound` is bound by the daemon at its path in a mount
+    /// namespace of the job's own, from the copy of `from` at `from`'s own
+    /// path on this host; a client sends one only after [`Self::bind_ask`]
+    /// was answered with exit 0, since a daemon that predates it would run
+    /// the job with the root's own files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub root_from: Vec<crate::types::RootFrom>,
+    /// A client of a `--root-from` job asks, before it syncs, whether this
+    /// daemon binds a replaced root for a job (`RootFrom::bound`), in place
+    /// of running `argv`, which is empty. The daemon answers exit 0 when it
+    /// runs jobs in a tree view (`slot serve --tree-view`, whose `bwrap`
+    /// makes the namespace), else an `info` frame with the reason and the
+    /// exit code 1. A daemon that predates it answers "empty command": the
+    /// client then syncs the files into the root's own path, as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bind_ask: bool,
     /// The roots the caller named with `--root`, absolute, links not
     /// resolved (issue #234): a daemon that hands the job to a node names
     /// them to the client it starts (`crate::server::spill::child_argv`). A

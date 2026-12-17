@@ -328,6 +328,7 @@ mod tests {
             root_from: vec![crate::types::RootFrom {
                 path: "/srv/acct/specs".into(),
                 from: "/srv/acct/wt/specs".into(),
+                bound: false,
             }],
             back_ms: Some(300),
             node_target_dir: Some("/srv/acct/target".into()),

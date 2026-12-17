@@ -1118,11 +1118,11 @@ job if neither `.slot.toml` nor `--root` names it. No `.slot.toml` changes.
 - DIR passes the checks of what a root sends (its work tree, its git directories, the git
   dependencies of its lock files, its remotes against the deny and allow lists), and PATH those
   of where a root lies (below the same-path root, not on the never-sync list).
-- DIR's git directories are not synced, and no `.git` is sent. The node keeps what it holds at
-  `PATH/.git`, the git directory of the checkout at PATH, which other worktrees of that
-  repository share there: git in the job at PATH describes that checkout, not DIR. The job
-  gets DIR's commit, dirty marker and branch in the root's
-  [`SLOT_GIT_ROOT_<n>_*`](#git-state-of-the-job) variables.
+- DIR's git directories are not synced, and no `.git` is sent. The job gets DIR's commit, dirty
+  marker and branch in the root's [`SLOT_GIT_ROOT_<n>_*`](#git-state-of-the-job) variables.
+  Where the root lands at PATH (below), the node keeps what it holds at `PATH/.git`, the git
+  directory of the checkout at PATH, which other worktrees of that repository share there: git
+  in the job at PATH describes that checkout, not DIR.
 - What the job writes or deletes at PATH comes back to DIR with the return sync.
 - The job's record names the replaced root and DIR in `root_from` beside `extra_trees`, and
   `slot status` shows `roots: /srv/u/cir (from /srv/u/worktrees/cir/topic)`.
@@ -1140,6 +1140,45 @@ Fails before anything is sent, exit 2:
 A remote start that fails ends with exit 3 and the job does not run, also with
 `SLOT_REMOTE_FALLBACK=local`. So does a PATH that lies in another root of the job: that root's
 sync would bring its own copy there.
+
+#### On a node with a tree view: bound for the job alone
+
+On a node whose daemon runs with a [tree view](#one-path-for-every-tree-of-a-repository), DIR is
+synced to its own path there, and the daemon binds it at PATH in a mount namespace of the job's
+own (`bwrap`). PATH on the node keeps its own files for every other job, so no job waits for a
+root: a plain job and a `--root-from` job of one root run at once, and so do two `--root-from`
+jobs that give one root the files of two worktrees, each reading its own. Jobs that use the same
+DIR share its copy.
+
+```console
+$ slot --root-from ../cir=../worktrees/cir/topic task check
+slot: synced to buildbox in 0.4 s, … (root /srv/u/cir, files of /srv/u/worktrees/cir/topic at their own path, bound at the root's for this job)
+slot: root /srv/u/cir has the files of /srv/u/worktrees/cir/topic for this job alone, bound in a namespace of its own; other jobs see the root's own files there
+```
+
+- The binding holds for every command of the job: a script and the cargo calls it starts. A
+  cargo job in the tree view sees DIR at PATH's place there. The job's compile cache clients
+  compile themselves (`SCCACHE_CLIENT_SIDE=1`), since the cache server outside the namespace
+  would read PATH's own files.
+- A process the job has started outside its namespace through a daemon, such as a container,
+  sees PATH's own files.
+- At PATH the job finds DIR's files and no `.git` of PATH's checkout. Git state comes from the
+  root's `SLOT_GIT_ROOT_<n>_*` variables.
+- What the job writes at PATH lands in DIR's copy on the node and comes back to DIR with the
+  return sync.
+- The client asks the node's daemon before it syncs whether it binds roots. The record marks
+  the root `"bound": true` in `root_from`, and `slot status` shows
+  `roots: /srv/u/cir (from /srv/u/worktrees/cir/topic, bound for this job)`.
+
+#### Elsewhere: the root's path holds DIR's files, and jobs wait for each other
+
+Where the root cannot be bound, DIR's files land at PATH itself, as in 0.64.0. That is the case
+on a node whose daemon has no tree view or is 0.64.0 or older, and for a PATH and DIR that hold
+one another. The client says why before it syncs:
+
+```console
+slot: --root-from: root /srv/u/cir gets the files of /srv/u/worktrees/cir/topic at its own path on buildbox, and jobs that use it there wait for this one: buildbox binds no root (this daemon runs without a tree view …)
+```
 
 While the job runs, PATH on that node holds DIR's files. A remote job of this machine that would
 sync other files to PATH on the same node in that time, the checkout at PATH itself or another

@@ -192,12 +192,15 @@ slot --root "$OTHER_WORKTREE" task check
 ```
 
 To check against another branch of a root for one job, without editing `.slot.toml`, give the
-root the files of a worktree: `slot --root-from ../cir=<cir worktree> task check`. The node
-holds the worktree's files at `../cir`, the record names both (`root_from`), and a job that
-would run on this host instead does not run (exit 2). While another job of this host holds
-`../cir` on the node with other files, the job waits in the queue before its sync
-(`slot: queued: root … holds the files of … for the job of pid …`), and so does a plain job
-behind a `--root-from` job; it is not stuck, it starts when that job ended.
+root the files of a worktree: `slot --root-from ../cir=<cir worktree> task check`. The job
+reads the worktree's files at `../cir`, the record names both (`root_from`), and a job that
+would run on this host instead does not run (exit 2). On a node with a tree view the worktree is
+bound at `../cir` for that job alone (`slot: root … has the files of … for this job alone`):
+other jobs keep `../cir`'s own files and nothing waits. On another node the files land at
+`../cir` itself: while another job of this host holds `../cir` there with other files, the job
+waits in the queue before its sync (`slot: queued: root … holds the files of … for the job of
+pid …`), and so does a plain job behind a `--root-from` job; it is not stuck, it starts when
+that job ended.
 
 A root that is refused (deny list, a remote the allow list does not name) keeps the job on this
 host with that reason; a `--root` that does not exist ends the call with exit 2. Roots keep their

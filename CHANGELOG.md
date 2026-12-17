@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Changed: a `--root-from PATH=DIR` job no longer makes jobs that use PATH wait. Before, it
+  synced DIR's files into PATH on the node and held PATH for its whole run: a consumer's gate
+  with `--root-from ../cir=<worktree>` (up to 60 minutes) held every job of the consumer that
+  names `../cir`, and a plain build waited 335 s behind one. Now the client first asks the node's
+  daemon whether it binds roots. A daemon with a tree view (`slot serve --tree-view`) does, with
+  the view's `bwrap`: DIR is synced to its own path, and the daemon binds it at PATH in a mount
+  namespace of the job's own. A cargo job in the view gets it at the root's place there; any
+  other job gets it at PATH itself. PATH on the node keeps its own files for every other job. A
+  plain job and a `--root-from` job of one root now run at once, and so do two `--root-from` jobs
+  with different worktrees, each reading its own. The client says so on stderr (`… (root
+  /srv/u/cir, files of /srv/u/worktrees/cir/topic at their own path, bound at the root's for
+  this job)`), the daemon too (`slot: root … has the files of … for this job alone`), and the
+  record marks the root `"bound": true` in `root_from`. `slot status` shows `(from …, bound for
+  this job)`. The job's compile cache clients compile themselves (`SCCACHE_CLIENT_SIDE=1`).
+  At PATH the job finds no `.git` of PATH's checkout; its git state is in
+  `SLOT_GIT_ROOT_<n>_*`, as before. The 0.64.0 queue remains where a root cannot be bound, and
+  the client names the reason before it syncs: a node whose daemon has no tree view or is 0.64.0
+  or older, and a PATH and DIR that hold one another.
+
 ## 0.64.0 — 2026-12-17
 
 - Fixed: a remote job whose root another job of this machine had landed on the node with other

@@ -355,6 +355,14 @@ pub struct RootFrom {
     pub path: String,
     /// The directory on the client whose files were synced there.
     pub from: String,
+    /// The files of `from` were synced to `from`'s own path on the node and
+    /// bound at `path` in a mount namespace of the job's own: the node's
+    /// copy at `path` stayed as it was, and no other job waited for this
+    /// one. Unset: they were synced into `path` itself, which jobs that use
+    /// the root waited for. A request sets it only for a daemon that
+    /// answered [`crate::proto::Request::bind_ask`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bound: bool,
 }
 
 /// Where a cargo job in a tree view saw its tree and its target directory
