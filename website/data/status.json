@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
-  "asOf": "2026-12-17",
-  "source": "CHANGELOG.md 0.1.0 to 0.64.0 and docs/design.md sections 10 to 26",
+  "asOf": "2026-12-18",
+  "source": "CHANGELOG.md 0.1.0 to 0.65.0 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -21,7 +21,7 @@
       "area": "Pool",
       "label": "Cancel a job",
       "status": "shipped",
-      "detail": "slot cancel <id> ends a queued or running job of your own; Ctrl-C, SIGTERM or SIGHUP to the client does the same (0.5.1). It reaches the jobs of build nodes too: with no id it lists every job here and on the nodes with the call that cancels it, and --node, --tree and --session pick them (0.49.0).",
+      "detail": "slot cancel <id> ends a queued or running job of your own; Ctrl-C, SIGTERM or SIGHUP to the client does the same (0.5.1). It reaches the jobs of build nodes too: with no id it lists every job here and on the nodes with the call that cancels it, and --node, --tree and --session pick them (0.49.0). A node's job whose client here ended leaves the list as soon as the node has dropped it, and slot cancel of it answers gone on node (0.65.0).",
       "href": "/docs/how-it-works#the-queue"
     },
     {
@@ -42,7 +42,7 @@
       "area": "Pool",
       "label": "Waits for disk and memory",
       "status": "shipped",
-      "detail": "A job queues while its filesystem has under 25 GB free or available memory is below its expected peak (0.5.0); slot min-free-disk changes the floor on the running daemon (0.46.0).",
+      "detail": "A job queues while its filesystem has under 25 GB free or available memory is below its expected peak (0.5.0); slot min-free-disk changes the floor on the running daemon (0.46.0); slot history reset drops the stale peak samples of a command, here or on a node, and a memory wait names the runs its figure comes from (0.65.0).",
       "href": "/docs/how-it-works#waiting-for-disk-and-memory"
     },
     {
@@ -357,7 +357,7 @@
       "area": "Remote",
       "label": "A denied git dependency keeps the job here",
       "status": "shipped",
-      "detail": "A job whose Cargo.lock names a git source on a deny list runs in this machine's pool, also when it was sent with SLOT_HOST set, and its record names the reason (0.40.0); a git dependency this machine cannot fetch with the checkout's own git settings, or cannot copy to the node, stops the job here with exit 3 and names the source, and a same-path node gets no credential settings of a checkout's git config (0.62.0).",
+      "detail": "A job whose Cargo.lock names a git source on a deny list runs in this machine's pool, also when it was sent with SLOT_HOST set, and its record names the reason (0.40.0); a git dependency this machine cannot fetch with the checkout's own git settings, or cannot copy to the node, stops the job here with exit 3 and names the source, and a same-path node gets no credential settings of a checkout's git config (0.62.0); slot cargo install --git URL --rev COMMIT of a github.com repository fetches it and the git sources of its lock file here, so a node without forge credentials installs it (0.65.0).",
       "href": "/docs/remote-builds#trees-that-never-leave-this-machine"
     },
     {

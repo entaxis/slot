@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.65.0 — 2026-12-18
+
 - Fixed: after `slot cancel` of a client whose job waited on a node, `slot status` still listed
   the node's job as queued (`#9979 on build-1d queued … high (waited)`), and `slot cancel 9979`
   or `slot cancel --node build-1d 9979` answered `job 9979 is not queued or running`. The node
