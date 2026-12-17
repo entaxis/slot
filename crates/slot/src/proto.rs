@@ -249,6 +249,11 @@ pub struct TrackUpdate {
     /// With `exit`: the job's peak resident memory there, bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_rss: Option<u64>,
+    /// The client waits before its sync for a root of the job on its node
+    /// ([`crate::track::Tracker::root_wait`]): the row's `wait_reason`, of
+    /// the kind [`crate::waits::ROOT`], until the next line with a phase.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub root_wait: String,
 }
 
 /// What a client adds to the record of a remote job after it ended

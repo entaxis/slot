@@ -47,10 +47,14 @@ const NODE_DRAINING = 'node draining';
 /** How the daemon starts the reason of a job that waits for a device it needs (`slot --needs gpu`). */
 const DEVICE = 'device ';
 
+/** How a remote job's client starts the reason when it waits for a root another job holds on its node (`--root-from`). */
+const ROOT = 'root ';
+
 /** What a queued job waits for: a slot, or what the daemon's admission names in `wait_reason`. */
-export function waitsFor(j: Job): 'disk space' | 'memory' | 'the CPU limit' | 'a target directory' | 'a device' | 'a draining node' | 'slots' {
+export function waitsFor(j: Job): 'disk space' | 'memory' | 'the CPU limit' | 'a target directory' | 'a device' | 'a draining node' | 'a root on its node' | 'slots' {
   if (!j.wait_reason) return 'slots';
   if (j.wait_reason === NODE_DRAINING) return 'a draining node';
+  if (j.wait_reason.startsWith(ROOT)) return 'a root on its node';
   if (j.wait_reason.startsWith(TARGET)) return 'a target directory';
   if (j.wait_reason.startsWith(DEVICE)) return 'a device';
   if (j.wait_reason.startsWith(HOST_BUSY)) return 'the CPU limit';
@@ -100,7 +104,7 @@ export function queuePlace(queue: readonly Job[], key: string): { pos: number; o
  * "waiting for slots" only when no listed job waits for disk space, memory, a target directory or a device.
  */
 export function queueHeading(queue: readonly Job[]): string {
-  const kinds = (['disk space', 'memory', 'the CPU limit', 'a target directory', 'a device', 'a draining node', 'slots'] as const).filter((k) => queue.some((j) => waitsFor(j) === k));
+  const kinds = (['disk space', 'memory', 'the CPU limit', 'a target directory', 'a device', 'a draining node', 'a root on its node', 'slots'] as const).filter((k) => queue.some((j) => waitsFor(j) === k));
   const what = kinds.length > 1 ? `${kinds.slice(0, -1).join(', ')} and ${kinds[kinds.length - 1]}` : (kinds[0] ?? 'slots');
   return `Queue: waiting for ${what}, by level, oldest first`;
 }

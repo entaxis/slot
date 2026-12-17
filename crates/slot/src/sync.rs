@@ -455,6 +455,66 @@ pub struct Lands {
     pub from: std::path::PathBuf,
 }
 
+/// Prefix of a queued job's entry in the landing registry,
+/// `<dir>/wait-<pid>` ([`Queued`]).
+const QUEUED_PREFIX: &str = "wait-";
+
+/// The file of the landing registry that holds the last queue number.
+const QUEUE_NUMBER: &str = ".queued";
+
+/// What keeps a job's trees from landing on a node now: another live job
+/// of this machine has landed other files at one of their paths there, or
+/// is queued ahead of this job to land other files at one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blocked {
+    /// The node.
+    pub host: String,
+    /// The path there.
+    pub at: std::path::PathBuf,
+    /// Where the other job's files for that path come from.
+    pub from: std::path::PathBuf,
+    /// Where this job's files for it come from.
+    pub mine: std::path::PathBuf,
+    /// The other job's client.
+    pub pid: u32,
+    /// The other job is queued ahead of this one; else it holds the path.
+    pub ahead: bool,
+}
+
+impl Blocked {
+    /// The reason of the job's wait ([`crate::waits::ROOT`]).
+    pub fn reason(&self) -> String {
+        let (at, host, from, pid) = (self.at.display(), &self.host, self.from.display(), self.pid);
+        if self.ahead {
+            format!(
+                "root {at} on {host} goes first to the job of pid {pid} on this machine, queued \
+                 to land the files of {from} there"
+            )
+        } else {
+            format!(
+                "root {at} on {host} holds the files of {from} for the job of pid {pid} on this \
+                 machine"
+            )
+        }
+    }
+}
+
+/// A remote job's place in the queue of the landing registry, while its
+/// trees wait: the file `<dir>/wait-<pid>` holds its queue number on the
+/// first line, then the lines of its trees as [`Landing`] writes them.
+/// Removed when dropped, or when the job lands.
+#[derive(Debug)]
+pub struct Queued {
+    path: std::path::PathBuf,
+    number: u64,
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// A remote job's entry in the landing registry, from before its first
 /// sync to its end: the file `<dir>/<pid>` holds one line per tree it
 /// lands, `host`, the path and the source, separated by tabs. Removed when
@@ -468,11 +528,21 @@ impl Landing {
     /// Names `trees` as what this process's job lands on `host`, after
     /// checking under the registry's lock that no other live job of this
     /// machine landed a tree at one of those paths on `host` from another
-    /// directory: the second sync would change that job's files under it.
-    /// The error names the path, both sources and the other job's pid. A
-    /// registry that cannot be written claims nothing and refuses nothing.
-    pub fn claim(dir: &Path, host: &str, trees: &[Lands]) -> Result<Option<Self>, String> {
-        use std::fmt::Write as _;
+    /// directory (the second sync would change that job's files under it),
+    /// and that none queued ahead of this one waits to. Otherwise the job
+    /// takes its place in the queue (`queued`, kept for the next call) and
+    /// the error names what blocks it: a job that holds a path before one
+    /// queued ahead, then the first in the queue. A job queued ahead is
+    /// one with a lower queue number, or the same and a lower pid; a job
+    /// with no place yet has every queued job ahead of it. Jobs that land
+    /// the same files at a path never block each other. A registry that
+    /// cannot be written claims nothing and refuses nothing.
+    pub fn claim(
+        dir: &Path,
+        host: &str,
+        trees: &[Lands],
+        queued: &mut Option<Queued>,
+    ) -> Result<Option<Self>, Blocked> {
         if std::fs::create_dir_all(dir).is_err() {
             return Ok(None);
         }
@@ -488,10 +558,17 @@ impl Landing {
             return Ok(None);
         }
         let own = std::process::id();
+        let mine = queued.as_ref().map(|q| (q.number, own));
+        // The first of the blockers by (queued, number, pid).
+        let mut first: Option<(bool, u64, Blocked)> = None;
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
-                continue;
+            let name = e.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let (waits, pid) = match name.strip_prefix(QUEUED_PREFIX) {
+                Some(n) => (true, n.parse::<u32>()),
+                None => (false, name.parse::<u32>()),
             };
+            let Ok(pid) = pid else { continue };
             if pid == own {
                 continue;
             }
@@ -502,7 +579,19 @@ impl Landing {
             let Ok(text) = std::fs::read_to_string(e.path()) else {
                 continue;
             };
-            for line in text.lines() {
+            let mut lines = text.lines();
+            let number = if waits {
+                let Some(n) = lines.next().and_then(|l| l.parse::<u64>().ok()) else {
+                    continue;
+                };
+                if mine.is_some_and(|m| m < (n, pid)) {
+                    continue;
+                }
+                n
+            } else {
+                0
+            };
+            for line in lines {
                 let mut f = line.splitn(3, '\t');
                 let (Some(h), Some(at), Some(from)) = (f.next(), f.next(), f.next()) else {
                     continue;
@@ -510,28 +599,48 @@ impl Landing {
                 if h != host {
                     continue;
                 }
-                if let Some(t) = trees
+                let Some(t) = trees
                     .iter()
                     .find(|t| t.at == Path::new(at) && t.from != Path::new(from))
-                {
-                    return Err(format!(
-                        "{at} on {host} holds the files of {from} for the job of pid {pid} on \
-                         this machine; this job would sync {} there while that job runs",
-                        t.from.display()
+                else {
+                    continue;
+                };
+                let key = (waits, number, pid);
+                if first.as_ref().is_none_or(|(w, n, b)| key < (*w, *n, b.pid)) {
+                    first = Some((
+                        waits,
+                        number,
+                        Blocked {
+                            host: host.to_string(),
+                            at: t.at.clone(),
+                            from: std::path::PathBuf::from(from),
+                            mine: t.from.clone(),
+                            pid,
+                            ahead: waits,
+                        },
                     ));
                 }
             }
         }
-        let mut body = String::new();
-        for t in trees {
-            let _ = writeln!(body, "{host}\t{}\t{}", t.at.display(), t.from.display());
+        let body = lines_of(host, trees);
+        if let Some((_, _, blocked)) = first {
+            if queued.is_none() {
+                let number = next_queue_number(dir);
+                let path = dir.join(format!("{QUEUED_PREFIX}{own}"));
+                // Without its place the job still waits, behind every
+                // job queued.
+                if std::fs::write(&path, format!("{number}\n{body}")).is_ok() {
+                    *queued = Some(Queued { path, number });
+                }
+            }
+            return Err(blocked);
         }
         let path = dir.join(own.to_string());
-        if std::fs::write(&path, body).is_err() {
-            return Ok(None);
-        }
+        let held = std::fs::write(&path, body).is_ok();
+        // The job leaves the queue as it lands, under the lock.
+        *queued = None;
         drop(lock);
-        Ok(Some(Self { path }))
+        Ok(held.then_some(Self { path }))
     }
 }
 
@@ -539,6 +648,29 @@ impl Drop for Landing {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// The lines of `trees` on `host` in an entry of the landing registry.
+fn lines_of(host: &str, trees: &[Lands]) -> String {
+    use std::fmt::Write as _;
+    let mut body = String::new();
+    for t in trees {
+        let _ = writeln!(body, "{host}\t{}\t{}", t.at.display(), t.from.display());
+    }
+    body
+}
+
+/// The next queue number of the landing registry `dir`, kept in
+/// [`QUEUE_NUMBER`]; called under the registry's lock.
+fn next_queue_number(dir: &Path) -> u64 {
+    let path = dir.join(QUEUE_NUMBER);
+    let n = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .saturating_add(1);
+    let _ = std::fs::write(&path, n.to_string());
+    n
 }
 
 /// `rel` as an rsync pattern that matches it literally: a wildcard
@@ -2858,16 +2990,17 @@ mod tests {
             &dir,
             "a",
             &[lands("/w/app", "/w/app"), lands("/w/cir", "/w/cir")],
+            &mut None,
         )
         .unwrap_err();
         assert_eq!(
-            e,
-            "/w/cir on a holds the files of /w/wt/cir for the job of pid 1 on this machine; \
-             this job would sync /w/cir there while that job runs"
+            e.reason(),
+            "root /w/cir on a holds the files of /w/wt/cir for the job of pid 1 on this machine"
         );
+        assert_eq!((e.mine.as_path(), e.ahead), (Path::new("/w/cir"), false));
         assert!(!dir.join(std::process::id().to_string()).exists());
         assert!(
-            Landing::claim(&dir, "b", &[lands("/w/cir", "/w/cir")])
+            Landing::claim(&dir, "b", &[lands("/w/cir", "/w/cir")], &mut None)
                 .unwrap()
                 .is_some(),
             "another node"
@@ -2876,6 +3009,7 @@ mod tests {
             &dir,
             "a",
             &[lands("/w/cir", "/w/wt/cir"), lands("/w/lib", "/w/lib")],
+            &mut None,
         )
         .unwrap()
         .expect("the same files, and a path whose job ended");
@@ -2890,6 +3024,91 @@ mod tests {
         );
         drop(held);
         assert!(!mine.exists());
+    }
+
+    /// A blocked job takes a place in the queue and keeps it when it asks
+    /// again. A job queued ahead to land other files at a path holds back
+    /// a job whose files the path holds now; once it landed, its entry
+    /// holds the job back; once it ended, the job lands and leaves the
+    /// queue.
+    #[test]
+    fn a_job_queued_ahead_for_a_path_goes_first() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("landing");
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+        let place = dir.join(format!("wait-{}", std::process::id()));
+        let mut other = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let c = other.id();
+        // pid 1 holds /w/cir with its own files; the live job `c` is queued
+        // with number 1 to land a worktree there.
+        std::fs::write(dir.join("1"), "a\t/w/cir\t/w/cir\n").unwrap();
+        std::fs::write(dir.join(format!("wait-{c}")), "1\na\t/w/cir\t/w/wt/cir\n").unwrap();
+        std::fs::write(dir.join(".queued"), "1").unwrap();
+        let plain = [Lands {
+            at: PathBuf::from("/w/cir"),
+            from: PathBuf::from("/w/cir"),
+        }];
+        let mut q = None;
+        let e = Landing::claim(&dir, "a", &plain, &mut q).unwrap_err();
+        assert_eq!(
+            e.reason(),
+            format!(
+                "root /w/cir on a goes first to the job of pid {c} on this machine, queued to \
+                 land the files of /w/wt/cir there"
+            )
+        );
+        assert_eq!(read(&place), "2\na\t/w/cir\t/w/cir\n", "its place");
+        assert!(Landing::claim(&dir, "a", &plain, &mut q).is_err());
+        assert_eq!(read(&place), "2\na\t/w/cir\t/w/cir\n", "a new place");
+        // `c` landed.
+        std::fs::remove_file(dir.join(format!("wait-{c}"))).unwrap();
+        std::fs::write(dir.join(c.to_string()), "a\t/w/cir\t/w/wt/cir\n").unwrap();
+        let e = Landing::claim(&dir, "a", &plain, &mut q).unwrap_err();
+        assert_eq!((e.pid, e.ahead), (c, false), "{}", e.reason());
+        // `c` ended.
+        drop(other.stdin.take());
+        other.wait().unwrap();
+        let held = Landing::claim(&dir, "a", &plain, &mut q)
+            .unwrap()
+            .expect("the path holds its files");
+        assert!(q.is_none() && !place.exists(), "still queued");
+        assert!(!dir.join(c.to_string()).exists(), "the ended job's entry");
+        drop(held);
+    }
+
+    /// The first in the queue is not held back by a job queued behind it
+    /// for other files; of two places with the same number the lower pid
+    /// goes first.
+    #[test]
+    fn the_first_in_the_queue_is_not_held_back_by_the_jobs_behind_it() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("landing");
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = [Lands {
+            at: PathBuf::from("/w/cir"),
+            from: PathBuf::from("/w/cir"),
+        }];
+        std::fs::write(dir.join("1"), "a\t/w/cir\t/w/wt/cir\n").unwrap();
+        let mut q = None;
+        let e = Landing::claim(&dir, "a", &plain, &mut q).unwrap_err();
+        assert_eq!((e.pid, e.ahead), (1, false));
+        assert_eq!(q.as_ref().map(|q| q.number), Some(1));
+        // pid 1 ended its job and queued for other files there, behind.
+        std::fs::remove_file(dir.join("1")).unwrap();
+        std::fs::write(dir.join("wait-1"), "2\na\t/w/cir\t/w/other\n").unwrap();
+        let held = Landing::claim(&dir, "a", &plain, &mut q)
+            .unwrap()
+            .expect("held back by a job behind it");
+        drop(held);
+        // The same number as this job's, and a lower pid.
+        std::fs::write(dir.join("wait-1"), "1\na\t/w/cir\t/w/other\n").unwrap();
+        let mut q = Some(Queued {
+            path: dir.join(format!("wait-{}", std::process::id())),
+            number: 1,
+        });
+        let e = Landing::claim(&dir, "a", &plain, &mut q).unwrap_err();
+        assert_eq!((e.pid, e.ahead), (1, true), "{}", e.reason());
     }
 
     #[test]

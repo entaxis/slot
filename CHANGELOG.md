@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Fixed: a remote job whose root another job of this machine had landed on the node with other
+  files (`--root-from`) ended at once with exit 3 (`… holds the files of … for the job of pid …;
+  this job would sync … there while that job runs`). Jobs that every run syncs a shared root
+  (`.slot.toml` `roots`) almost never started beside one with `--root-from`. Such a job now
+  waits in the queue, as for a slot, until no running job of this machine holds that path on the
+  node with other files, the other way round too: a plain job waits while a `--root-from` job
+  holds the path. Its client says so on stderr (`slot: queued: root /srv/u/cir on buildbox holds
+  the files of /srv/u/worktrees/cir/topic for the job of pid 4242 on this machine; …`), and its
+  row is `queued` with the phase `queued for a root on <node>` and that reason in `wait_reason`
+  in `slot status` and the live view; the time counts in `waits` under `root`. Jobs that land
+  the same files at a path do not wait for each other. A waiting job holds its place: a later
+  job that would land other files at one of its paths queues behind it, also when the path
+  holds that later job's files now, so neither kind of job is passed over. The queue lives in
+  the landing registry (`$XDG_RUNTIME_DIR/slot-landing/wait-<pid>`), so it covers the jobs of
+  one machine.
+
 ## 0.63.0 — 2026-12-17
 
 - Fixed: on a node with a tree view (`slot serve --tree-view`), a cargo job in the view and a

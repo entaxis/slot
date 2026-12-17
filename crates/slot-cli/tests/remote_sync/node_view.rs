@@ -15,9 +15,9 @@ mod placement;
 
 /// A daemon with its web view on a free loopback port and the cluster
 /// file `cluster`.
-struct Web {
+pub(super) struct Web {
     child: Child,
-    http: String,
+    pub(super) http: String,
 }
 
 impl Drop for Web {
@@ -32,7 +32,7 @@ fn free_port() -> String {
     l.local_addr().unwrap().to_string()
 }
 
-fn serve(dir: &Path, cluster: &str) -> Web {
+pub(super) fn serve(dir: &Path, cluster: &str) -> Web {
     serve_with(dir, cluster, &[], None)
 }
 
@@ -84,7 +84,7 @@ fn get(addr: &str, path: &str) -> Option<String> {
         .or_else(|| head.starts_with("HTTP/1.0 200").then(|| body.to_string()))
 }
 
-fn until(pred: impl Fn() -> bool) -> bool {
+pub(super) fn until(pred: impl Fn() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         if pred() {
@@ -370,7 +370,7 @@ fn waiting_cluster(root: &Path) -> Waiting {
 
 /// The queued and running jobs of command `argv` in `GET /api/state` of
 /// the daemon at `http`.
-fn rows(http: &str, argv: &[&str]) -> Vec<serde_json::Value> {
+pub(super) fn rows(http: &str, argv: &[&str]) -> Vec<serde_json::Value> {
     let Some(body) = get(http, "/api/state") else {
         return Vec::new();
     };

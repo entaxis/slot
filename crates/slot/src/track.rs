@@ -38,6 +38,13 @@ pub fn queued_on(host: &str) -> String {
     format!("queued on {host}")
 }
 
+/// The phase of a job whose client waits before its sync to `host`: a
+/// root of the job there holds other files for another job of this
+/// machine, or goes to a job queued first ([`crate::waits::ROOT`]).
+pub fn queued_for_root(host: &str) -> String {
+    format!("queued for a root on {host}")
+}
+
 /// The id of the job this machine's daemon handed to a node, when this
 /// process is its client.
 pub fn handed_job() -> Option<i64> {
@@ -125,6 +132,16 @@ impl Tracker {
     pub fn phase(&self, phase: &str) {
         self.send(TrackUpdate {
             phase: phase.to_string(),
+            ..TrackUpdate::default()
+        });
+    }
+
+    /// The client waits before its sync to `host`; `why` names the root
+    /// there and the job it waits for ([`queued_for_root`]).
+    pub fn root_wait(&self, host: &str, why: &str) {
+        self.send(TrackUpdate {
+            phase: queued_for_root(host),
+            root_wait: why.to_string(),
             ..TrackUpdate::default()
         });
     }

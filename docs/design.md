@@ -174,8 +174,13 @@ PATH's mirror id, lock and sent list, with `--exclude=/.git`, so no `.git` goes 
 DIR's git directories are not synced, and the root's `SLOT_GIT_ROOT_<n>_*` are DIR's. Because
 the node's PATH then holds other files than the checkout at PATH, every same-path client claims
 the `(node, path, source)` of each tree it lands in `$XDG_RUNTIME_DIR/slot-landing/<pid>` before
-its first sync, for its life (`sync::Landing`); a claim for a path a live job landed from
-another source fails the start. A replaced job never runs on the client's daemon. A
+its first sync, for its life (`sync::Landing`). A claim for a path a live job landed from
+another source, or that a job queued ahead waits to land another source at, takes a place in
+the registry's queue (`wait-<pid>`, a queue number from `.queued`, ties by pid) and waits there
+(`client::land`, every 0.5 s), the job's tracked row queued with the reason
+(`TrackUpdate::root_wait`, `waits::ROOT`); a job skips the places behind its own, so the first
+in line waits only for jobs that hold its paths. A replaced job never runs on the client's
+daemon. A
 working directory the tree sync leaves out (under a toolchain exclude or
 `git check-ignore`) is synced on its own with the `.gitignore` filter (git ignores it whole, so it has no list of git's) and `--exclude=/target/`.
 Outside any git checkout the working directory is the tree, unless it is the same-path root or

@@ -119,11 +119,22 @@ fn row(id: i64, req: &Request, t: &Track, now: i64) -> Job {
 /// whether the job ended. A client that waits for its node's draining
 /// daemon ([`crate::track::NODE_DRAINING`]) holds the job by the wait
 /// reason [`crate::waits::NODE_DRAINING`], its phase still `queued on`;
-/// any other word of its client ends that wait.
+/// one that waits for a root ([`TrackUpdate::root_wait`]) by its reason of
+/// the kind [`crate::waits::ROOT`], in its phase; any other word of its
+/// client ends that wait.
 fn apply(j: &mut Job, holding: &mut Option<Holding>, u: &TrackUpdate, now: i64) -> bool {
     if u.phase == crate::track::NODE_DRAINING {
         let w = crate::waits::NODE_DRAINING;
         crate::waits::set(j, holding, w, w, now);
+        return false;
+    }
+    if !u.root_wait.is_empty() && u.exit.is_none() && !u.started {
+        let why = crate::server::spill::first_line(&u.root_wait);
+        crate::waits::set(j, holding, crate::waits::ROOT, &why, now);
+        if !u.phase.is_empty() {
+            j.phase = crate::server::spill::first_line(&u.phase);
+        }
+        j.read_bytes = None;
         return false;
     }
     if u.exit.is_some() || u.started || !u.phase.is_empty() {
@@ -523,5 +534,55 @@ mod tests {
         assert!(!apply(&mut j, &mut holding, &started, 6_500));
         assert_eq!((j.state, j.wait_reason.as_str()), (JobState::Running, ""));
         assert_eq!(j.waits, drained(4_500));
+    }
+
+    /// A job whose client waits for a root on its node is queued with the
+    /// phase and the reason its client sends, the same line sent again
+    /// changes nothing, and the time goes to its wait history under
+    /// `root` once its client syncs.
+    #[test]
+    fn a_tracked_job_that_waits_for_a_root_is_queued_with_the_reason() {
+        let req = Request {
+            cwd: "/w/tree".into(),
+            repo: "tree".into(),
+            ..Request::default()
+        };
+        let t = Track {
+            argv: vec!["task".into(), "check".into()],
+            host: "build-1".into(),
+            job: None,
+            movable: false,
+            placement: String::new(),
+            phase: crate::track::SYNCING.into(),
+        };
+        let mut j = row(5, &req, &t, 100);
+        let mut holding = None;
+        let why = "root /w/cir on build-1 holds the files of /w/wt/cir for the job of pid 7 on \
+                   this machine";
+        let waits = TrackUpdate {
+            phase: crate::track::queued_for_root("build-1"),
+            root_wait: why.into(),
+            ..TrackUpdate::default()
+        };
+        assert!(!apply(&mut j, &mut holding, &waits, 1_000));
+        assert!(!apply(&mut j, &mut holding, &waits, 2_000));
+        assert_eq!(
+            (j.state, j.phase.as_str(), j.wait_reason.as_str()),
+            (JobState::Queued, "queued for a root on build-1", why)
+        );
+        let syncing = TrackUpdate {
+            phase: crate::track::SYNCING.into(),
+            ..TrackUpdate::default()
+        };
+        assert!(!apply(&mut j, &mut holding, &syncing, 4_000));
+        assert_eq!((j.phase.as_str(), j.wait_reason.as_str()), ("syncing", ""));
+        assert_eq!(
+            j.waits,
+            vec![crate::types::Wait {
+                reason: crate::waits::ROOT.into(),
+                ms: 3_000,
+                text: why.into(),
+            }]
+        );
     }
 }

@@ -6,6 +6,8 @@
 use super::{Daemon, SAME_PATH, forced_ssh_with, git, remote_call_env, repository};
 use std::path::{Path, PathBuf};
 
+mod queue;
+
 /// What ssh was asked to run, one call per line; empty when it never ran.
 fn ssh_calls(root: &Path) -> String {
     std::fs::read_to_string(root.join("ssh.log")).unwrap_or_default()
@@ -762,45 +764,4 @@ fn a_job_with_a_replaced_root_never_runs_here() {
         assert!(err.contains("the job did not run"), "{name}: {err}");
     }
     assert_eq!(d.logged(&["echo", "ran"]), 0, "a job ran here");
-}
-
-/// While a live job of this machine has landed the files of a worktree at
-/// a root's path on the node, a job that would sync the root's own files
-/// there does not start: it would change them under that job. The test
-/// claims the path in the landing registry as such a job would.
-#[test]
-fn a_root_another_job_replaced_is_not_overwritten_while_it_runs() {
-    let t = tempfile::tempdir().unwrap();
-    let root = t.path().canonicalize().unwrap();
-    let (a, specs, wt) = with_branch_worktree(&root);
-    let (d, ssh) = node(&root);
-    let run = root.join("run");
-    let landing = run.join("slot-landing");
-    std::fs::create_dir_all(&landing).unwrap();
-    let other = std::process::id();
-    std::fs::write(
-        landing.join(other.to_string()),
-        format!("node\t{}\t{}\n", specs.display(), wt.display()),
-    )
-    .unwrap();
-    let env = [SAME_PATH, &[("XDG_RUNTIME_DIR", run.to_str().unwrap())]].concat();
-    let out = remote_call_env(&d, &ssh, &a, &["echo", "ran"], &env);
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(3), "{err}");
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{err}");
-    assert!(
-        err.contains(&format!(
-            "{} on node holds the files of {} for the job of pid {other}",
-            specs.display(),
-            wt.display()
-        )),
-        "{err}"
-    );
-    assert_eq!(synced_to(&ssh_calls(&root), &specs).len(), 0, "synced");
-    // The same files may land there again: a second job of that worktree.
-    let call = ["--root-from", "../specs=../wt-specs", "echo", "ran"];
-    let out = remote_call_env(&d, &ssh, &a, &call, &env);
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(0), "{err}");
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "ran\n", "{err}");
 }

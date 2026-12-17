@@ -581,6 +581,7 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
                 &named_roots,
                 &replaced,
                 &mut landing,
+                &track,
                 &mut req,
                 s,
             )
@@ -1851,6 +1852,61 @@ fn same_path_extras(
     Ok(())
 }
 
+/// How often a job queued for a root asks the landing registry again.
+const LANDING_POLL: Duration = Duration::from_millis(500);
+
+/// How often a queued job sends its row the reason again, so that a
+/// daemon that reloaded shows it again.
+const LANDING_RESEND: Duration = Duration::from_secs(5);
+
+/// Claims `trees` on `host` in the landing registry `dir`
+/// ([`sync::Landing::claim`]), waiting in its queue while another live job
+/// of this machine has landed other files at one of their paths or is
+/// queued first to: the job's row `track` is queued with the reason
+/// ([`crate::waits::ROOT`]) and `err` gets one line each time the reason
+/// changes. No bound: the job waits as for a slot; a signal ends the
+/// client, and its place with it. A registry that cannot be written claims
+/// nothing.
+fn land(
+    dir: &Path,
+    host: &str,
+    trees: &[sync::Lands],
+    track: &crate::track::Tracker,
+    err: &mut dyn Write,
+) -> Option<sync::Landing> {
+    let mut queued = None;
+    let mut told = String::new();
+    let mut sent = Instant::now();
+    loop {
+        match sync::Landing::claim(dir, host, trees, &mut queued) {
+            Ok(held) => {
+                if !told.is_empty() {
+                    track.phase(crate::track::SYNCING);
+                }
+                return held;
+            }
+            Err(b) => {
+                let why = b.reason();
+                if why != told {
+                    let _ = writeln!(
+                        err,
+                        "slot: queued: {why}; this job lands the files of {} there after it",
+                        b.mine.display()
+                    );
+                    let _ = err.flush();
+                    track.root_wait(host, &why);
+                    told = why;
+                    sent = Instant::now();
+                } else if sent.elapsed() >= LANDING_RESEND {
+                    track.root_wait(host, &why);
+                    sent = Instant::now();
+                }
+                std::thread::sleep(LANDING_POLL);
+            }
+        }
+    }
+}
+
 /// Syncs the roots of the job's workspace to `host`: the tree at `top`
 /// first, then the others (`others`, checked by [`crate::roots::check`]),
 /// each by the same sync ([`sync::sync`]), and makes `req` the request of a
@@ -1861,8 +1917,9 @@ fn same_path_extras(
 /// `replaced` gets the files of its source at its own path
 /// ([`sync::sync_from`]) and none of its git directories; the request names
 /// it in `root_from`. Before the first sync the trees it lands are claimed
-/// in `landing` for the job's life ([`sync::Landing`]). The connection is
-/// the caller's ([`proxy`]).
+/// in `landing` for the job's life, the job queued until they are free
+/// ([`land`]); `track` is its row. The connection is the caller's
+/// ([`proxy`]).
 #[allow(clippy::too_many_arguments)]
 fn remote(
     host: &str,
@@ -1872,6 +1929,7 @@ fn remote(
     names: &crate::roots::Names,
     replaced: &[crate::roots::Replaced],
     landing: &mut Option<sync::Landing>,
+    track: &crate::track::Tracker,
     req: &mut Request,
     s: &Settings,
 ) -> Result<Vec<SentRoot>> {
@@ -1898,8 +1956,9 @@ fn remote(
     // `--root-from` replaces.
     let from = |r: &Path| crate::roots::source(r, replaced).to_path_buf();
     // What lands where on the node, claimed before the first sync and for
-    // the job's life: another live job of this machine that landed other
-    // files at one of these paths keeps this job from the node.
+    // the job's life: while another live job of this machine has landed
+    // other files at one of these paths, or is queued first to, this job
+    // waits.
     *landing = None;
     if same_path {
         let trees: Vec<sync::Lands> = std::iter::once(top)
@@ -1910,7 +1969,7 @@ fn remote(
             })
             .collect();
         let claimed = match sync::landing_dir() {
-            Some(dir) => sync::Landing::claim(&dir, host, &trees).map_err(|e| anyhow!(e))?,
+            Some(dir) => land(&dir, host, &trees, track, &mut std::io::stderr()),
             None => None,
         };
         if claimed.is_none() && !replaced.is_empty() {

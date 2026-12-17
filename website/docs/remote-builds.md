@@ -1132,12 +1132,29 @@ sync would bring its own copy there.
 
 While the job runs, PATH on that node holds DIR's files. A remote job of this machine that would
 sync other files to PATH on the same node in that time, the checkout at PATH itself or another
-replacement, does not start (exit 3): `slot: remote build on buildbox did not start (/srv/u/cir
-on buildbox holds the files of /srv/u/worktrees/cir/topic for the job of pid 4242 on this
-machine; this job would sync /srv/u/cir there while that job runs)`. The same holds the other
-way round. Every remote job names the trees it lands, from before its first sync to its end,
-in `$XDG_RUNTIME_DIR/slot-landing/<pid>`. A job the daemon handed to a node goes back to the
-queue instead. Jobs that land the same files there run as before.
+replacement, waits in the queue before its sync, as a job waits for a slot, until that job
+ended. The same holds the other way round: a `--root-from` job waits while a plain job holds
+PATH with its own files. Its client says so on stderr, again each time the reason changes:
+
+```console
+$ slot echo ran
+slot: queued: root /srv/u/cir on buildbox holds the files of /srv/u/worktrees/cir/topic for the job of pid 4242 on this machine; this job lands the files of /srv/u/cir there after it
+```
+
+In `slot status` and the live view the job is `queued`, with the phase
+`queued for a root on buildbox` and the reason after `waiting:`; the time it waited counts in
+its `waits` under `root`. Jobs that land the same files at PATH do not wait for each other.
+
+No job is passed over. A waiting job holds its place in the queue: a later job that would land
+other files at one of its paths queues behind it (`root /srv/u/cir on buildbox goes first to the
+job of pid 4243 on this machine, queued to land the files of /srv/u/worktrees/cir/topic there`),
+also when PATH holds that later job's files now. So a stream of plain jobs does not keep a
+`--root-from` job waiting, nor the reverse.
+
+Every remote job names the trees it lands, from before its first sync to its end, in
+`$XDG_RUNTIME_DIR/slot-landing/<pid>`, and a waiting one its place in `wait-<pid>` there. The
+queue covers the jobs of one machine; a job of another machine that syncs PATH to the same node
+is not held back.
 
 ## Tests that need local services
 

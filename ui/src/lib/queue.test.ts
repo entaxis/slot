@@ -50,6 +50,14 @@ test('a remote job whose node drains reads as waiting for it', () => {
   assert.equal(queueHeading([draining]), 'Queue: waiting for a draining node, by level, oldest first');
 });
 
+test('a remote job queued for a root on its node reads as waiting for it', () => {
+  const why = 'root /w/cir on build-1 holds the files of /w/wt/cir for the job of pid 7 on this machine';
+  const held = job({ direct: true, node: 'build-1', phase: 'queued for a root on build-1', wait_reason: why });
+  assert.equal(waitReasonText(held), `queued for a root on build-1, waiting: ${why}`);
+  assert.equal(phaseWord(held), 'queued');
+  assert.equal(queueHeading([held, job({})]), 'Queue: waiting for a root on its node and slots, by level, oldest first');
+});
+
 function job(over: Partial<Job>): Job {
   return {
     id: 1, argv: ['cargo', 'build'], cwd: '/w', repo: 'r', session: '', client: '', toolchain: 'rust', remote: false,
