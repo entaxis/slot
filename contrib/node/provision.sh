@@ -185,10 +185,11 @@ chrome-headless-shell 151.0.7922.34 3cfc2bd00d1bafcf8a68dc74c9c92bb7150ddc8d26ad
 aep 0.80.0 9277f3977397b540767497917bdb9666719249364901c466939343d1787d502a https://github.com/beyond10x/aep/releases/download/0.80.0/aep-0.80.0-x86_64-unknown-linux-gnu.tar.gz 1 .cache/sdc/aep/0.80.0/x86_64-unknown-linux-gnu aep
 groovy 2.4.10 1c4dff3b6edf9a8ced3bca658ee1857cee90cfed1ee3474a2790045033c317a9 https://repo1.maven.org/maven2/org/codehaus/groovy/groovy-binary/2.4.10/groovy-binary-2.4.10.zip zip1 .sdkman/candidates/groovy/2.4.10 embeddable/groovy-all-2.4.10.jar'
 # Tools a node gets only when its config names them in EXTRA_TOOLS (erlang, elixir, gleam, odin,
-# firefox, jq): a consumer's tasks call gleam, elixir, mix, erl and odin by name, its browser tests
-# start firefox by name, and Amazon Linux 2023 packages none of them; a consumer pins jq at a
-# release the distribution's package is not. A node without the key gets
-# none. The names are erlang and the first field of each line of EXTRA_ARCHIVE_PINS.
+# firefox, jq, zig, wasmtime, entaxis, tree-sitter): a consumer's tasks call gleam, elixir, mix,
+# erl, odin, tree-sitter, wasmtime and entaxis-systems by name, its browser tests start firefox by
+# name, and Amazon Linux 2023 packages none of them; a consumer pins jq at a release the
+# distribution's package is not. A node without the key gets none. The names are erlang and the
+# first field of each line of EXTRA_ARCHIVE_PINS and of EXTRA_SOURCE_PINS.
 # erlang: Erlang/OTP, built on the node from the source tarball of its release (p_erlang): name,
 # version, SHA-256, URL. The SHA-256 is the one the release publishes in its SHA256.txt. Upstream
 # publishes no Linux binary, and the builds that the Hex build site makes for Ubuntu did not serve
@@ -225,16 +226,36 @@ ERLANG_BUILD_PACKAGES='gcc gcc-c++ make perl openssl-devel ncurses-devel'
 # ziglang.org/download/index.json, equal to the digest of the file as downloaded (2026-12-07). The
 # binary reads its standard library from lib/ beside its real path, so the tree is unpacked whole.
 # zig has no `--version`: `zig version` prints the bare release. xz unpacks the tarball.
+# wasmtime is the release tarball of wasmtime for x86_64-linux (it asks for GLIBC_2.28 at most);
+# its SHA-256 is the digest the release's asset list shows, equal to the digest of the file as
+# downloaded (2026-12-17). xz unpacks it. `wasmtime --version` prints `wasmtime 49.0.2 (<commit>
+# <date>)`. entaxis is the release archive of entaxis for x86_64-unknown-linux-gnu, static
+# binaries, of the release tag v0.7.0+zigcore.0b0651e7.zigrealize.afc57a4c.systems.06aeef67 (the
+# repository has a second 0.7.0 tag, of another core commit: the URL names the tag). Its SHA-256
+# is the one of the release's `.sha256` file, equal to the digest of the file as downloaded. The
+# tree is unpacked whole: entaxis-systems resolves the link in /usr/local/bin to its real path and
+# reads its standard library and catalog from systems/ beside its bin/ (and ui/, lib/ there too).
+# `entaxis-systems --version` prints `entaxis-systems 0.7.0 (commit <core commit> ...)`.
 EXTRA_ARCHIVE_PINS='elixir 1.20.4-otp-29 7863c546cda13fecc949e562e326042451dacf8fd8698a36783cb71eeb223b46 https://github.com/elixir-lang/elixir/releases/download/v1.20.4/elixir-otp-29.zip zip bin/elixir bin/elixirc bin/mix bin/iex
 gleam 1.19.0 6083148cb404460810afe35e7878527e58fd2512dd79a76b47d59723815753be https://github.com/gleam-lang/gleam/releases/download/v1.19.0/gleam-v1.19.0-x86_64-unknown-linux-musl.tar.gz 0 gleam
 odin dev-2026-09 167c3e1d7056419dad2e04bb3bd98715b7ff286d4c125f3c5a5ee337c6254283 https://github.com/odin-lang/Odin/releases/download/dev-2026-09/odin-linux-amd64-dev-2026-09.tar.gz 1 odin
 firefox 159.0 54536fcd120af484d4c56272a5a1cf4af57b9c713d1a3b1e775da192dd541fcd https://archive.mozilla.org/pub/firefox/releases/159.0/linux-x86_64/en-US/firefox-159.0.tar.xz 1 firefox
 jq 1.8.2 b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64 bin jq
-zig 0.16.0 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00 https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz 1 zig'
+zig 0.16.0 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00 https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz 1 zig
+wasmtime 49.0.2 a4d6e9e3a5a60f527cf7793d674c48930c80c2e8977995b8a275cad3254b9322 https://github.com/bytecodealliance/wasmtime/releases/download/v49.0.2/wasmtime-v49.0.2-x86_64-linux.tar.xz 1 wasmtime
+entaxis 0.7.0 f8ad51ea0e0a17a8782551acf7767d1b8146ee35aa485eb7ce8b1d88a649f31d https://github.com/entaxis/entaxis/releases/download/v0.7.0%2Bzigcore.0b0651e7.zigrealize.afc57a4c.systems.06aeef67/entaxis-0.7.0-x86_64-unknown-linux-gnu.tar.gz 1 bin/entaxis-systems bin/entaxis-realize'
+# Tools of EXTRA_TOOLS built on the node from a git revision, in the form of SOURCE_PINS and by
+# the same code (p_source_tools), into the store's cargo bin. tree-sitter: the release's binary for
+# linux-x64 (tree-sitter-cli-linux-x64.zip, and the same binary gzipped) asks for hypot of
+# GLIBC_2.35, a version need that is not weak, so the loader of a node's glibc 2.34 refuses to
+# start it. The pin is the commit the tag v0.27.1 names, built with the rust toolchain 1.99.1;
+# `tree-sitter --version` prints `tree-sitter 0.27.1`.
+EXTRA_SOURCE_PINS='tree-sitter 0.27.1 https://github.com/tree-sitter/tree-sitter 10eb5ac119eec9cb4267a8e035066473983f5f3a tree-sitter-cli 1.99.1 tree-sitter'
 # The packages a tool of EXTRA_TOOLS loads at run time, one line per tool: the name, then the
 # packages, installed with the base packages on a node that names the tool.
 EXTRA_TOOL_PACKAGES='firefox gtk3 alsa-lib libX11-xcb dbus-libs xz
-zig xz'
+zig xz
+wasmtime xz'
 pins() {
   echo "$TOOL_PINS" | while read -r _ pv _ _ _ pb; do for b in $pb; do echo "$b $pv"; done; done
   echo "$SOURCE_PINS" | while read -r _ pv _ _ _ _ pb; do for b in $pb; do echo "$b $pv"; done; done
@@ -314,7 +335,7 @@ go_root_pins() {
 # erl. GO_ROOT may not be the directory of one of those pins either, whatever EXTRA_TOOLS says.
 # conf.sh, which does not know the pins, checks the form of the names.
 extra_tools_conf() {
-  xt_all=$(printf '%s\n%s\n' "$ERLANG_PIN" "$EXTRA_ARCHIVE_PINS" | awk '{ print $1 }' | tr '\n' ' ' | sed 's/ $//')
+  xt_all=$(printf '%s\n%s\n%s\n' "$ERLANG_PIN" "$EXTRA_ARCHIVE_PINS" "$EXTRA_SOURCE_PINS" | awk '{ print $1 }' | tr '\n' ' ' | sed 's/ $//')
   for xt_w in $EXTRA_TOOLS; do
     case " $xt_all " in *" $xt_w "*) continue ;; esac
     conf_fail "$cf: EXTRA_TOOLS names '$xt_w', which is no tool of provision.sh ($xt_all)"
@@ -3456,6 +3477,26 @@ EOF
   p_archives
   ARCHIVE_PINS=$xt_keep
 }
+# The tools of EXTRA_SOURCE_PINS that EXTRA_TOOLS names (tree-sitter), built and checked like
+# SOURCE_PINS by p_source_tools, after the other parts: a build takes minutes. Nothing is read or
+# built for a tool EXTRA_TOOLS does not name.
+p_extra_source_tools() {
+  [ -n "$EXTRA_TOOLS" ] || return 0
+  xs_pins=
+  while read -r xs_n xs_r; do
+    [ -n "$xs_n" ] || continue
+    case " $EXTRA_TOOLS " in *" $xs_n "*) ;; *) continue ;; esac
+    xs_pins="$xs_pins$xs_n $xs_r
+"
+  done <<EOF
+$EXTRA_SOURCE_PINS
+EOF
+  [ -n "$xs_pins" ] || return 0
+  xs_keep=$SOURCE_PINS
+  SOURCE_PINS=$xs_pins
+  p_source_tools
+  SOURCE_PINS=$xs_keep
+}
 
 p_keys() {
   k=$H/.ssh/authorized_keys
@@ -4822,6 +4863,7 @@ case $mode in
     p_drain_canary
     p_bench_canary
     [ -n "$imds_open" ] || [ "$ROLE" = bench ] || p_source_tools
+    [ -n "$imds_open" ] || p_extra_source_tools
     if [ "$mode" = check ]; then
       echo "$ndrift drift"
       [ "$ndrift" -eq 0 ] || exit 1

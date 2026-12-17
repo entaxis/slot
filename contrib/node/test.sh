@@ -1117,7 +1117,7 @@ xconf() {
   [ -z "${2:-}" ] || echo "EXTRA_PACKAGES=$2" >>"$W/node.conf"
 }
 [ "$(sed -n "s/^ERLANG_PIN='\(.*\)'\$/\1/p" "$P")" = "erlang 29.0.6 $otp_sha $otp_url" ] && ok "the erlang pin: OTP 29.0.6, the SHA-256 its release publishes for the source tarball" || bad "erlang pin: $(grep '^ERLANG_PIN' "$P")"
-[ "$(sed -n "/^EXTRA_ARCHIVE_PINS='/,/'\$/p" "$P" | sed "s/^EXTRA_ARCHIVE_PINS='//; s/'\$//" | grep -v '^firefox \|^jq \|^zig ')" = "elixir 1.20.4-otp-29 7863c546cda13fecc949e562e326042451dacf8fd8698a36783cb71eeb223b46 $elixir_url zip bin/elixir bin/elixirc bin/mix bin/iex
+[ "$(sed -n "/^EXTRA_ARCHIVE_PINS='/,/'\$/p" "$P" | sed "s/^EXTRA_ARCHIVE_PINS='//; s/'\$//" | grep -v '^firefox \|^jq \|^zig \|^wasmtime \|^entaxis ')" = "elixir 1.20.4-otp-29 7863c546cda13fecc949e562e326042451dacf8fd8698a36783cb71eeb223b46 $elixir_url zip bin/elixir bin/elixirc bin/mix bin/iex
 gleam 1.19.0 6083148cb404460810afe35e7878527e58fd2512dd79a76b47d59723815753be $gleam_url 0 gleam
 odin dev-2026-09 167c3e1d7056419dad2e04bb3bd98715b7ff286d4c125f3c5a5ee337c6254283 $odin_url 1 odin" ] && ok "the elixir, gleam and odin pins: the release archives with their SHA-256 (elixir the one built for OTP 29, a zip)" || bad "extra archive pins: $(sed -n "/^EXTRA_ARCHIVE_PINS='/,/'\$/p" "$P")"
 RX=$W/rx
@@ -1125,7 +1125,7 @@ mkdir -p "$RX"
 # The key names tools this script has a pin for; elixir runs on erl.
 xconf 'erlang rebar3'
 run "$RX" check
-[ $? -eq 2 ] && grep -q "EXTRA_TOOLS names 'rebar3', which is no tool of provision.sh (erlang elixir gleam odin firefox jq zig)" "$W/err" && ok "EXTRA_TOOLS with a name that has no pin is refused" || bad "EXTRA_TOOLS=erlang rebar3: $(cat "$W/out" "$W/err")"
+[ $? -eq 2 ] && grep -q "EXTRA_TOOLS names 'rebar3', which is no tool of provision.sh (erlang elixir gleam odin firefox jq zig wasmtime entaxis tree-sitter)" "$W/err" && ok "EXTRA_TOOLS with a name that has no pin is refused" || bad "EXTRA_TOOLS=erlang rebar3: $(cat "$W/out" "$W/err")"
 sh "$P" bundle "$W/node.conf" check >"$W/out" 2>"$W/err"
 [ $? -eq 2 ] && grep -q "EXTRA_TOOLS names 'rebar3'" "$W/err" && ok "a bundle of such a config is refused too" || bad "bundle with an unknown EXTRA_TOOLS name: $(head -2 "$W/err")"
 xconf 'elixir gleam'
@@ -1426,7 +1426,7 @@ HOME=$XT/home sh "$here/toolchains.sh" "$XT/node" "$XT/rh" 2>/dev/null | grep '^
 [ "$(cat "$W/out2")" = 'tool elixir missing' ] && ok "toolchains.sh: an elixir that finds no erl prints missing as its version" || bad "elixir without erl: '$(cat "$W/out2")'"
 # The example config asks for the four and for the package the build of Erlang/OTP needs, and
 # the README names the key.
-[ "$(sh -c '. "$1/conf.sh"; conf_read "$1/node.conf.example" BUILD_USER && echo "$EXTRA_TOOLS"' sh "$here" 2>&1)" = 'erlang elixir gleam odin firefox' ] && sh -c '. "$1/conf.sh"; conf_read "$1/node.conf.example" BUILD_USER && echo " $EXTRA_PACKAGES "' sh "$here" 2>/dev/null | grep -q ' ncurses-devel ' && sh "$P" bundle "$here/node.conf.example" check >/dev/null 2>"$W/err" && ok "example: EXTRA_TOOLS names the four and firefox, EXTRA_PACKAGES has ncurses-devel, and provision.sh takes the config" || bad "example EXTRA_TOOLS: $(grep '^EXTRA_TOOLS' "$here/node.conf.example") $(cat "$W/err")"
+[ "$(sh -c '. "$1/conf.sh"; conf_read "$1/node.conf.example" BUILD_USER && echo "$EXTRA_TOOLS"' sh "$here" 2>&1)" = 'erlang elixir gleam odin firefox wasmtime entaxis tree-sitter' ] && sh -c '. "$1/conf.sh"; conf_read "$1/node.conf.example" BUILD_USER && echo " $EXTRA_PACKAGES "' sh "$here" 2>/dev/null | grep -q ' ncurses-devel ' && sh "$P" bundle "$here/node.conf.example" check >/dev/null 2>"$W/err" && ok "example: EXTRA_TOOLS names the four, firefox, wasmtime, entaxis and tree-sitter, EXTRA_PACKAGES has ncurses-devel, and provision.sh takes the config" || bad "example EXTRA_TOOLS: $(grep '^EXTRA_TOOLS' "$here/node.conf.example") $(cat "$W/err")"
 grep -q '^| `EXTRA_TOOLS` |' "$here/README.md" && ok "README has the EXTRA_TOOLS key" || bad "README has no row for EXTRA_TOOLS"
 
 # 5f. Rust toolchains: check names what is missing, apply installs it, a failed download is a
@@ -4095,7 +4095,7 @@ run "$W/r0" check
 conf
 echo 'EXTRA_TOOLS=firefox chrome' >>"$W/node.conf"
 run "$W/r0" check
-[ $? -eq 2 ] && grep -qx "node config: $W/node.conf: EXTRA_TOOLS names 'chrome', which is no tool of provision.sh (erlang elixir gleam odin firefox jq zig)" "$W/err" && ok "EXTRA_TOOLS with a name provision.sh has no pin for is refused, and the names it has are listed, firefox among them" || bad "unknown extra tool: $(cat "$W/out" "$W/err" | tail -3)"
+[ $? -eq 2 ] && grep -qx "node config: $W/node.conf: EXTRA_TOOLS names 'chrome', which is no tool of provision.sh (erlang elixir gleam odin firefox jq zig wasmtime entaxis tree-sitter)" "$W/err" && ok "EXTRA_TOOLS with a name provision.sh has no pin for is refused, and the names it has are listed, firefox among them" || bad "unknown extra tool: $(cat "$W/out" "$W/err" | tail -3)"
 sh "$P" bundle "$W/node.conf" check >/dev/null 2>"$W/err"
 [ $? -eq 2 ] && grep -q "EXTRA_TOOLS names 'chrome'" "$W/err" && ok "a bundle of such a config is refused too" || bad "bundle with an unknown extra tool: $(cat "$W/err")"
 # One key names every optional tool: a config with the key EXTRA_ARCHIVES is refused.
@@ -4507,6 +4507,67 @@ mkdir -p "$W/zp/usr/bin"
 printf '#!/bin/sh\n[ "$1" = version ] && echo 0.16.0\n' >"$W/zp/usr/bin/zig"
 chmod 755 "$W/zp/usr/bin/zig"
 [ "$(sh "$here/toolchains.sh" "$W/zp" "$W/norust" 2>/dev/null | grep '^tool zig')" = "tool zig 0.16.0" ] && ok "toolchains.sh: tool zig 0.16.0, read from zig version" || bad "tool zig line: '$(sh "$here/toolchains.sh" "$W/zp" "$W/norust" 2>/dev/null | grep '^tool zig')'"
+
+# 6zd1. wasmtime, entaxis and tree-sitter, EXTRA_TOOLS pins whose binaries a consumer's tasks call
+# by name. wasmtime and entaxis are release archives (EXTRA_ARCHIVE_PINS) in
+# /usr/local/<name>-<version>; the entaxis tree is unpacked whole, since entaxis-systems reads its
+# standard library and catalog from systems/ beside the bin/ its link resolves to. tree-sitter is
+# built on the node from the commit of its release tag (EXTRA_SOURCE_PINS): the release's binary
+# asks for a glibc newer than a node's. A config without the names gets none of them.
+wt_url=https://github.com/bytecodealliance/wasmtime/releases/download/v49.0.2/wasmtime-v49.0.2-x86_64-linux.tar.xz
+wt_sha=a4d6e9e3a5a60f527cf7793d674c48930c80c2e8977995b8a275cad3254b9322
+ex_url=https://github.com/entaxis/entaxis/releases/download/v0.7.0%2Bzigcore.0b0651e7.zigrealize.afc57a4c.systems.06aeef67/entaxis-0.7.0-x86_64-unknown-linux-gnu.tar.gz
+ex_sha=f8ad51ea0e0a17a8782551acf7767d1b8146ee35aa485eb7ce8b1d88a649f31d
+ts_rev=10eb5ac119eec9cb4267a8e035066473983f5f3a
+WTD=/usr/local/wasmtime-49.0.2
+EXD=/usr/local/entaxis-0.7.0
+wxlines() { cat "$W/out" "$W/err" | grep 'wasmtime\|entaxis\|tree-sitter\|packages' | head -8; }
+xapins=$(sed -n "/^EXTRA_ARCHIVE_PINS='/,/'\$/p" "$P" | sed "s/^EXTRA_ARCHIVE_PINS='//; s/'\$//")
+[ "$(echo "$xapins" | grep '^wasmtime ')" = "wasmtime 49.0.2 $wt_sha $wt_url 1 wasmtime" ] && ok "the wasmtime pin: release 49.0.2, the SHA-256 of its x86_64-linux tarball, one leading directory stripped" || bad "wasmtime pin: $(grep '^wasmtime ' "$P")"
+[ "$(echo "$xapins" | grep '^entaxis ')" = "entaxis 0.7.0 $ex_sha $ex_url 1 bin/entaxis-systems bin/entaxis-realize" ] && ok "the entaxis pin: release 0.7.0 at its tag, the SHA-256 of its .sha256 file, entaxis-systems answers the version" || bad "entaxis pin: $(grep '^entaxis ' "$P")"
+[ "$(sed -n "s/^EXTRA_SOURCE_PINS='\(.*\)'\$/\1/p" "$P")" = "tree-sitter 0.27.1 https://github.com/tree-sitter/tree-sitter $ts_rev tree-sitter-cli 1.99.1 tree-sitter" ] && ok "the tree-sitter pin: the commit of the tag v0.27.1, the package tree-sitter-cli, toolchain 1.99.1" || bad "tree-sitter pin: $(grep '^EXTRA_SOURCE_PINS' "$P")"
+RW=$W/rwex
+mkdir -p "$RW"
+conf
+run "$RW" apply
+run "$RW" check
+[ $? -eq 0 ] && ! grep -q 'wasmtime\|entaxis\|tree-sitter' "$W/out" "$RW/.calls" && [ ! -e "$RW$WTD" ] && [ ! -e "$RW$EXD" ] && [ ! -e "$RW/usr/local/bin/entaxis-systems" ] && [ ! -e "$RW/srv/slot/cargo/bin/tree-sitter" ] && ok "a config without the three names: nothing of them is fetched, built, linked or checked" || bad "the three without the key: $(wxlines) $(grep 'wasmtime\|entaxis\|tree-sitter' "$RW/.calls")"
+conf
+echo 'EXTRA_TOOLS=wasmtime entaxis tree-sitter' >>"$W/node.conf"
+run "$RW" check
+st=$?
+[ $st -eq 1 ] && grep -qx "drift: archive:wasmtime: /usr/local/bin/wasmtime is 'missing', want a link to $WTD/wasmtime" "$W/out" && grep -qx "drift: archive:wasmtime: $WTD/wasmtime says 'missing', want 49.0.2" "$W/out" && grep -qx "drift: archive:entaxis: /usr/local/bin/entaxis-systems is 'missing', want a link to $EXD/bin/entaxis-systems" "$W/out" && grep -qx "drift: archive:entaxis: /usr/local/bin/entaxis-realize is 'missing', want a link to $EXD/bin/entaxis-realize" "$W/out" && grep -qx "drift: tool:tree-sitter: /srv/slot/cargo/bin/tree-sitter is 'missing', want tree-sitter 0.27.1 (built from https://github.com/tree-sitter/tree-sitter at $ts_rev)" "$W/out" && grep -qx 'drift: packages: not installed: xz' "$W/out" && ok "EXTRA_TOOLS=wasmtime entaxis tree-sitter: check names each missing link and binary, and xz, which unpacks wasmtime" || bad "the three: check exit $st $(wxlines)"
+: >"$RW/.calls"
+run "$RW" apply
+st=$?
+[ $st -eq 0 ] && grep -qx "changed: archive:wasmtime: wasmtime 49.0.2 installed in $WTD, linked in /usr/local/bin" "$W/out" && grep -qx "changed: archive:entaxis: entaxis 0.7.0 installed in $EXD, linked in /usr/local/bin" "$W/out" && grep -qx "changed: tool:tree-sitter: tree-sitter 0.27.1 built from $ts_rev: tree-sitter" "$W/out" && grep -qxF "fetch $wt_url" "$RW/.calls" && grep -qxF "fetch $ex_url" "$RW/.calls" && grep -qxF "cargo +1.99.1 install --locked --force --git https://github.com/tree-sitter/tree-sitter --rev $ts_rev tree-sitter-cli --root /srv/slot/cargo" "$RW/.calls" && grep -qx xz "$RW/.state/packages" && ok "apply fetches wasmtime and entaxis at their pins, builds tree-sitter from its commit on 1.99.1, and installs xz" || bad "the three: apply exit $st $(wxlines) $(grep 'wasmtime\|entaxis\|tree-sitter' "$RW/.calls")"
+[ "$(readlink "$RW/usr/local/bin/wasmtime")" = "$WTD/wasmtime" ] && [ "$(readlink "$RW/usr/local/bin/entaxis-systems")" = "$EXD/bin/entaxis-systems" ] && [ "$(readlink "$RW/usr/local/bin/entaxis-realize")" = "$EXD/bin/entaxis-realize" ] && [ "$("$RW/srv/slot/cargo/bin/tree-sitter" --version)" = "tree-sitter 0.27.1" ] && ok "wasmtime, entaxis-systems and entaxis-realize are links in /usr/local/bin into their trees; tree-sitter 0.27.1 is in the store's cargo bin" || bad "the three: links '$(readlink "$RW/usr/local/bin/wasmtime")' '$(readlink "$RW/usr/local/bin/entaxis-systems")' '$(readlink "$RW/usr/local/bin/entaxis-realize")'"
+run "$RW" check
+[ $? -eq 0 ] && grep -q '^0 drift$' "$W/out" && ok "EXTRA_TOOLS=wasmtime entaxis tree-sitter: 0 drift after one apply" || bad "the three: check after apply: $(cat "$W/out")"
+# Through the real download branch: the served entaxis archive with the pin's SHA-256 is unpacked
+# whole, so systems/ and lib/ stand beside the bin/ that /usr/local/bin/entaxis-systems links to.
+EXS=$W/exsrc/entaxis-0.7.0-x86_64-unknown-linux-gnu
+mkdir -p "$EXS/bin" "$EXS/lib" "$EXS/systems/specs/pillars" "$EXS/systems/specs/std"
+printf '#!/bin/sh\necho "entaxis-systems 0.7.0 (commit 0000000 clean)"\n' >"$EXS/bin/entaxis-systems"
+printf '#!/bin/sh\necho "entaxis-realize 0.7.0 (commit 0000000 clean)"\n' >"$EXS/bin/entaxis-realize"
+chmod 755 "$EXS/bin/entaxis-systems" "$EXS/bin/entaxis-realize"
+: >"$EXS/lib/entaxis_systems.wasm"
+printf 'format: entaxis:systems-library/1\nversion: 0.7.0\n' >"$EXS/systems/entaxis.library.yaml"
+tar -czf "$W/exsrc/entaxis.tar.gz" -C "$W/exsrc" entaxis-0.7.0-x86_64-unknown-linux-gnu
+ex_served=$(sha256sum "$W/exsrc/entaxis.tar.gz" | cut -d' ' -f1)
+mkdir -p "$W/exbin"
+printf '#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do case $1 in -fsSLo) out=$2; shift ;; esac; shift; done\n[ -n "$out" ] && cp "%s/exsrc/entaxis.tar.gz" "$out"\n' "$W" >"$W/exbin/curl"
+chmod 755 "$W/exbin/curl"
+RE=$W/rex
+mkdir -p "$RE"
+conf
+echo 'EXTRA_TOOLS=entaxis' >>"$W/node.conf"
+NODE_TEST_EXTRA_ARCHIVE_PINS="entaxis 0.7.0 $ex_served $ex_url 1 bin/entaxis-systems bin/entaxis-realize" NODE_TEST=1 NODE_TEST_REAL_FETCH=1 NODE_ROOT=$RE PATH=$W/exbin:$PATH sh "$P" apply "$W/node.conf" >"$W/out" 2>"$W/err"
+grep -qx "changed: archive:entaxis: entaxis 0.7.0 installed in $EXD, linked in /usr/local/bin" "$W/out" && [ "$(readlink "$RE/usr/local/bin/entaxis-systems")" = "$EXD/bin/entaxis-systems" ] && [ -f "$RE$EXD/systems/entaxis.library.yaml" ] && [ -d "$RE$EXD/systems/specs/std" ] && [ -f "$RE$EXD/lib/entaxis_systems.wasm" ] && [ ! -e "$RE$EXD/entaxis-0.7.0-x86_64-unknown-linux-gnu" ] && ok "real download, the pin's SHA-256: the entaxis tree is unpacked whole, systems/ and lib/ beside bin/" || bad "entaxis real download: $(wxlines) $(ls -R "$RE$EXD" 2>&1 | head -12 | tr '\n' ' ')"
+for wx_t in wasmtime entaxis tree-sitter; do
+  grep '^| `EXTRA_TOOLS` |' "$here/README.md" | grep -q "\`$wx_t\`" && ok "README: EXTRA_TOOLS names $wx_t" || bad "README EXTRA_TOOLS row has no $wx_t: $(grep '^| `EXTRA_TOOLS`' "$here/README.md")"
+done
+conf
 
 # 6ze. ROLE=bench: a node whose jobs are timed. Its config forms, then a bare node of 8 CPUs on
 # the root volume (STORE_KIND=ebs) with BENCH_CPUS=1-7: perf's paranoia, one thread per core, the

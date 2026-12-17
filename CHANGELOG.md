@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Node provisioning: three more `EXTRA_TOOLS` names. `wasmtime` installs wasmtime 49.0.2 from
+  its release tarball, with `xz`. `entaxis` installs the entaxis 0.7.0 release archive whole
+  into `/usr/local/entaxis-0.7.0` and links `entaxis-systems` and `entaxis-realize`, which read
+  their standard library and catalog from `systems/` beside their real `bin/`. `tree-sitter`
+  builds the tree-sitter CLI 0.27.1 on the node from the commit of its tag, on toolchain 1.99.1
+  (a new list, `EXTRA_SOURCE_PINS`, built like `SOURCE_PINS`): the release's linux-x64 binary
+  needs glibc 2.35, and a node has 2.34. Each is pinned by SHA-256 or commit in `provision.sh`.
+- Fixed: node provisioning downloaded the slot release from `beyond10x/slot`, where 0.60.0 does
+  not exist, so a node with `SLOT_VERSION=0.60.0` installed nothing. It downloads from
+  `entaxis/slot`, whose first release is 0.60.0.
+
 ## 0.60.0 — 2026-12-17
 
 - The first release from `entaxis/slot`, a copy of `beyond10x/slot` with its full history and

@@ -47,7 +47,7 @@ missing required key, an unknown key or a malformed value stops both scripts wit
 | `STORE`, `DISK_MODEL`, `NODE_NAME` | provision | instance store mount (default `/srv/slot`), its disk model, the name in messages and in the node's instance profile (`slot-node-<NODE_NAME>`) |
 | `INSTANCE_PROFILE` | provision | the instance profile jobs may have docker under, when it is not `slot-node-<NODE_NAME>`; `none` for a node outside EC2 |
 | `EXTRA_PACKAGES` | provision | dnf packages besides the base set: JDKs, maven, llvm, database and browser libraries and the like (`node.conf.example`) |
-| `EXTRA_TOOLS` | provision | tools installed from pins only on a node that names them: `erlang`, `elixir` (only beside `erlang`), `gleam`, `odin`, `firefox` (with the packages it loads), `jq` (a pinned release ahead of the package), `zig` (a bench node's compiler); a name with no pin is refused; empty: none of them is installed or checked. `erlang` is built from source and needs `ncurses-devel` in `EXTRA_PACKAGES` |
+| `EXTRA_TOOLS` | provision | tools installed from pins only on a node that names them: `erlang`, `elixir` (only beside `erlang`), `gleam`, `odin`, `firefox` (with the packages it loads), `jq` (a pinned release ahead of the package), `zig` (a bench node's compiler), `wasmtime`, `entaxis` (`entaxis-systems` and `entaxis-realize`), `tree-sitter` (built from source, needs `1.99.1` in `RUST_TOOLCHAINS`); a name with no pin is refused; empty: none of them is installed or checked. `erlang` is built from source and needs `ncurses-devel` in `EXTRA_PACKAGES` |
 | `CLANG_VERSION` | provision | the major release of the `clang` on a job's PATH (`20`): the packages `clang<major>` and `clang<major>-libs`, and `clang`, `clang++` and `clang-cpp` in `/usr/local/bin` as links to `/usr/bin/clang-<major>` and the like; digits only; empty: the distribution's `clang` is left alone. Taken out of the config, the links stay as they are |
 | `RUST_TOOLCHAINS` | provision | exact rustup toolchain names, space separated (`1.99.1 stable`); empty: rust is left alone |
 | `RUST_COMPONENTS`, `RUST_TARGETS` | provision | components (default `clippy rustfmt`) and targets (default none): a bare name goes to every toolchain, `<toolchain>:<name>,<name>` to that toolchain only (`1.97:x86_64-unknown-linux-musl`, `1.99.1:rust-src`); a prefix must be a word of `RUST_TOOLCHAINS`; `apply` removes from a toolchain every non-host target, and every clippy, rustfmt, rust-src or llvm-tools component, that no entry names for it (with `RUST_TARGETS` empty, all non-host targets); `check` names each one and compares the lists with the workstation's per toolchain |
@@ -847,13 +847,15 @@ carries the workstation's `~/.sdkman/candidates/java/current` should not name it
 a node's `java` is `/usr/bin/java`, and its JDKs are under `/usr/lib/jvm`.
 
 `EXTRA_TOOLS` names tools that only some consumers need, space separated: `erlang`, `elixir`,
-`gleam`, `odin`, `firefox`, `jq` and `zig` (a consumer's tasks call `gleam`, `elixir`, `mix`, `erl`,
-`odin` and `zig` by name, its browser tests start `firefox`, and Amazon Linux 2023 packages none of
+`gleam`, `odin`, `firefox`, `jq`, `zig`, `wasmtime`, `entaxis` and `tree-sitter` (a consumer's
+tasks call `gleam`, `elixir`, `mix`, `erl`, `odin`, `zig`, `wasmtime`, `entaxis-systems` and
+`tree-sitter` by name, its browser tests start `firefox`, and Amazon Linux 2023 packages none of
 them; a consumer pins `jq` at a release the package is not). A node whose config has no `EXTRA_TOOLS` gets none of
 them and nothing of them is checked; a tool taken out of the key stays as it is. A name without a
 pin is refused, and so is `elixir` without `erlang`. Each tool is pinned in `provision.sh` by
-version and SHA-256, the download is checked before anything of it is unpacked, and each binary
-is a link in `/usr/local/bin`, which is on the PATH of every job:
+version and SHA-256 (`tree-sitter` by a git commit), the download is checked before anything of
+it is unpacked, and each binary is a link in `/usr/local/bin`, which is on the PATH of every job
+(`tree-sitter` is in the build user's cargo bin, on that PATH too):
 
 - `erlang`: Erlang/OTP 29.0.6 (`ERLANG_PIN`), built on the node from the source tarball of its
   release; the SHA-256 is the one in the release's `SHA256.txt`. Upstream publishes no Linux
@@ -905,11 +907,33 @@ is a link in `/usr/local/bin`, which is on the PATH of every job:
   the binary reads its standard library from `lib/` beside its real path. `xz` unpacks it and is
   installed with it. zig has no `--version`: its check reads `0.16.0` from `zig version`, and
   `toolchains.sh` prints `tool zig 0.16.0` from the same command.
+- `wasmtime`: wasmtime 49.0.2, the release tarball `wasmtime-v49.0.2-x86_64-linux.tar.xz` (the
+  SHA-256 is the digest of the release's asset list, `a4d6e9e3…9322`, equal to the digest of the
+  file as downloaded on 2026-12-17), in `/usr/local/wasmtime-49.0.2`, with `wasmtime` linked. It
+  asks for `GLIBC_2.28` at most. `xz` unpacks it and is installed with it. Its check reads
+  `49.0.2` from `wasmtime --version` (`wasmtime 49.0.2 (<commit> <date>)`).
+- `entaxis`: entaxis 0.7.0, the release archive `entaxis-0.7.0-x86_64-unknown-linux-gnu.tar.gz` of
+  the tag `v0.7.0+zigcore.0b0651e7.zigrealize.afc57a4c.systems.06aeef67` (the repository has a
+  second 0.7.0 tag, of another core commit, so the URL names the tag; the SHA-256 is the one of
+  the release's `.sha256` file, `f8ad51ea…f31d`, equal to the digest of the file as downloaded),
+  unpacked whole into `/usr/local/entaxis-0.7.0`, with `entaxis-systems` and `entaxis-realize`
+  linked. The binaries are static. `entaxis-systems` resolves the link to its real path and reads
+  its standard library and catalog from `systems/` beside that `bin/` (`ENTAXIS_STDLIB` overrides
+  it), so the tree stays together: `bin/`, `lib/`, `systems/`, `ui/`. Its check reads `0.7.0`
+  from `entaxis-systems --version`.
+- `tree-sitter`: the tree-sitter CLI 0.27.1, built on the node like `aep` (`EXTRA_SOURCE_PINS`,
+  drift lines `tool:tree-sitter`): `cargo +1.99.1 install --locked --force --git
+  https://github.com/tree-sitter/tree-sitter --rev 10eb5ac1…5f3a tree-sitter-cli --root
+  <store>/cargo` as the build user, after the other parts, so the node names toolchain `1.99.1` in
+  `RUST_TOOLCHAINS`. The release's binary for linux-x64 (zip and gzip alike) asks for `hypot` of
+  `GLIBC_2.35`, a version need that is not weak, and a node's glibc 2.34 refuses to load it. The
+  pin is the commit the tag `v0.27.1` names. Its check reads `tree-sitter 0.27.1` from
+  `tree-sitter --version`.
 
-`elixir`, `gleam`, `odin`, `firefox`, `jq` and `zig` are archive pins like go and node
-(`EXTRA_ARCHIVE_PINS`, drift lines `archive:elixir`, `archive:gleam`, `archive:odin`,
-`archive:firefox`, `archive:jq`, `archive:zig`). `toolchains.sh` prints one `tool` line for each of the other
-four on a machine that has it (firefox's line is above; jq has none): `tool erlang 29.0.6` (the OTP release, which `erl`
+`elixir`, `gleam`, `odin`, `firefox`, `jq`, `zig`, `wasmtime` and `entaxis` are archive pins like
+go and node (`EXTRA_ARCHIVE_PINS`, drift lines `archive:elixir`, `archive:gleam`, `archive:odin`,
+`archive:firefox`, `archive:jq`, `archive:zig`, `archive:wasmtime`, `archive:entaxis`). `toolchains.sh` prints one `tool` line for each of the other
+four on a machine that has it (firefox's line is above; jq, wasmtime, entaxis and tree-sitter have none): `tool erlang 29.0.6` (the OTP release, which `erl`
 reads from its `releases/<major>/OTP_VERSION`), `tool elixir 1.20.4-otp-29`, `tool gleam 1.19.0`
 and `tool odin dev-2026-09-nightly:a2fb372`, so `push.sh check` names a release that differs
 between the workstation and the node, and a tool only one side has. Like the `helm` line, these
