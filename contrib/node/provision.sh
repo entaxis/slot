@@ -1955,7 +1955,7 @@ slot_fetch() {
       calls "fetch slot $SLOT_VERSION $SLOT_TARGET"
     fi
   else
-    u=https://github.com/beyond10x/slot/releases/download/$SLOT_VERSION
+    u=https://github.com/entaxis/slot/releases/download/$SLOT_VERSION
     (cd "$1" && curl -fsSLO "$u/$a.tar.gz" && curl -fsSLO "$u/SHA256SUMS" &&
       grep " $a.tar.gz\$" SHA256SUMS | sha256sum -c --strict - >/dev/null &&
       tar -xzf "$a.tar.gz" --no-same-owner && chmod -R u-s,g-s "$a") || return 0

@@ -498,6 +498,9 @@ memory, that job ends, and the daemon and the other jobs keep running. systemd's
 (`stop`) stops the unit and ends every job on the node with 143. A drop-in with the same line,
 written by hand before, can be removed.
 
+The release is downloaded from `github.com/entaxis/slot`, whose first release is 0.60.0; an older
+`SLOT_VERSION` is not found there and installs nothing (`failed: slot: download or checksum ...`).
+
 `SLOT_TARGET` names which archive of the release is installed:
 `slot-<SLOT_VERSION>-x86_64-unknown-linux-gnu.tar.gz`, the default and the one a node has
 installed so far, or `slot-<SLOT_VERSION>-x86_64-unknown-linux-musl.tar.gz`, the static build,
