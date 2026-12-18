@@ -19,7 +19,7 @@ Each [release](https://github.com/entaxis/slot/releases) carries one archive per
 includes the web UI.
 
 ```console
-version=0.65.0
+version=0.65.1
 target=x86_64-unknown-linux-gnu
 base=https://github.com/entaxis/slot/releases/download/$version
 curl -LO "$base/slot-$version-$target.tar.gz"

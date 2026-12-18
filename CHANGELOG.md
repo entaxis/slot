@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.65.1 — 2026-12-18
+
 - Fixed: `slot cargo install --git` on a build node built the second commit of a repository from
   what the first had left. The daemon gave the install the tree's target directory
   (`CARGO_TARGET_DIR`: `<cache>/target/<workspace>` for a mirrored tree, `.slot-view` of the

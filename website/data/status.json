@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
   "asOf": "2026-12-18",
-  "source": "CHANGELOG.md 0.1.0 to 0.65.0 and docs/design.md sections 10 to 26",
+  "source": "CHANGELOG.md 0.1.0 to 0.65.1 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -357,7 +357,7 @@
       "area": "Remote",
       "label": "A denied git dependency keeps the job here",
       "status": "shipped",
-      "detail": "A job whose Cargo.lock names a git source on a deny list runs in this machine's pool, also when it was sent with SLOT_HOST set, and its record names the reason (0.40.0); a git dependency this machine cannot fetch with the checkout's own git settings, or cannot copy to the node, stops the job here with exit 3 and names the source, and a same-path node gets no credential settings of a checkout's git config (0.62.0); slot cargo install --git URL --rev COMMIT of a github.com repository fetches it and the git sources of its lock file here, so a node without forge credentials installs it (0.65.0).",
+      "detail": "A job whose Cargo.lock names a git source on a deny list runs in this machine's pool, also when it was sent with SLOT_HOST set, and its record names the reason (0.40.0); a git dependency this machine cannot fetch with the checkout's own git settings, or cannot copy to the node, stops the job here with exit 3 and names the source, and a same-path node gets no credential settings of a checkout's git config (0.62.0); slot cargo install --git URL --rev COMMIT of a github.com repository fetches it and the git sources of its lock file here, so a node without forge credentials installs it (0.65.0); an install builds in a directory of that one run, so a later commit never comes out with an earlier commit's code, and a fetch here prints whose git settings it uses (0.65.1).",
       "href": "/docs/remote-builds#trees-that-never-leave-this-machine"
     },
     {
