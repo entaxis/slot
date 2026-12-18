@@ -15,6 +15,7 @@ mod fresh;
 mod git_deps;
 mod git_state;
 mod go_products;
+mod install_git;
 mod local;
 mod node_view;
 mod node_wait;

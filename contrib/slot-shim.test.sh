@@ -46,6 +46,25 @@ check direct cargo clean
 check direct cargo mutants --list
 check direct cargo update
 check direct go env
-got=$(cd "$T/work" && SLOT_JOB=1 PATH="$T/shim:$T/bin:/usr/bin:/bin" "$T/shim/cargo" build)
-[ "$got" = direct ] && echo "ok   cargo build inside a job -> direct" || { echo "FAIL cargo build inside a job -> $got"; fail=1; }
+# Inside a job everything runs directly, but `cargo install --git`: slot runs it in the job with
+# the checkout's own git settings for its fetch.
+inside() {
+  want=$1
+  shift
+  got=$(cd "$T/work" && env -u SLOT_SHIM_OFF SLOT_JOB=1 PATH="$T/shim:$T/bin:/usr/bin:/bin" "$T/shim/$@")
+  if [ "$got" = "$want" ]; then
+    echo "ok   $* inside a job -> $got"
+  else
+    echo "FAIL $* inside a job -> $got, want $want"
+    fail=1
+  fi
+}
+inside direct cargo build
+inside direct cargo test --workspace
+inside direct cargo install ripgrep
+inside direct cargo install --path .
+inside direct cargo install x -- --git y
+inside pool cargo install --locked --git https://github.com/o/r --rev 0123abc x
+inside pool cargo +1.99 install --git=https://github.com/o/r x
+inside direct go install ./...
 exit $fail

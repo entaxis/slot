@@ -26,6 +26,7 @@ pub mod git_state;
 pub mod history_reset;
 pub mod hook;
 pub mod hostconfig;
+pub mod install_git;
 pub mod job_parallel;
 pub mod jobserver;
 pub mod manifest;

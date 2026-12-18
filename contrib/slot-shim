@@ -10,6 +10,9 @@
 # Directly:     cargo fmt, metadata, tree, update, fetch, clean, add, … and cargo mutants (its
 #               own builds start cargo by path), any other go or ignite subcommand, any command
 #               inside a slot job (SLOT_JOB set), SLOT_SHIM_OFF=1, or when `slot` is not on PATH.
+# Inside a job: `cargo install --git` goes through slot, which runs it in the job with the
+#               checkout's own git settings for its fetch, never the account's
+#               (crates/slot/src/install_git.rs).
 #               contrib/slot-shim.test.sh checks the routing.
 
 name=${0##*/}
@@ -36,7 +39,7 @@ real=$(command -v -- "$name") || {
   exit 127
 }
 
-if [ -n "${SLOT_JOB:-}" ] || [ -n "${SLOT_SHIM_OFF:-}" ] || ! command -v slot >/dev/null 2>&1; then
+if [ -n "${SLOT_SHIM_OFF:-}" ] || ! command -v slot >/dev/null 2>&1; then
   exec "$real" "$@"
 fi
 
@@ -50,6 +53,18 @@ for a in "$@"; do
     *) sub=$a; break ;;
   esac
 done
+
+if [ -n "${SLOT_JOB:-}" ]; then
+  if [ "$name:$sub" = cargo:install ]; then
+    for a in "$@"; do
+      case $a in
+        --) break ;;
+        --git | --git=*) exec slot run -- "$real" "$@" ;;
+      esac
+    done
+  fi
+  exec "$real" "$@"
+fi
 
 case $name:$sub in
   cargo: | cargo:fmt | cargo:metadata | cargo:locate-project | cargo:pkgid | cargo:search | \

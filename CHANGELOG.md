@@ -25,6 +25,22 @@
   daemon serves `POST /api/history-reset`. A memory wait reason now names its source and count
   (``the job needs about 59.2 GB (p90 of 20 runs of `task gate` in cir) and 4.0 GB stays free``).
   The node-mode wrapper passes `slot history` to the real slot.
+- Added: `slot cargo install --git <url> --rev <commit> [--locked] <crate>` runs on a build node
+  that holds no credential for the forge. It failed there with `failed to authenticate when
+  downloading repository`: the command has no lock file in the tree, so cargo fetched on the
+  node. Before the tree is synced the client now fetches the repository at that revision here,
+  through a scratch workspace whose dependency is the crate (`$XDG_STATE_HOME/slot/install-git/`),
+  with the checkout's own git settings as for a lock file's git sources, and with `--locked`
+  every `git+` source of the repository's own `Cargo.lock` with `cargo fetch --locked`; it copies
+  the database entries the node lacks. cargo on the node resolves that repository again on every
+  run and finds it in its database without asking the forge only for a commit id of a
+  github.com repository: `--tag`, `--branch`, no revision or another host does not leave
+  (`cargo install --git: … cargo on the node asks the forge …`, exit 3), nor does `--git` with
+  `--path`, `--registry`, `--index` or `--list`, or without a crate. A source that cannot be
+  fetched here stops the job here, named (`git dependency not here: <source>#<rev>: …`). In this
+  machine's pool, and inside a job, where the PATH shim now hands `cargo install --git` to `slot`
+  (which runs it in that job), cargo fetches with the checkout's own credential helper and URL
+  rewrites and none of the account's git configuration.
 - Tests: no test of the `b10x-slot` crate executes a script it just wrote while another test's
   fork may still hold it open for writing, which failed the spawn with `Text file busy` (seen
   once in `server::nodes`, a node stub whose poll stayed `Joining`). The stub node and the test

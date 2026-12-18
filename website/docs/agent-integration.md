@@ -77,7 +77,9 @@ copy and leave the local `target/`.
 
 Everything else runs directly: `go run`, `go mod`, `ignite check`, `ignite run`. A
 command inside a slot job (`SLOT_JOB` set) runs directly, so `slot task check` does not queue its
-cargo calls a second time. On a build node with a
+cargo calls a second time. The one exception is `cargo install --git`: the shim hands it to
+`slot`, which runs it in the job, directly too, with the checkout's own git settings for its fetch
+([`cargo install --git`](remote-builds.md#cargo-install---git)). On a build node with a
 [tree view](remote-builds.md#one-path-for-every-tree-of-a-repository) such a cargo call builds at
 the tree's real path, and a cargo call the shim sends builds in the view, into `.slot-view` in the
 tree's target directory: neither runs a test binary the other compiled. `SLOT_SHIM_OFF=1` runs

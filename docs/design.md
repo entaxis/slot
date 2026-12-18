@@ -252,7 +252,8 @@ target directory would move a default build away from the recorded directory.
    Resolved without either: the workstation fetches each git dependency with the checkout's own
    credentials and copies its cargo git database entry to the server, which needs no credential;
    a source that cannot reach the server keeps the job here (`git_deps.rs`,
-   `docs/design/remote-pool.md` § 5.8).
+   `docs/design/remote-pool.md` § 5.8). The same holds for the repository a
+   `cargo install --git` names and the sources of its own lock file (`install_git.rs`).
 3. **Build scripts and tests run arbitrary code** on the server. Accepted: same trust domain as the
    workstation. The server holds no credentials beyond the deploy key.
 4. **Server sizing is unknown.** Section 1 has busy time and concurrency, not CPU-seconds per call.

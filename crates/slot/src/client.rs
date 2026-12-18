@@ -330,7 +330,16 @@ impl Settings {
 /// Runs `argv` through the daemon and returns the exit code to use.
 pub fn run(argv: &[String], s: &Settings) -> i32 {
     if nested() {
-        return run_local(argv);
+        // A `cargo install --git` inside a job (the PATH shim sends it
+        // here) fetches with the job's checkout's own git settings, never
+        // the account's.
+        let env = if crate::install_git::names_git(argv) {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            crate::install_git::here_env(argv, git_info(&cwd).0.as_deref())
+        } else {
+            Vec::new()
+        };
+        return run_command(Command::new(&argv[0]).args(&argv[1..]).envs(env), &argv[0]);
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let CheckoutInfo {
@@ -405,6 +414,7 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
         argv,
     })
     .or_else(|| crate::git_deps::of_job(top.as_deref(), &cwd))
+    .or_else(|| crate::install_git::of_job(argv, top.as_deref(), &cwd))
     .or_else(|| crate::allow_origins::of_job(top.as_deref(), &cwd));
     // The other roots of the workspace pass the same rules: one that is
     // refused keeps the job here; one `.slot.toml` names that is missing
@@ -899,6 +909,12 @@ pub fn sync_failed(why: &str) -> String {
 fn local_fields(req: &mut Request, cwd: &Path) {
     req.cwd = cwd.to_string_lossy().into_owned();
     req.env = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
+    // A `cargo install --git` here fetches with the checkout's own git
+    // settings, never the account's (`install_git::here_env`).
+    if crate::install_git::names_git(&req.argv) {
+        let vars = crate::install_git::here_env(&req.argv, git_info(cwd).0.as_deref());
+        crate::install_git::with_vars(&mut req.env, &vars);
+    }
     req.nofile = Some(crate::proto::FileLimit::of_this_process());
 }
 
@@ -2090,6 +2106,13 @@ fn remote(
         {
             eprintln!("{line}");
         }
+    }
+    // What a `cargo install --git` fetches: the repository it names and the
+    // sources of that repository's lock file, from here too.
+    if let Some(line) = crate::install_git::carry(top, cwd, &req.argv, &lists, &target, &s.sync)
+        .map_err(|e| anyhow!("{e}"))?
+    {
+        eprintln!("{line}");
     }
     let t0 = Instant::now();
     let jobs = sync::tree_jobs_dir();

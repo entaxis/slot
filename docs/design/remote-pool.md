@@ -788,6 +788,37 @@ name for a denied host is not caught by matching; a source replacement given as 
 the command line or in a `CARGO_*` environment variable is not read; the lists can change
 between the check of an entry and the end of its copy.
 
+`cargo install --git <url> (--rev R | --tag T | --branch B) [--locked] <crate>…` names its
+sources on the command line, not in a lock file the sync sends (`install_git.rs`). Before the
+tree is synced the client writes a scratch workspace (`$XDG_STATE_HOME/slot/install-git/<digest>`,
+kept, so the next job of the same install fetches nothing) whose dependencies are the crates at
+that revision, and brings it here with the same `prepare`: `cargo fetch` with the checkout's
+`fetch_env`, from the job's directory with `--manifest-path`, so cargo reads the configuration
+and toolchain of that directory, as the install does, and never the fetched repository's.
+`cargo metadata` lists no dependency without a library, nor anything below it, so the entries
+of that workspace are read from disk (`git_deps::checked_out`): the one entry `<name>-<hash>`
+that holds the revision and has a finished checkout of it (`.cargo-ok`); a second such entry
+(another URL of the same name at the same commit) is an error, not a guess. With `--locked` the
+lock file of each crate's workspace in that checkout (the nearest `Cargo.lock` from the
+package's directory up to the checkout) is read as a checkout's own: its sources pass the deny
+check and get `prepare` with `--locked`; that lock file holds the whole graph, so a source two
+repositories down is in it. Only the repository's entry of the scratch workspace and the lock
+file's entries go to the node.
+
+cargo never locks the source of `cargo install --git`: it resolves its revision on every run
+and, online, fetches whatever its database holds, but for a commit id (`--rev` of 7 or more hex
+digits) of a github.com repository, whose commit it finds there first (cargo's GitHub fast path;
+measured 2026-12-17: `--rev` short and full installed from a copied database with every request
+blocked, `--tag` and `--branch` asked the forge and failed). So a tag, a branch, no revision, or
+a repository on another host does not leave (`cargo install --git: …`, exit 3), and without
+`--locked` and a lock file each git source of the scratch workspace's resolution passes the same
+rule, since cargo on the node resolves them again. Here, a `cargo install --git` in this
+machine's pool (`client::local_fields`) or inside a job (`client::run`, nested; the PATH shim
+sends it to `slot` instead of running it) gets `fetch_env` of its checkout in its environment:
+its own fetch takes the checkout's helper and rewrites, never `~/.gitconfig` (whose rewrite of
+github.com to ssh made cargo use the account's key). Not covered: `cargo install --git` without a
+crate name, which cargo allows for a repository with one binary package.
+
 ## 6. Jobs that stay local
 
 | class | why | how slot knows |

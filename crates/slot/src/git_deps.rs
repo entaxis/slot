@@ -131,7 +131,7 @@ pub fn valid_entry(name: &str) -> bool {
 /// `(scheme, host, path)` of a URL without `git+`, query or fragment: the
 /// host lowercased, without user and port; the path without its leading
 /// `/`. A `file` URL has an empty host and an absolute path.
-fn url_parts(url: &str) -> Option<(String, String, String)> {
+pub(crate) fn url_parts(url: &str) -> Option<(String, String, String)> {
     let url = url.split(['?', '#']).next().unwrap_or(url);
     let (scheme, rest) = url.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
@@ -1216,6 +1216,65 @@ fn idx_contains(f: &std::fs::File, want: &[u8]) -> bool {
     false
 }
 
+/// Where cargo checked the `git+` source `s` out of this machine's database
+/// `db`: the one entry `<name>-<hash>` there that holds the source's
+/// revision and has a finished checkout of it
+/// (`<checkouts>/<entry>/<abbreviated revision>/.cargo-ok`), and that
+/// checkout. For a source `cargo metadata` does not list. An error when no
+/// entry does, or more than one: another URL's entry of the same name and
+/// commit cannot be told from the source's own without cargo naming it.
+pub fn checked_out(db: &Path, s: &Source) -> Result<(String, PathBuf), String> {
+    let checkouts = db.with_file_name("checkouts");
+    let prefix = format!("{}-", s.name.to_ascii_lowercase());
+    let rev = s.rev.to_ascii_lowercase();
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    for e in std::fs::read_dir(db).into_iter().flatten().flatten() {
+        let entry = e.file_name().to_string_lossy().into_owned();
+        // `<name>-<hash>`: a hash with a `-` is another name's.
+        let ours = entry
+            .to_ascii_lowercase()
+            .strip_prefix(&prefix)
+            .is_some_and(|hash| !hash.is_empty() && !hash.contains('-'));
+        if !ours || !valid_entry(&entry) || !has_object(&db.join(&entry), &rev) {
+            continue;
+        }
+        let checkout = std::fs::read_dir(checkouts.join(&entry))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|c| c.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.len() >= 7 && rev.starts_with(&n.to_ascii_lowercase()))
+                    && p.join(".cargo-ok").is_file()
+            });
+        if let Some(dir) = checkout {
+            found.push((entry, dir));
+        }
+    }
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => Err(format!(
+            "no entry of {} has a checkout of {}#{}",
+            db.display(),
+            s.url,
+            s.rev
+        )),
+        _ => Err(format!(
+            "entries {} of {} each hold {}#{}: which one is its own cannot be told",
+            found
+                .iter()
+                .map(|(e, _)| e.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            db.display(),
+            s.url,
+            s.rev
+        )),
+    }
+}
+
 /// A database entry the node needs, with the revision it must hold.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Wanted {
@@ -1391,17 +1450,32 @@ pub fn metadata_entries(json: &str, checkouts: &Path) -> Vec<(String, String)> {
     out
 }
 
-/// What `cargo metadata --offline` in `dir` says about its git sources.
+/// A cargo command for the lock file of `d` ([`cargo_cmd`]): in its
+/// directory, or in [`Pending::from`] with `--manifest-path` naming the
+/// lock file's workspace.
+fn cargo_for(cargo: &[String], d: &Pending, args: &[&str], env: &[(String, String)]) -> Command {
+    match &d.from {
+        None => cargo_cmd(cargo, &d.dir, args, env),
+        Some(cwd) => {
+            let mut c = cargo_cmd(cargo, cwd, args, env);
+            c.arg("--manifest-path").arg(d.dir.join("Cargo.toml"));
+            c
+        }
+    }
+}
+
+/// What `cargo metadata --offline` says about the git sources of the lock
+/// file of `d`.
 fn cargo_entries(
     cargo: &[String],
-    dir: &Path,
+    d: &Pending,
     checkouts: &Path,
     env: &[(String, String)],
     deadline: Instant,
 ) -> Option<Vec<(String, String)>> {
-    let mut c = cargo_cmd(
+    let mut c = cargo_for(
         cargo,
-        dir,
+        d,
         &["metadata", "--format-version", "1", "--locked", "--offline"],
         env,
     );
@@ -1459,6 +1533,18 @@ pub struct Pending {
     /// Git dependencies of its workspace's members the lock file does not
     /// name (`unlocked`): the lock file is out of date.
     pub unlocked: Vec<String>,
+    /// Where cargo runs for this lock file when not in `dir`: there, with
+    /// `--manifest-path <dir>/Cargo.toml`, so it reads that directory's
+    /// cargo configuration and toolchain. The job's directory for the
+    /// repository a `cargo install --git` names (`install_git`), whose
+    /// configuration the install reads, not the repository's.
+    pub from: Option<PathBuf>,
+    /// `cargo metadata` of this workspace lists none of its git sources:
+    /// its dependencies are packages without a library, as the ones
+    /// `cargo install --git` names are, which cargo lists as no
+    /// dependency, nor anything below them. Each source's entry is then
+    /// the one cargo checked it out of ([`checked_out`]).
+    pub by_checkout: bool,
 }
 
 /// What `prepare` brought here.
@@ -1494,7 +1580,13 @@ pub fn prepare(
     for d in pending {
         let dir = &d.dir;
         let entries = |sources: &[Source]| -> Vec<Option<String>> {
-            let Some(map) = cargo_entries(cargo, dir, &checkouts, env, deadline) else {
+            if d.by_checkout {
+                return sources
+                    .iter()
+                    .map(|s| checked_out(db, s).ok().map(|(e, _)| e))
+                    .collect();
+            }
+            let Some(map) = cargo_entries(cargo, d, &checkouts, env, deadline) else {
                 return vec![None; sources.len()];
             };
             sources
@@ -1517,7 +1609,7 @@ pub fn prepare(
         if !d.unlocked.is_empty() || have.iter().any(Option::is_none) {
             let lock = dir.join("Cargo.lock");
             let before = std::fs::read(&lock).ok();
-            let mut c = cargo_cmd(cargo, dir, crate::cargo_fetch::fetch_args(locked), env);
+            let mut c = cargo_for(cargo, d, crate::cargo_fetch::fetch_args(locked), env);
             let failed = match run_bounded(&mut c, deadline) {
                 Ok((true, _, _)) => None,
                 Ok((false, _, tail)) => Some(tail),
@@ -1689,6 +1781,8 @@ fn pending(top: &Path, locks: &Locks, cargo: &[String], deadline: Instant) -> Ve
             dir: dir.clone(),
             sources: sources.clone(),
             unlocked: Vec::new(),
+            from: None,
+            by_checkout: false,
         })
         .collect();
     let plain: Vec<&PathBuf> = locks
@@ -1707,6 +1801,8 @@ fn pending(top: &Path, locks: &Locks, cargo: &[String], deadline: Instant) -> Ve
                 dir: dir.clone(),
                 sources: Vec::new(),
                 unlocked,
+                from: None,
+                by_checkout: false,
             });
         }
     }
@@ -1784,19 +1880,38 @@ pub fn carry(
             return Err(why);
         }
     }
-    if p.wanted.is_empty() {
+    send(&p.wanted, &db, &locks, &lk, r, b, t0, deadline)
+}
+
+/// Puts `wanted` into the node's database: asks the node which entries it
+/// lacks and copies those from this machine's database `db`, each after
+/// the lists are read again and `locks` checked against them (a source
+/// denied since the first check, or since the entry before, is not sent).
+/// The line to print when something was copied (`t0` the start of the
+/// whole step), `Ok(None)` when nothing had to be; an error keeps the job
+/// here.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send(
+    wanted: &[Wanted],
+    db: &Path,
+    locks: &Locks,
+    lk: &Lookup,
+    r: &sync::Remote<'_>,
+    b: &sync::Bounds,
+    t0: Instant,
+    deadline: Instant,
+) -> Result<Option<String>, String> {
+    if wanted.is_empty() {
         return Ok(None);
     }
     let not_sent = |e: String| format!("{NOT_HERE_PREFIX}not copied to {}: {e}", r.host);
-    let missing = ask_node(r, &p.wanted, deadline).map_err(not_sent)?;
+    let missing = ask_node(r, wanted, deadline).map_err(not_sent)?;
     if missing.is_empty() {
         return Ok(None);
     }
-    // The lists are read again before each entry is copied: a source
-    // denied since the check above, or since the entry before, is not sent.
     let recheck = || {
         let now = self::lists().map_err(|e| format!("{REASON_PREFIX}list unreadable ({e})"))?;
-        check_with(&locks, &now, &lk).map_or(Ok(()), Err)
+        check_with(locks, &now, lk).map_or(Ok(()), Err)
     };
     let copy = |entry: &str| {
         sync::copy_db_entry(&db.join(entry), entry, r, b)
@@ -2026,6 +2141,8 @@ mod tests {
                 dir: dir.clone(),
                 sources: sources.clone(),
                 unlocked: Vec::new(),
+                from: None,
+                by_checkout: false,
             })
             .collect()
     }
@@ -3118,5 +3235,60 @@ mod tests {
             "fails closed"
         );
         assert_eq!(check(&l, &DenyLists::default()), None, "no list, no check");
+    }
+
+    /// A source `cargo metadata` does not list is found by its checkout:
+    /// the one entry of its name that holds the revision and has a
+    /// finished checkout of it. Another name's entry, one without the
+    /// revision and an unfinished checkout do not count; a second entry
+    /// of the same name with the revision and a checkout makes it unclear.
+    #[test]
+    fn a_source_metadata_does_not_list_is_found_by_its_checkout() {
+        let t = tempfile::tempdir().unwrap();
+        let rev = format!("abcdef1{}", "0".repeat(33));
+        let home = t.path().join("cargo");
+        let db = home.join("git/db");
+        let entry = |name: &str, holds: bool, checkout: Option<&str>| {
+            let dir = db.join(name);
+            std::fs::create_dir_all(dir.join("objects/ab")).unwrap();
+            if holds {
+                std::fs::write(dir.join("objects/ab").join(&rev[2..]), "").unwrap();
+            }
+            if let Some(short) = checkout {
+                let c = home.join("git/checkouts").join(name).join(short);
+                std::fs::create_dir_all(&c).unwrap();
+                std::fs::write(c.join(".cargo-ok"), "").unwrap();
+            }
+        };
+        let s = Source::parse(&format!(
+            "git+https://github.com/o/Tool.git?rev=abcdef1#{rev}"
+        ))
+        .unwrap();
+        entry("tool-extra-0123456789abcdef", true, Some("abcdef1"));
+        entry("tool-1111111111111111", false, Some("abcdef1"));
+        entry("tool-2222222222222222", true, None);
+        let half = home.join("git/checkouts/tool-2222222222222222/abcdef1");
+        std::fs::create_dir_all(&half).unwrap();
+        assert!(
+            checked_out(&db, &s)
+                .unwrap_err()
+                .starts_with("no entry of "),
+            "none counts"
+        );
+        entry("tool-3333333333333333", true, Some("abcdef1"));
+        assert_eq!(
+            checked_out(&db, &s),
+            Ok((
+                "tool-3333333333333333".to_string(),
+                home.join("git/checkouts/tool-3333333333333333/abcdef1")
+            ))
+        );
+        entry("tool-4444444444444444", true, Some("abcdef10"));
+        let e = checked_out(&db, &s).unwrap_err();
+        assert!(
+            e.contains("tool-3333333333333333, tool-4444444444444444")
+                || e.contains("tool-4444444444444444, tool-3333333333333333"),
+            "{e}"
+        );
     }
 }

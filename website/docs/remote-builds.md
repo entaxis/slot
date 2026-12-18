@@ -865,6 +865,49 @@ The job gets no `CARGO_NET_OFFLINE`: it would change the compile cache's key (se
 cargo on the server still downloads registry crates it lacks. The server needs slot 0.39.0 or
 later for `slot shell` to admit the probe (`slot __cargo-git`) and the copy.
 
+### `cargo install --git`
+
+`cargo install --git` has no lock file in the tree: cargo fetches the repository it names, and the
+git sources of that repository's own `Cargo.lock`, where it runs. Sent to a server, that is a
+fetch on the server, which fails for a private forge (`failed to authenticate when downloading
+repository`). So the client fetches here, before the tree is synced:
+
+```sh
+slot cargo install --git https://github.com/org/tool.git --rev 3f2a9c1 --locked tool --root .run/tool
+```
+
+- The repository, at the revision `--rev` names, through a scratch workspace whose one dependency
+  is the crate (`$XDG_STATE_HOME/slot/install-git/`): `cargo fetch` there fetches it into the
+  database entry `cargo install` uses, with the checkout's own git settings, as above.
+- With `--locked`, every `git+` source of the repository's own `Cargo.lock` (the lock file of the
+  package's workspace in its checkout), with `cargo fetch --locked`. A lock file names the whole
+  graph, so the source of a dependency of a dependency is in it.
+- cargo here runs in the job's directory with `--manifest-path`: it reads the cargo configuration
+  and toolchain the install reads, not the repository's.
+
+The entries the server lacks are copied, as above. A source that cannot be fetched here stops
+the job before anything is sent, named with its revision (`git dependency not here: …`); a source
+on a deny list keeps the job here.
+
+cargo resolves the revision of `cargo install --git` again on every run, and finds it in its
+database without asking the forge only when it is a commit id (`--rev` with at least 7 hex
+digits) of a github.com repository. For a tag, a branch, no revision, or a repository on another
+host it asks the forge whatever its database holds, and fails on a server without a credential.
+Such a job does not leave, and says why:
+
+```text
+slot: remote build on buildbox did not start (cargo install --git: https://github.com/org/tool.git --tag v1: cargo on the node asks the forge where --tag v1 points whatever its database holds; name a commit of a github.com repository with --rev); the job did not run (…)
+```
+
+So does `--git` with `--path`, `--registry`, `--index` or `--list`, more than one of `--rev`,
+`--tag` and `--branch`, or no crate. Without `--locked` cargo on the server resolves the
+package's dependencies again, and each git source it resolves passes the same rule.
+
+Here, in this machine's pool or inside a job (the [PATH shim](agent-integration.md) sends a
+`cargo install --git` inside a job through `slot`, which runs it in that job), cargo fetches
+itself, with the same environment as the fetch above: git with the checkout's own credential
+helper and URL rewrites, and none of your account's or the system's git configuration.
+
 ## What the job wrote or deleted comes back
 
 After a job on the server, the tree here holds what the job left in its tree there, so a
