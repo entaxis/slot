@@ -25,6 +25,10 @@
   a checkout `slot: cargo install --git: no checkout, so no git settings: the fetch runs with no
   credential`. Before it nothing showed whether a run fetched with the checkout's helper or the
   account's; slot printed a line only when it copied database entries to a node.
+- Docs: "Remote builds" names what still gives `cargo install --git` a kept target directory,
+  where cargo installs the first commit's code for every later commit: `--target-dir` or
+  `--config build.target-dir=…` on the command, and `build.target-dir` in
+  `$CARGO_HOME/config.toml`. It holds a script of three commits that shows it with cargo alone.
 
 ## 0.65.0 — 2026-12-18
 

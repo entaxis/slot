@@ -918,6 +918,47 @@ built. The install of a second commit then came out with the first commit's code
 error unless a dependency changed too. The compile cache still serves an install. A directory
 the command names itself with `--target-dir` is used as cargo uses it.
 
+That is cargo's behaviour, with or without slot, and slot only keeps from the install what the
+server, a tree view, a sandbox or the environment would name. Three ways of naming a kept
+directory still reach cargo, and each gives a later commit the first commit's code (cargo
+1.100.1):
+
+- `--target-dir <dir>` on the command,
+- `--config build.target-dir=<dir>` on the command,
+- `build.target-dir` in `$CARGO_HOME/config.toml`. `cargo install --git` does not read a
+  `.cargo/config.toml` of the directory it runs in.
+
+Three commits of one repository show it, in an empty directory and without slot. Each changes
+only the library `fx-lib` that the installed `fx-cli` prints:
+
+```sh
+w=$PWD
+mkdir -p repo/lib/src repo/cli/src && cd repo && git init -q
+printf '[workspace]\nresolver = "2"\nmembers = ["lib", "cli"]\n' > Cargo.toml
+printf '[package]\nname = "fx-lib"\nversion = "0.1.0"\nedition = "2021"\n' > lib/Cargo.toml
+printf '[package]\nname = "fx-cli"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\nfx-lib = { path = "../lib" }\n' > cli/Cargo.toml
+printf 'fn main() {\n    println!("{}", fx_lib::SAYS);\n}\n' > cli/src/main.rs
+for r in a b c; do
+  printf 'pub const SAYS: &str = "revision %s";\n' "$r" > lib/src/lib.rs
+  git add . && git commit -qm "$r"
+  rev=$(git rev-parse HEAD)
+  CARGO_TARGET_DIR=$w/kept cargo install -q --git "file://$w/repo" --rev "$rev" fx-cli --root "$w/kept-$r"
+  cargo install -q --git "file://$w/repo" --rev "$rev" fx-cli --root "$w/own-$r"
+  echo "$r: kept directory: $("$w/kept-$r/bin/fx-cli"), cargo's own: $("$w/own-$r/bin/fx-cli")"
+done
+```
+
+```text
+a: kept directory: revision a, cargo's own: revision a
+b: kept directory: revision a, cargo's own: revision b
+c: kept directory: revision a, cargo's own: revision c
+```
+
+In the kept directory cargo compiles nothing for `b` and `c` and exits 0. When a later commit
+also changes what a member depends on, that member is compiled again, against the library of the
+first commit, and the install fails instead (`error[E0432]: unresolved import` of an item the
+first commit lacks). Give `cargo install --git` no kept target directory, or one per commit.
+
 ## What the job wrote or deleted comes back
 
 After a job on the server, the tree here holds what the job left in its tree there, so a

@@ -36,6 +36,8 @@ This file holds what is specific to slot; the rules of the Entaxis organization 
 - The daemon never forwards the client's values of `MAKEFLAGS`, `MFLAGS`, `CARGO_MAKEFLAGS` or
   `CARGO_BUILD_JOBS`: they would bypass the pool. With `slot job-parallel` on it sets
   `CARGO_BUILD_JOBS` and `MAKEFLAGS=-j` itself and leaves the pool's jobserver out of the job.
+- A `cargo install --git` gets no target directory (`install_git.rs`, 'No target directory'); never
+  export one to it.
 - Remote mode forwards only variables a toolchain's `client_env` admits, plus names listed in
   `SLOT_ENV`. Credentials never cross: a name that looks like one stays even when listed
   (`toolchain::credential`).
