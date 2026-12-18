@@ -1918,12 +1918,17 @@ pub(crate) fn send(
             .map_err(|e| not_sent(format!("{entry}: {e:#}")))
     };
     copy_each(&missing, recheck, copy)?;
-    Ok(Some(format!(
-        "slot: git dependencies: {} copied to {} in {:.1} s",
+    Ok(Some(copied_line(
         missing.len(),
         r.host,
-        t0.elapsed().as_secs_f64()
+        t0.elapsed().as_secs_f64(),
     )))
+}
+
+/// The line [`send`] prints when it copied `entries` database entries to
+/// `host` in `secs` seconds.
+pub(crate) fn copied_line(entries: usize, host: &str, secs: f64) -> String {
+    format!("slot: git dependencies: {entries} copied to {host} in {secs:.1} s")
 }
 
 #[cfg(test)]

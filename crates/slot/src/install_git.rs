@@ -35,7 +35,8 @@
 //! A job here (in this machine's pool, or a `cargo install --git` inside a
 //! job, which the PATH shim hands to `slot`, and `slot` runs in that job):
 //! cargo fetches itself, with the environment of that fetch for the job's
-//! checkout ([`here_env`]).
+//! checkout ([`here_env`]), and slot prints which checkout's settings that
+//! is ([`here_line`]).
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -622,19 +623,85 @@ pub fn carry(
     )
 }
 
-/// The variables a `cargo install --git` that runs on this machine gets
-/// beside the job's environment: the environment of the fetch of
-/// `git_deps` for the checkout at `top` (`git_deps::fetch_env` of its own
-/// credential and URL settings). cargo then fetches the repository and the
-/// git sources of its lock file with git, the checkout's credential helper
-/// and URL rewrites, and never with the account's or the system's git
-/// configuration. Empty for any other command; without a checkout, no
-/// settings: a fetch without a credential.
-pub fn here_env(argv: &[String], top: Option<&Path>) -> Vec<(String, String)> {
+/// What a `cargo install --git` that runs on this machine gets, and the
+/// line slot prints for it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Here {
+    /// The variables beside the job's environment.
+    pub env: Vec<(String, String)>,
+    /// Where they came from ([`here_line`]), for stderr.
+    pub line: String,
+}
+
+/// What a `cargo install --git` that runs on this machine gets beside the
+/// job's environment: the environment of the fetch of `git_deps` for the
+/// checkout at `top` (`git_deps::fetch_env` of its own credential and URL
+/// settings). cargo then fetches the repository and the git sources of its
+/// lock file with git, the checkout's credential helper and URL rewrites,
+/// and never with the account's or the system's git configuration. `None`
+/// for any other command; without a checkout, no settings: a fetch without
+/// a credential.
+pub fn here_env(argv: &[String], top: Option<&Path>) -> Option<Here> {
     if !names_git(argv) {
-        return Vec::new();
+        return None;
     }
-    git_deps::fetch_env(&top.map(git_deps::checkout_git_settings).unwrap_or_default())
+    let settings = top.map(git_deps::checkout_git_settings).unwrap_or_default();
+    Some(Here {
+        env: git_deps::fetch_env(&settings),
+        line: here_line(top, &settings),
+    })
+}
+
+/// The line slot prints when a `cargo install --git` here gets the git
+/// settings `settings` (`git_deps::checkout_git_settings`) of the checkout
+/// at `top`: the checkout, the name of each credential helper it names
+/// ([`helper_name`]) and the number of its URL rewrites; without a
+/// checkout, that the fetch runs with no credential. No setting's value
+/// beyond a helper's name is printed.
+pub fn here_line(top: Option<&Path>, settings: &[(String, String)]) -> String {
+    let Some(top) = top else {
+        return "slot: cargo install --git: no checkout, so no git settings: \
+                the fetch runs with no credential"
+            .to_string();
+    };
+    let mut helpers: Vec<String> = Vec::new();
+    for (key, value) in settings {
+        if key.starts_with("credential.")
+            && key.ends_with(".helper")
+            && let Some(name) = helper_name(value)
+            && !helpers.contains(&name)
+        {
+            helpers.push(name);
+        }
+    }
+    let helper = match helpers.len() {
+        0 => "no credential helper (the fetch runs with no credential)".to_string(),
+        1 => format!("credential helper {}", helpers[0]),
+        _ => format!("credential helpers {}", helpers.join(", ")),
+    };
+    let rewrites = settings
+        .iter()
+        .filter(|(key, _)| key.starts_with("url.") && key.ends_with(".insteadof"))
+        .count();
+    format!(
+        "slot: cargo install --git: git settings of {}: {helper}, {rewrites} URL rewrite{}",
+        top.display(),
+        if rewrites == 1 { "" } else { "s" }
+    )
+}
+
+/// The name [`here_line`] prints for the credential helper `value`: its
+/// first word, the program (or `!` and the first word of a shell command),
+/// never what follows it, which may hold a token. A first word that may
+/// itself hold a credential (`@`, `:` or `=`: a URL's user information, an
+/// assignment) is not printed. `None` for an empty value, which only
+/// clears the helpers before it.
+fn helper_name(value: &str) -> Option<String> {
+    let word = value.split_whitespace().next()?;
+    if word.contains(['@', ':', '=']) {
+        return Some("(name not shown)".to_string());
+    }
+    Some(word.to_string())
 }
 
 /// `env` (`NAME=value` entries) with each of `vars` set, in place of an
@@ -924,33 +991,44 @@ mod tests {
         );
     }
 
+    /// `git -C repo <args>`, which has to succeed.
+    fn git(repo: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// A value of `key` in `env`.
+    fn var<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        env.iter().find(|(n, _)| n == key).map(|(_, v)| v.as_str())
+    }
+
+    /// A token-like string in a helper's value (too short for a real one).
+    const TOKEN: &str = "ghs_testtoken0123456789";
+
     #[test]
     fn a_job_here_gets_the_fetch_environment_of_its_checkout() {
         let t = tempfile::tempdir().unwrap();
         let repo = t.path();
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(["init", "-q"])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        let set = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args([
+        git(repo, &["init", "-q"]);
+        git(
+            repo,
+            &[
                 "config",
                 "url.file:///srv/forge/.insteadOf",
                 "https://github.com/o/",
-            ])
-            .output()
-            .unwrap();
-        assert!(set.status.success());
+            ],
+        );
         let cmd = argv(&format!(
             "cargo install --git {URL} --rev d0572a47 spec-cli"
         ));
-        let env = here_env(&cmd, Some(repo));
-        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        let here = here_env(&cmd, Some(repo)).unwrap();
+        let env = here.env;
+        let get = |k: &str| var(&env, k);
         assert_eq!(get("GIT_CONFIG_GLOBAL"), Some("/dev/null"));
         assert_eq!(get("CARGO_NET_GIT_FETCH_WITH_CLI"), Some("true"));
         assert_eq!(get("GIT_CONFIG_COUNT"), Some("1"));
@@ -960,17 +1038,15 @@ mod tests {
         );
         assert_eq!(get("GIT_CONFIG_VALUE_0"), Some("https://github.com/o/"));
         assert_eq!(
-            here_env(&argv("cargo install ripgrep"), Some(repo)),
-            Vec::new()
+            here.line,
+            format!(
+                "slot: cargo install --git: git settings of {}: no credential helper \
+                 (the fetch runs with no credential), 1 URL rewrite",
+                repo.display()
+            ),
+            "a checkout without a helper"
         );
-        assert_eq!(
-            here_env(&cmd, None)
-                .iter()
-                .find(|(n, _)| n == "GIT_CONFIG_COUNT")
-                .map(|(_, v)| v.as_str()),
-            Some("0"),
-            "no checkout: no settings"
-        );
+        assert_eq!(here_env(&argv("cargo install ripgrep"), Some(repo)), None);
 
         let mut job = argv("GIT_CONFIG_GLOBAL=/srv/u/.gitconfig PATH=/bin GIT_CONFIG_COUNT=3");
         with_vars(&mut job, &env);
@@ -982,5 +1058,113 @@ mod tests {
         );
         assert!(job.contains(&"GIT_CONFIG_COUNT=1".to_string()), "{job:?}");
         assert!(job.contains(&"PATH=/bin".to_string()), "{job:?}");
+    }
+
+    #[test]
+    fn a_job_here_names_the_checkout_its_helper_and_its_rewrites() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path();
+        git(repo, &["init", "-q"]);
+        let key = "credential.https://github.com.helper";
+        let helper = format!("!f() {{ echo username=x-access-token; echo password={TOKEN}; }}; f");
+        git(repo, &["config", "--add", key, ""]);
+        git(repo, &["config", "--add", key, &helper]);
+        for base in ["https://github.com/entaxis/", "https://github.com/o/"] {
+            git(repo, &["config", &format!("url.{base}.insteadOf"), base]);
+        }
+        let cmd = argv(&format!(
+            "cargo install --git {URL} --rev d0572a47 spec-cli"
+        ));
+        let here = here_env(&cmd, Some(repo)).unwrap();
+        assert_eq!(
+            here.line,
+            format!(
+                "slot: cargo install --git: git settings of {}: credential helper !f(), \
+                 2 URL rewrites",
+                repo.display()
+            )
+        );
+        assert!(!here.line.contains(TOKEN), "{}", here.line);
+        assert_eq!(var(&here.env, "GIT_CONFIG_COUNT"), Some("4"));
+        assert_eq!(var(&here.env, "GIT_CONFIG_VALUE_1"), Some(helper.as_str()));
+    }
+
+    #[test]
+    fn a_job_here_without_a_checkout_fetches_with_no_credential() {
+        let cmd = argv(&format!(
+            "cargo install --git {URL} --rev d0572a47 spec-cli"
+        ));
+        let here = here_env(&cmd, None).unwrap();
+        assert_eq!(
+            here.line,
+            "slot: cargo install --git: no checkout, so no git settings: \
+             the fetch runs with no credential"
+        );
+        assert_eq!(var(&here.env, "GIT_CONFIG_COUNT"), Some("0"));
+        assert_eq!(var(&here.env, "GIT_CONFIG_GLOBAL"), Some("/dev/null"));
+    }
+
+    #[test]
+    fn a_helper_is_named_by_its_program_and_never_by_its_token() {
+        let program = "/usr/lib/git-core/git-credential-bot";
+        for (value, name) in [
+            (format!("{program} --token {TOKEN}"), Some(program)),
+            (format!("{program}\t{TOKEN}"), Some(program)),
+            (format!("!echo password={TOKEN}"), Some("!echo")),
+            (
+                "store --file /srv/u/.git-credentials".to_string(),
+                Some("store"),
+            ),
+            (
+                format!("https://x-access-token:{TOKEN}@github.com"),
+                Some("(name not shown)"),
+            ),
+            (format!("password={TOKEN}"), Some("(name not shown)")),
+            (String::new(), None),
+            ("  ".to_string(), None),
+        ] {
+            assert_eq!(helper_name(&value).as_deref(), name, "{value}");
+        }
+
+        let settings: Vec<(String, String)> = [
+            ("credential.helper", format!("{program} --token {TOKEN}")),
+            ("credential.https://github.com.helper", String::new()),
+            (
+                "credential.https://github.com.helper",
+                format!("!echo password={TOKEN}"),
+            ),
+            (
+                "credential.https://forge.example.helper",
+                format!("{program} {TOKEN}"),
+            ),
+            (
+                "url.https://github.com/o/.insteadof",
+                "https://github.com/o/".to_string(),
+            ),
+            (
+                "url.https://github.com/o/.pushinsteadof",
+                "ssh://github.com/o/".to_string(),
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let line = here_line(Some(Path::new("/srv/w/slot")), &settings);
+        assert_eq!(
+            line,
+            format!(
+                "slot: cargo install --git: git settings of /srv/w/slot: credential helpers \
+                 {program}, !echo, 1 URL rewrite"
+            )
+        );
+        assert!(!line.contains(TOKEN), "{line}");
+    }
+
+    #[test]
+    fn a_job_on_a_node_prints_the_entries_it_copied() {
+        assert_eq!(
+            git_deps::copied_line(2, "build-1d", 0.4321),
+            "slot: git dependencies: 2 copied to build-1d in 0.4 s"
+        );
     }
 }

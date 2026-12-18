@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Added: a `cargo install --git` that fetches on this machine (in this machine's pool, or inside
+  a job through the PATH shim) prints which git settings it fetches with:
+  `slot: cargo install --git: git settings of <checkout>: credential helper <name>, <n> URL
+  rewrites`, the helper named by its first word only, so a token in its value never shows; without
+  a checkout `slot: cargo install --git: no checkout, so no git settings: the fetch runs with no
+  credential`. Before it nothing showed whether a run fetched with the checkout's helper or the
+  account's; slot printed a line only when it copied database entries to a node.
+
 ## 0.65.0 — 2026-12-18
 
 - Fixed: after `slot cancel` of a client whose job waited on a node, `slot status` still listed

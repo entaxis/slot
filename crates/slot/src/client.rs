@@ -332,13 +332,15 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
     if nested() {
         // A `cargo install --git` inside a job (the PATH shim sends it
         // here) fetches with the job's checkout's own git settings, never
-        // the account's.
-        let env = if crate::install_git::names_git(argv) {
+        // the account's, and says whose.
+        let mut env = Vec::new();
+        if crate::install_git::names_git(argv) {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            crate::install_git::here_env(argv, git_info(&cwd).0.as_deref())
-        } else {
-            Vec::new()
-        };
+            if let Some(here) = crate::install_git::here_env(argv, git_info(&cwd).0.as_deref()) {
+                eprintln!("{}", here.line);
+                env = here.env;
+            }
+        }
         return run_command(Command::new(&argv[0]).args(&argv[1..]).envs(env), &argv[0]);
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -910,10 +912,12 @@ fn local_fields(req: &mut Request, cwd: &Path) {
     req.cwd = cwd.to_string_lossy().into_owned();
     req.env = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
     // A `cargo install --git` here fetches with the checkout's own git
-    // settings, never the account's (`install_git::here_env`).
-    if crate::install_git::names_git(&req.argv) {
-        let vars = crate::install_git::here_env(&req.argv, git_info(cwd).0.as_deref());
-        crate::install_git::with_vars(&mut req.env, &vars);
+    // settings, never the account's, and says whose (`install_git::here_env`).
+    if crate::install_git::names_git(&req.argv)
+        && let Some(here) = crate::install_git::here_env(&req.argv, git_info(cwd).0.as_deref())
+    {
+        eprintln!("{}", here.line);
+        crate::install_git::with_vars(&mut req.env, &here.env);
     }
     req.nofile = Some(crate::proto::FileLimit::of_this_process());
 }

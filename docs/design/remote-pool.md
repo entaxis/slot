@@ -816,7 +816,10 @@ rule, since cargo on the node resolves them again. Here, a `cargo install --git`
 machine's pool (`client::local_fields`) or inside a job (`client::run`, nested; the PATH shim
 sends it to `slot` instead of running it) gets `fetch_env` of its checkout in its environment:
 its own fetch takes the checkout's helper and rewrites, never `~/.gitconfig` (whose rewrite of
-github.com to ssh made cargo use the account's key). Not covered: `cargo install --git` without a
+github.com to ssh made cargo use the account's key). It prints on stderr the checkout it took the
+settings from, the first word of each credential helper the checkout names (a helper's value can
+hold a token) and the number of its URL rewrites, or that the fetch runs with no credential when
+there is no checkout (`install_git::here_line`). Not covered: `cargo install --git` without a
 crate name, which cargo allows for a repository with one binary package.
 
 ## 6. Jobs that stay local
