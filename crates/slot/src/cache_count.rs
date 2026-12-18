@@ -587,10 +587,17 @@ mod tests {
     /// `RecordStats` answer and returns the frames it got.
     fn server(path: &Path) -> std::thread::JoinHandle<Vec<Vec<u8>>> {
         let l = UnixListener::bind(path).unwrap();
+        serve(move || l.accept().unwrap().0)
+    }
+
+    /// [`server`] over the connections `accept` gives.
+    fn serve<S: Read + Write>(
+        accept: impl Fn() -> S + Send + 'static,
+    ) -> std::thread::JoinHandle<Vec<Vec<u8>>> {
         std::thread::spawn(move || {
             // The first connection is `Counter::start`'s probe.
-            drop(l.accept().unwrap());
-            let (mut s, _) = l.accept().unwrap();
+            drop(accept());
+            let mut s = accept();
             let mut all = Vec::new();
             let mut len = [0u8; 4];
             while read_full(&mut s, &mut len).unwrap() {
@@ -639,6 +646,31 @@ mod tests {
         assert_eq!(answers, [[0, 0, 0, 4, 12, 0, 0, 0]; 2]);
         drop(counter);
         assert!(!dir.path().join("listen").exists());
+    }
+
+    /// A server at a port, as a node's is, is reached and counted like one
+    /// at a socket.
+    #[test]
+    fn clients_of_a_server_at_a_port_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let got = serve(move || l.accept().unwrap().0);
+        let counter = Counter::start(&dir.path().join("listen"), &Upstream::Port(port)).unwrap();
+        let want = CacheCounts {
+            hits: 2,
+            ..CacheCounts::default()
+        };
+        let stats = stats_frame(&want, &[("Rust", 2, 0)]);
+        let mut c = UnixStream::connect(dir.path().join("listen")).unwrap();
+        c.write_all(&(stats.len() as u32).to_be_bytes()).unwrap();
+        c.write_all(&stats).unwrap();
+        let mut a = [0u8; 8];
+        read_full(&mut c, &mut a).unwrap();
+        assert_eq!(a, [0, 0, 0, 4, 12, 0, 0, 0]);
+        assert_eq!(counter.counts(), want);
+        c.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(got.join().unwrap(), [stats]);
     }
 
     /// A server that refuses a frame over its limit, as sccache's does over
@@ -716,10 +748,13 @@ mod tests {
         assert!(!out.exists());
     }
 
+    /// The command keeps the sccache address it had: this process's, which
+    /// is a socket of the job's own when the tests run in a counted job.
     #[test]
     fn without_a_server_the_command_runs_uncounted() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("counts.json");
+        let had = std::env::var(UDS_ENV).unwrap_or_default();
         let code = run(
             &dir.path().join("listen"),
             &Upstream::Uds(dir.path().join("none")),
@@ -727,7 +762,9 @@ mod tests {
             &[
                 "sh".into(),
                 "-c".into(),
-                format!("test -z \"${UDS_ENV}\" && exit 3").into(),
+                format!("test \"${UDS_ENV}\" = \"$1\" && exit 3").into(),
+                "sh".into(),
+                had.into(),
             ],
         );
         assert_eq!(code, 3);

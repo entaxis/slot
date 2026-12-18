@@ -29,6 +29,20 @@
   where cargo installs the first commit's code for every later commit: `--target-dir` or
   `--config build.target-dir=…` on the command, and `build.target-dir` in
   `$CARGO_HOME/config.toml`. It holds a script of three commits that shows it with cargo alone.
+- Tests: four tests of the `b10x-slot` crate failed when `cargo test` ran as a job in a tree
+  view, one every time and three now and then, and passed in `task check`, whose cargo runs at
+  the tree's real path. A job in a tree view carries the socket of its own compile cache counter
+  (`SCCACHE_SERVER_UDS`), which sccache takes before a port.
+  `cache_count::tests::without_a_server_the_command_runs_uncounted` expected the variable unset.
+  The tests that build two trees through a compile cache server of their own named it by port,
+  so each started its server at the job's socket in the place of the last one: a build then read
+  another test's store, or lost its server when another test stopped its own (`Failed to read
+  response header`). They now give their server a socket of its own and start sccache without
+  the job's `SCCACHE_` variables. A fifth test,
+  `by_share_jobs_of_four_cpus_run_fewer_than_a_quarter_of_the_cpus`, failed once on a loaded
+  host: it waited until the fourth job's wait named 3.0 free CPUs and then expected three
+  claimed starts, and the look that lets the third job through writes that reason before the
+  third has claimed. It waits for the claim too.
 
 ## 0.65.0 — 2026-12-18
 

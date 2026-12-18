@@ -6169,9 +6169,18 @@ fn by_share_jobs_of_four_cpus_run_fewer_than_a_quarter_of_the_cpus() {
         clients.push(c);
         ids.push(id);
     }
-    wait_for_jobs(&f, "the fourth job to wait for its share", || {
-        reason_of(&f, ids[3]) == "waits for a share of 4.0 CPUs: 3.0 of a budget of 15.0 free"
-    });
+    // The look that lets the third job through names the fourth's wait with
+    // the room its grants left, before the third has claimed its start: the
+    // reason alone does not say that three claimed.
+    wait_for_jobs(
+        &f,
+        "three jobs to claim and the fourth to wait for its share",
+        || {
+            claimed(&f) == ids[..3]
+                && reason_of(&f, ids[3])
+                    == "waits for a share of 4.0 CPUs: 3.0 of a budget of 15.0 free"
+        },
+    );
     assert_eq!(claimed(&f), ids[..3].to_vec(), "three let through");
     after_looks(&f, 2);
     assert_eq!(claimed(&f).len(), 3, "fewer than 5, a quarter of 20 CPUs");
@@ -7953,12 +7962,27 @@ fn slot_binary_or_skip(test: &str) -> Option<PathBuf> {
     found
 }
 
-/// Rust hits and misses of the sccache server at `port` since its last
+/// `sccache` with `env` and none of this process's own `SCCACHE_` variables.
+/// The tests run in a job, and a job in a tree view carries the address of
+/// its own compile cache (`SCCACHE_SERVER_UDS`), which sccache takes before
+/// a port: with it every private server of these tests would listen at that
+/// one socket, each in the place of the last.
+fn private_sccache(sccache: &Path, env: &[(String, String)]) -> std::process::Command {
+    let mut cmd = std::process::Command::new(sccache);
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("SCCACHE_") {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.envs(env.iter().cloned());
+    cmd
+}
+
+/// Rust hits and misses of the sccache server `env` names since its last
 /// zeroing, then zeroes them.
 fn rust_counts(sccache: &Path, env: &[(String, String)]) -> (u64, u64) {
-    let out = std::process::Command::new(sccache)
+    let out = private_sccache(sccache, env)
         .arg("--show-stats")
-        .envs(env.iter().cloned())
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
@@ -7970,10 +7994,7 @@ fn rust_counts(sccache: &Path, env: &[(String, String)]) -> (u64, u64) {
             .unwrap_or(0)
     };
     let counts = (n("Cache hits (Rust)"), n("Cache misses (Rust)"));
-    let _ = std::process::Command::new(sccache)
-        .arg("--zero-stats")
-        .envs(env.iter().cloned())
-        .output();
+    let _ = private_sccache(sccache, env).arg("--zero-stats").output();
     counts
 }
 
@@ -8003,6 +8024,11 @@ struct Seen {
 /// other as synced cargo jobs through a compile cache of their own (a
 /// private sccache server): what the second build got from the cache. In a
 /// view the jobs are counted by the slot binary, when there is one.
+///
+/// The server listens at a socket of its own, not at a port. A synced job
+/// starts from the daemon's environment, here this process's, and where
+/// that names a socket (the tests run in a job in a tree view) no port and
+/// no empty value in the request takes its place: only another socket does.
 fn second_tree(test: &str, how: SecondTree) -> Option<Seen> {
     let probe = tempfile::tempdir().unwrap();
     tree_view_or_skip(test, probe.path())?;
@@ -8021,25 +8047,19 @@ fn second_tree(test: &str, how: SecondTree) -> Option<Seen> {
         }
     });
 
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let cache: Vec<(String, String)> = [
         ("SCCACHE_DIR", f.root.join("sccache").display().to_string()),
-        ("SCCACHE_SERVER_PORT", port.to_string()),
+        (
+            crate::cache_count::UDS_ENV,
+            f.root.join("sccache.sock").display().to_string(),
+        ),
         ("SCCACHE_IDLE_TIMEOUT", "120".into()),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
     .collect();
-    let mut server = std::process::Command::new(&sccache);
-    server
-        .arg("--start-server")
-        .env_remove("SCCACHE_NO_DAEMON")
-        .env_remove(crate::view::MAX_FRAME_ENV)
-        .envs(cache.iter().cloned());
+    let mut server = private_sccache(&sccache, &cache);
+    server.arg("--start-server");
     if how.max_frame {
         server.env(crate::view::MAX_FRAME_ENV, crate::view::MAX_FRAME);
     }
@@ -8084,9 +8104,8 @@ fn second_tree(test: &str, how: SecondTree) -> Option<Seen> {
         assert_eq!(job.view.is_some(), how.view, "{ws}: {job:?}");
         jobs.push(job.cache);
     }
-    let _ = std::process::Command::new(&sccache)
+    let _ = private_sccache(&sccache, &cache)
         .arg("--stop-server")
-        .envs(cache.iter().cloned())
         .output();
     Some(Seen {
         server: seen[1],
