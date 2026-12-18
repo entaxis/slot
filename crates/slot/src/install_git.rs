@@ -37,6 +37,27 @@
 //! cargo fetches itself, with the environment of that fetch for the job's
 //! checkout ([`here_env`]), and slot prints which checkout's settings that
 //! is ([`here_line`]).
+//!
+//! No target directory. cargo builds an install from a git repository in a
+//! temporary directory of that one run unless something names a target
+//! directory, and its freshness check holds only there. The repository's
+//! workspace members are path packages of the checkout
+//! (`$CARGO_HOME/git/checkouts/<repo>-<hash>/<short rev>/…`): a build
+//! unit's name holds the member's path relative to the workspace root, the
+//! same at every revision, and cargo compares no file below
+//! `$CARGO_HOME/git` with what it built (`find_stale_file` takes them as
+//! immutable). In a target directory that outlives the run, a member
+//! compiled at one revision therefore counts as fresh at every other: the
+//! next revision is compiled against it, or installed as the old binary,
+//! and only a dependency that changed too makes the first of these an
+//! error (cargo 1.99 and 1.100). So slot gives a `cargo install --git` no
+//! target directory ([`without_target`]), on a node, in this machine's pool
+//! and inside a job: not the tree's (the daemon's for a synced workspace, a
+//! tree view's, a sandbox's) and not the environment's (`CARGO_TARGET_DIR`,
+//! `CARGO_BUILD_TARGET_DIR`). No artifact of an install is kept from one
+//! run to the next for that reason; the compile cache, which keys a compile
+//! on what it reads, still serves them. A directory the command names
+//! itself (`--target-dir`) stays the caller's.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -704,6 +725,23 @@ fn helper_name(value: &str) -> Option<String> {
     Some(word.to_string())
 }
 
+/// The variables that name a target directory to cargo.
+pub const TARGET_VARS: [&str; 2] = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"];
+
+/// `env` (`NAME=value` entries) of the job of `argv` without a target
+/// directory ([`TARGET_VARS`]) when `argv` is a `cargo install --git`, else
+/// as it is. cargo then builds the install in a temporary directory of
+/// that run, where no artifact of another revision of the repository is
+/// (the module's "No target directory").
+#[must_use]
+pub fn without_target(argv: &[String], env: Vec<String>) -> Vec<String> {
+    if names_git(argv) {
+        crate::toolchain::unset(env, &TARGET_VARS)
+    } else {
+        env
+    }
+}
+
 /// `env` (`NAME=value` entries) with each of `vars` set, in place of an
 /// entry of the same name.
 pub fn with_vars(env: &mut Vec<String>, vars: &[(String, String)]) {
@@ -1158,6 +1196,29 @@ mod tests {
             )
         );
         assert!(!line.contains(TOKEN), "{line}");
+    }
+
+    #[test]
+    fn an_install_from_git_loses_the_target_directory_of_its_environment() {
+        let env = argv(
+            "PATH=/bin CARGO_TARGET_DIR=/w/target CARGO_HOME=/h CARGO_BUILD_TARGET_DIR=/w/b \
+             CARGO_TARGET_DIR_NOTE=kept",
+        );
+        let install = argv(&format!(
+            "cargo install --git {URL} --rev d0572a47 spec-cli"
+        ));
+        assert_eq!(
+            without_target(&install, env.clone()),
+            argv("PATH=/bin CARGO_HOME=/h CARGO_TARGET_DIR_NOTE=kept")
+        );
+        for other in [
+            "cargo build",
+            "cargo install ripgrep",
+            "cargo install --path .",
+            "sh -c x",
+        ] {
+            assert_eq!(without_target(&argv(other), env.clone()), env, "{other}");
+        }
     }
 
     #[test]

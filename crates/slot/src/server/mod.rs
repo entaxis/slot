@@ -2834,12 +2834,17 @@ impl Server {
         env.push(format!("{JOB_ENV}={id}"));
 
         let mut argv = req.argv.clone();
+        // A `cargo install --git` builds into no target directory of the
+        // tree, a view or a sandbox, and none its environment names
+        // (`install_git`, "No target directory").
+        let install = crate::install_git::names_git(&req.argv);
         // Inside the memory scope: `systemd-run` needs the user bus, which
         // the sandbox hides.
         if let Some(sandbox) = &self.cfg.sandbox {
             env = crate::sandbox::Sandbox::env(env);
             let workspace = req.workspace.as_ref().and_then(|w| self.tree(w).ok());
             let target_dir = match &req.workspace {
+                _ if install => None,
                 Some(w) => Some(self.job_target(w)),
                 None => crate::evict::target_dir(&shown, &env, &cwd),
             };
@@ -2925,6 +2930,9 @@ impl Server {
                 }
             }
         }
+        // After every step that names a target directory: the toolchain's
+        // for a synced workspace, a same-path job's own, the view's.
+        env = crate::install_git::without_target(&req.argv, env);
         if let Some(mem) = &self.cfg.memory_max {
             let mut wrap: Vec<String> = [
                 "systemd-run",

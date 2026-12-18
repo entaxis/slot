@@ -332,16 +332,22 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
     if nested() {
         // A `cargo install --git` inside a job (the PATH shim sends it
         // here) fetches with the job's checkout's own git settings, never
-        // the account's, and says whose.
-        let mut env = Vec::new();
+        // the account's, and says whose. It builds into no target
+        // directory the job's environment names (`install_git`, "No target
+        // directory"): the daemon's for the outer job, or the caller's.
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]);
         if crate::install_git::names_git(argv) {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             if let Some(here) = crate::install_git::here_env(argv, git_info(&cwd).0.as_deref()) {
                 eprintln!("{}", here.line);
-                env = here.env;
+                cmd.envs(here.env);
+            }
+            for var in crate::install_git::TARGET_VARS {
+                cmd.env_remove(var);
             }
         }
-        return run_command(Command::new(&argv[0]).args(&argv[1..]).envs(env), &argv[0]);
+        return run_command(&mut cmd, &argv[0]);
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let CheckoutInfo {

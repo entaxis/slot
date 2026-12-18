@@ -3,10 +3,14 @@
 //! `--locked` the git sources of that repository's own lock file, on this
 //! machine with the checkout's own git settings, and copies the cargo git
 //! database entries to the node. Inside a job here, the same command
-//! fetches with the checkout's settings, never the account's.
+//! fetches with the checkout's settings, never the account's. Wherever it
+//! runs, an install builds into no target directory slot or its
+//! environment names, so a second commit of a repository is never built
+//! from what the first left.
 //!
-//! The forge is two bare repositories on this machine, `tool` (a binary
-//! whose lock file pins `dep2` by revision) and `dep2`, named by github.com
+//! The forge is bare repositories on this machine, `tool` (a binary whose
+//! lock file pins `dep2` by revision), `dep2` and `pair` (a workspace at
+//! two commits, [`pair`]), named by github.com
 //! URLs that only the job's checkout rewrites to them
 //! (`url.<base>.insteadOf`). A dead proxy (`CARGO_HTTP_PROXY`) and a home
 //! of the test's own keep every request on this machine: what the
@@ -17,15 +21,17 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use super::{Daemon, SLOT, forced_ssh, git, remote_command};
+use super::{Daemon, SLOT, forced_ssh, forced_ssh_with, git, remote_command};
 
 const CARGO: &str = env!("CARGO");
 const TOOL: &str = "https://github.com/slot-test/tool.git";
 const DEP: &str = "https://github.com/slot-test/dep2.git";
+const PAIR: &str = "https://github.com/slot-test/pair.git";
 /// A port nothing listens on: cargo's requests to github.com end here.
 const DEAD_PROXY: &str = "http://127.0.0.1:9";
 
-/// A git repository at `dir` holding `files`; its commit id.
+/// A git repository at `dir` holding `files`; its commit id. On a
+/// repository that is there already, `files` are its next commit.
 fn committed(dir: &Path, files: &[(&str, String)]) -> String {
     for (name, text) in files {
         let p = dir.join(name);
@@ -162,6 +168,11 @@ struct Node {
 }
 
 fn node(root: &Path) -> Node {
+    node_with(root, &[], "")
+}
+
+/// [`node`] whose daemon has `args` and whose `slot shell` has `shell_args`.
+fn node_with(root: &Path, args: &[&OsStr], shell_args: &str) -> Node {
     let home = root.join("node-home");
     let mut env = sealed(&home);
     env.push((
@@ -176,9 +187,37 @@ fn node(root: &Path) -> Node {
         .iter()
         .map(|(k, v)| (k.as_str(), OsStr::new(v)))
         .collect();
-    let d = Daemon::start_env(&[], &pairs);
-    let ssh = forced_ssh(root, &d, &format!("export HOME={}", home.display()));
+    let d = Daemon::start_env(args, &pairs);
+    let before = format!("export HOME={}", home.display());
+    let ssh = forced_ssh_with(root, &d, &before, shell_args);
     Node { d, ssh, home }
+}
+
+/// [`node`] as a same-path node with a tree view over `<root>/view`, as a
+/// provisioned node runs; `None` with the reason printed where `bwrap`
+/// cannot make a mount namespace here.
+fn view_node(root: &Path, test: &str) -> Option<Node> {
+    let view = root.join("view");
+    std::fs::create_dir_all(&view).unwrap();
+    let probe = Command::new("bwrap")
+        .args(["--dev-bind", "/", "/", "--tmpfs"])
+        .arg(&view)
+        .args(["--", "true"])
+        .output();
+    if !probe.is_ok_and(|o| o.status.success()) {
+        eprintln!("{test}: skipped: bwrap cannot make a mount namespace here");
+        return None;
+    }
+    Some(node_with(
+        root,
+        &[
+            "--same-path-root".as_ref(),
+            root.as_os_str(),
+            "--tree-view".as_ref(),
+            view.as_os_str(),
+        ],
+        &format!("--same-path-root {}", root.display()),
+    ))
 }
 
 /// The entries of the cargo git database under `cargo_home`.
@@ -387,6 +426,48 @@ fn a_locked_source_this_machine_cannot_fetch_stops_the_job_here() {
     assert_eq!(n.d.logged(&argv), 0, "{err}");
 }
 
+/// The `PATH` of an agent shell under `root`: the shim as `cargo` first,
+/// then `slot`, then the toolchain.
+fn agent_path(root: &Path) -> String {
+    let dirs = ["shims", "bin"].map(|d| root.join(d));
+    for d in &dirs {
+        std::fs::create_dir(d).unwrap();
+    }
+    let shim = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contrib/slot-shim");
+    symlink(&shim, dirs[0].join("cargo")).unwrap();
+    symlink(SLOT, dirs[1].join("slot")).unwrap();
+    format!(
+        "{}:{}:{}:/usr/bin:/bin",
+        dirs[0].display(),
+        dirs[1].display(),
+        Path::new(CARGO).parent().unwrap().display()
+    )
+}
+
+/// `slot <argv>` from `tree` with `env`, as a job of this machine's daemon
+/// `d`: no node is named.
+fn here_job(
+    d: &Daemon,
+    ssh: &Path,
+    tree: &Path,
+    argv: &[&str],
+    env: &[(String, String)],
+) -> Output {
+    let mut c = remote_command(d, ssh, tree, argv, &[]);
+    for k in [
+        "SLOT_NODE",
+        "SLOT_HOST",
+        "SLOT_SSH",
+        "SLOT_REMOTE",
+        "SLOT_SHIM_OFF",
+    ] {
+        c.env_remove(k);
+    }
+    c.env_remove("CARGO_NET_OFFLINE")
+        .envs(env.iter().map(|(k, v)| (k, v)));
+    c.output().unwrap()
+}
+
 /// A `cargo install --git` inside a job of this machine (`slot --here task
 /// …` whose task runs it through the PATH shim), and one sent to this
 /// machine's pool, fetch the repository and its lock file's source with
@@ -411,21 +492,7 @@ fn an_install_here_fetches_with_the_checkouts_settings_not_the_accounts() {
         ),
     )
     .unwrap();
-    // An agent shell: the shim as `cargo` first on PATH, then `slot`, then
-    // the toolchain.
-    let dirs = ["shims", "bin"].map(|d| root.join(d));
-    for d in &dirs {
-        std::fs::create_dir(d).unwrap();
-    }
-    let shim = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contrib/slot-shim");
-    symlink(&shim, dirs[0].join("cargo")).unwrap();
-    symlink(SLOT, dirs[1].join("slot")).unwrap();
-    let path = format!(
-        "{}:{}:{}:/usr/bin:/bin",
-        dirs[0].display(),
-        dirs[1].display(),
-        Path::new(CARGO).parent().unwrap().display()
-    );
+    let path = agent_path(&root);
     let env = |home: &str| {
         let mut e = sealed(&root.join("home"));
         e.extend(
@@ -445,20 +512,7 @@ fn an_install_here_fetches_with_the_checkouts_settings_not_the_accounts() {
             inst.display()
         )
     };
-    let run = |argv: &[&str], home: &str| {
-        let mut c = remote_command(&d, &ssh, &tree, argv, &[]);
-        for k in [
-            "SLOT_NODE",
-            "SLOT_HOST",
-            "SLOT_SSH",
-            "SLOT_REMOTE",
-            "SLOT_SHIM_OFF",
-        ] {
-            c.env_remove(k);
-        }
-        c.env_remove("CARGO_NET_OFFLINE").envs(env(home));
-        c.output().unwrap()
-    };
+    let run = |argv: &[&str], home: &str| here_job(&d, &ssh, &tree, argv, &env(home));
 
     // cargo alone takes the account's rewrite.
     let alone = Command::new("sh")
@@ -498,4 +552,190 @@ fn an_install_here_fetches_with_the_checkouts_settings_not_the_accounts() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{err}");
     assert_eq!(runs(&pooled), "dep2 says 7\n", "{err}");
+}
+
+/// The forge's `pair`: a workspace of the library `part` and the binary
+/// `tool`, at two commits. At the first `tool` prints `pair says first`; at
+/// the second `part` answers `second` and has a function the first lacks,
+/// which `tool` calls: `pair says second 2`. Both commit ids.
+fn pair(root: &Path) -> (String, String) {
+    let work = root.join("work/pair");
+    let package = |name: &str, rest: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{rest}")
+    };
+    let first = committed(
+        &work,
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nresolver = \"2\"\nmembers = [\"part\", \"tool\"]\n".into(),
+            ),
+            (
+                "Cargo.lock",
+                "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\n\
+                 version = 3\n\n[[package]]\nname = \"part\"\nversion = \"0.1.0\"\n\n\
+                 [[package]]\nname = \"tool\"\nversion = \"0.1.0\"\ndependencies = [\n \"part\",\n]\n"
+                    .into(),
+            ),
+            ("part/Cargo.toml", package("part", "")),
+            (
+                "part/src/lib.rs",
+                "pub fn says() -> &'static str {\n    \"first\"\n}\n".into(),
+            ),
+            (
+                "tool/Cargo.toml",
+                package("tool", "\n[dependencies]\npart = { path = \"../part\" }\n"),
+            ),
+            (
+                "tool/src/main.rs",
+                "fn main() {\n    println!(\"pair says {}\", part::says());\n}\n".into(),
+            ),
+        ],
+    );
+    let second = committed(
+        &work,
+        &[
+            (
+                "part/src/lib.rs",
+                "pub fn says() -> &'static str {\n    \"second\"\n}\n\npub fn count() -> u32 {\n    2\n}\n"
+                    .into(),
+            ),
+            (
+                "tool/src/main.rs",
+                "fn main() {\n    println!(\"pair says {} {}\", part::says(), part::count());\n}\n"
+                    .into(),
+            ),
+        ],
+    );
+    bare(root, "pair", &work);
+    (first, second)
+}
+
+/// What `tool` of each commit of [`pair`] prints.
+const PAIR_SAYS: [&str; 2] = ["pair says first\n", "pair says second 2\n"];
+
+/// Installs both commits of [`pair`] from `tree` on the node `n`, one after
+/// the other, each into a root of its own, and checks that each `tool`
+/// prints what its own commit says.
+fn each_commit_of_pair_is_installed_as_itself(
+    root: &Path,
+    tree: &Path,
+    n: &Node,
+    env: &[(String, String)],
+) {
+    let (first, second) = pair(root);
+    for (rev, says) in [first, second].iter().zip(PAIR_SAYS) {
+        let inst = root.join(format!("installed-{}", &rev[..8]));
+        let argv = install_argv(PAIR, &rev[..8], &inst);
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let out = on_node(n, tree, &argv, env);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{rev}: {err}");
+        assert_eq!(runs(&inst), says, "{rev}: {err}");
+    }
+}
+
+/// Two commits of one repository, installed one after the other from one
+/// tree on a node, are each built from their own sources: the second
+/// `tool` calls a function the first commit's library lacks and prints the
+/// second's answer. The daemon names the tree's target directory to a
+/// cargo job of a synced workspace; in it cargo took the library compiled
+/// at the first commit as fresh for the second and installed the first
+/// commit's binary again, without an error (`install_git`, "No target
+/// directory"). An install builds into none of the node's target
+/// directories.
+#[test]
+fn a_second_commit_installed_on_a_node_is_built_from_its_own_sources() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let tree = tree(&root);
+    let n = node(&root);
+    each_commit_of_pair_is_installed_as_itself(&root, &tree, &n, &here(&root));
+    let targets = n.d.dir.path().join("state/cache/target");
+    let built: Vec<PathBuf> = std::fs::read_dir(&targets)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path().join("release"))
+                .filter(|p| p.exists())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(built.is_empty(), "an install built into {built:?}");
+}
+
+/// The same on a same-path node with a tree view, where every cargo job of
+/// a tree builds into `.slot-view` of the tree's target directory: an
+/// install builds neither there nor into the target directory itself.
+#[test]
+fn in_a_tree_view_a_second_commit_is_built_from_its_own_sources() {
+    let test = "in_a_tree_view_a_second_commit_is_built_from_its_own_sources";
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let Some(n) = view_node(&root, test) else {
+        return;
+    };
+    let tree = tree(&root);
+    let mut env = here(&root);
+    env.push(("SLOT_REMOTE_SAME_PATH".into(), "1".into()));
+    each_commit_of_pair_is_installed_as_itself(&root, &tree, &n, &env);
+    for built in [".slot-view/release", "release"] {
+        let built = tree.join("target").join(built);
+        assert!(!built.exists(), "an install built into {}", built.display());
+    }
+}
+
+/// Nor does an install on this machine build into a target directory its
+/// environment names: with `CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET_DIR`
+/// set, both commits installed inside one job (through the PATH shim), and
+/// as two jobs of this machine's pool, are each built from their own
+/// sources, and neither directory is made.
+#[test]
+fn an_install_here_builds_into_no_target_directory_its_environment_names() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (first, second) = pair(&root);
+    let tree = tree(&root);
+    let d = Daemon::start();
+    let ssh = forced_ssh(&root, &d, "");
+    let named = ["named-target", "named-build-target"].map(|n| root.join(n));
+    let mut env = sealed(&root.join("home"));
+    env.extend(
+        [
+            ("CARGO_HOME", root.join("cargo-here")),
+            ("CARGO_TARGET_DIR", named[0].clone()),
+            ("CARGO_BUILD_TARGET_DIR", named[1].clone()),
+            ("PATH", PathBuf::from(agent_path(&root))),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string())),
+    );
+    let inst = |mode: &str, rev: &str| root.join(format!("{mode}-{}", &rev[..8]));
+
+    // Inside one job: the shim sends each install through slot.
+    let command = |rev: &str| {
+        format!(
+            "cargo install --git {PAIR} --rev {} --locked tool --root {}",
+            &rev[..8],
+            inst("nested", rev).display()
+        )
+    };
+    let both = format!("{} && {}", command(&first), command(&second));
+    let out = here_job(&d, &ssh, &tree, &["run", "--", "sh", "-c", &both], &env);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    for (rev, says) in [&first, &second].into_iter().zip(PAIR_SAYS) {
+        assert_eq!(runs(&inst("nested", rev)), says, "nested {rev}: {err}");
+    }
+
+    // Two jobs of this machine's pool.
+    for (rev, says) in [&first, &second].into_iter().zip(PAIR_SAYS) {
+        let argv = install_argv(PAIR, &rev[..8], &inst("pooled", rev));
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let out = here_job(&d, &ssh, &tree, &argv, &env);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "pooled {rev}: {err}");
+        assert_eq!(runs(&inst("pooled", rev)), says, "pooled {rev}: {err}");
+    }
+    for dir in &named {
+        assert!(!dir.exists(), "an install built into {}", dir.display());
+    }
 }

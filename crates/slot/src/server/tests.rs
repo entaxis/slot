@@ -4862,6 +4862,146 @@ fn the_callers_own_target_directory_and_offline_setting_reach_the_job() {
     );
 }
 
+/// `cargo install --git …` of the fake `cargo`, and its `cargo build`.
+fn install_and_build(cargo: &str) -> [Vec<String>; 2] {
+    let words = |w: &[&str]| -> Vec<String> {
+        std::iter::once(cargo)
+            .chain(w.iter().copied())
+            .map(String::from)
+            .collect()
+    };
+    [
+        words(&[
+            "install",
+            "--git",
+            "https://github.com/o/r.git",
+            "--rev",
+            "0123abcd",
+            "--locked",
+            "x",
+        ]),
+        words(&["build"]),
+    ]
+}
+
+/// A `cargo install --git` gets no target directory, however its job
+/// arrived: in a mirror below the workspace root, where the daemon names
+/// one for the workspace; in a tree mirrored at its own path whose caller
+/// named one; as a job of this machine whose environment names one. cargo
+/// then builds it in a temporary directory of that run, where nothing of
+/// another revision of the repository is (`install_git`, "No target
+/// directory"). The `cargo build` beside each keeps its directory.
+#[test]
+fn a_cargo_install_from_git_gets_no_target_directory() {
+    let f = start_cfg(2, |c| {
+        c.same_path_roots = vec![c.ws_root.with_file_name("home")];
+    });
+    let cargo = printing_cargo(&f.root);
+    let [install, build] = install_and_build(&cargo);
+    let mirror = f.root.join("ws/m1");
+    let tree = f.root.join("home/trees/a");
+    let named = f.root.join("home/targets/named");
+    let here = f.root.join("here");
+    std::fs::create_dir_all(&here).unwrap();
+    let here_line = format!("CARGO_TARGET_DIR={}", f.root.join("here-target").display());
+    let mirrored = |argv: &[String]| {
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let mut req = same_path_job(&mirror, "m1", &argv, None, &[]);
+        if let Some(ws) = &mut req.workspace {
+            ws.same_path = false;
+            ws.client_root = "/client/r".into();
+        }
+        req
+    };
+    let same_path = |argv: &[String]| {
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        same_path_job(&tree, "a1", &argv, Some((&named, false)), &[])
+    };
+    let local = |argv: &[String]| Request {
+        argv: argv.to_vec(),
+        cwd: here.to_string_lossy().into_owned(),
+        env: vec![
+            "PATH=/usr/bin:/bin".into(),
+            here_line.clone(),
+            format!(
+                "CARGO_BUILD_TARGET_DIR={}",
+                f.root.join("here-build").display()
+            ),
+        ],
+        ..Request::default()
+    };
+    let named_line = format!("CARGO_TARGET_DIR={}", named.display());
+    let mirror_line = format!(
+        "CARGO_TARGET_DIR={}",
+        f.root.join("cache/target/m1").display()
+    );
+    let check = |what: &str, job: &dyn Fn(&[String]) -> Request, kept: &str| {
+        let r = run(&f, job(&install));
+        assert_eq!(r.code, 0, "{what}: {r:?}");
+        let named: Vec<&str> = r
+            .out
+            .lines()
+            .filter(|l| {
+                l.starts_with("CARGO_TARGET_DIR=") || l.starts_with("CARGO_BUILD_TARGET_DIR=")
+            })
+            .collect();
+        assert!(named.is_empty(), "{what}: an install got {named:?}");
+        let r = run(&f, job(&build));
+        assert_eq!(r.code, 0, "{what}: {r:?}");
+        assert!(
+            r.out.lines().any(|l| l == kept),
+            "{what}: a build: {}",
+            r.out
+        );
+    };
+    check("a mirror", &mirrored, &mirror_line);
+    check("a same-path tree", &same_path, &named_line);
+    check("this machine", &local, &here_line);
+}
+
+/// In a tree view too: a cargo build of the tree gets the view's target
+/// directory, a `cargo install --git` none.
+#[test]
+fn in_a_tree_view_a_cargo_install_from_git_gets_no_target_directory() {
+    let probe = tempfile::tempdir().unwrap();
+    let test = "in_a_tree_view_a_cargo_install_from_git_gets_no_target_directory";
+    let Some(_) = tree_view_or_skip(test, probe.path()) else {
+        return;
+    };
+    let f = start_cfg(2, |c| {
+        let dir = c.ws_root.with_file_name("view");
+        std::fs::create_dir_all(&dir).unwrap();
+        c.tree_view = Some(crate::view::TreeView::find(dir).unwrap());
+    });
+    let cargo = printing_cargo(&f.root);
+    let [install, build] = install_and_build(&cargo);
+    let vars = |argv: Vec<String>| {
+        let mut req = synced(&f, "a", &cargo, "");
+        req.argv = argv;
+        let r = run(&f, req);
+        assert_eq!(r.code, 0, "{r:?}");
+        r.out
+    };
+    // The view's directory, which the output names by the tree's own.
+    let target = format!(
+        "CARGO_TARGET_DIR={}",
+        f.root.join("cache/target/a").display()
+    );
+    let built = vars(build);
+    assert!(built.lines().any(|l| l == target), "a build: {built}");
+    let installed = vars(install);
+    assert!(
+        !installed.contains("TARGET_DIR="),
+        "an install got a target directory: {installed}"
+    );
+    let done = f.server.state().done;
+    assert_eq!(
+        done.iter().filter(|j| j.view.is_some()).count(),
+        2,
+        "both ran in the view: {done:?}"
+    );
+}
+
 /// A job that gets no `CARGO_TARGET_DIR` is recorded and evicted as before:
 /// its record names the directory it built into, eviction knows that
 /// directory, deletes it when it is idle and free space is under the mark,

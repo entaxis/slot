@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Fixed: `slot cargo install --git` on a build node built the second commit of a repository from
+  what the first had left. The daemon gave the install the tree's target directory
+  (`CARGO_TARGET_DIR`: `<cache>/target/<workspace>` for a mirrored tree, `.slot-view` of the
+  tree's target directory in a tree view), so every install from that tree built into one
+  directory. There cargo takes a workspace member of the repository that it compiled at one
+  commit as fresh at every other: the member's build unit has the same name at each commit, and
+  cargo compares no file below `$CARGO_HOME/git` with what it built (cargo 1.99 and 1.100). The
+  next commit's install failed against the older library when one of its dependencies had changed
+  too (`error[E0432]: unresolved import` of an item that commit has), and otherwise installed the
+  first commit's binary again with exit 0. A `cargo install --git` now gets no target directory,
+  on a node, in this machine's pool and inside a job: not the daemon's, a tree view's or a
+  sandbox's, and not the `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR` of its environment. cargo
+  builds it in a temporary directory of that one run, as it does without slot, and the compile
+  cache still serves it; `--target-dir` on the command is passed on as it is. A binary installed
+  on a node from a tree that had installed another commit of the same repository before may hold
+  that commit's code: install it again.
 - Added: a `cargo install --git` that fetches on this machine (in this machine's pool, or inside
   a job through the PATH shim) prints which git settings it fetches with:
   `slot: cargo install --git: git settings of <checkout>: credential helper <name>, <n> URL

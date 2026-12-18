@@ -908,6 +908,16 @@ Here, in this machine's pool or inside a job (the [PATH shim](agent-integration.
 itself, with the same environment as the fetch above: git with the checkout's own credential
 helper and URL rewrites, and none of your account's or the system's git configuration.
 
+An install gets no target directory, on a server, in this machine's pool and inside a job: not
+the tree's on the server, not a tree view's, and not the one `CARGO_TARGET_DIR` or
+`CARGO_BUILD_TARGET_DIR` names. cargo then builds it in a temporary directory of that one run, as
+it does without slot. In a directory that is kept, cargo takes a workspace member of the
+repository that it compiled at one commit as fresh at every other commit: the member's build
+unit has the same name at each, and cargo compares no file below `$CARGO_HOME/git` with what it
+built. The install of a second commit then came out with the first commit's code, without an
+error unless a dependency changed too. The compile cache still serves an install. A directory
+the command names itself with `--target-dir` is used as cargo uses it.
+
 ## What the job wrote or deleted comes back
 
 After a job on the server, the tree here holds what the job left in its tree there, so a
