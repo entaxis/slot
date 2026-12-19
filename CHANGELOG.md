@@ -56,6 +56,25 @@
   machine: SLOT_NODE=<node> is not used`. `slot --local` is unchanged. A job without a node named
   (none, or the node `slot nodes route` placed it on) keeps its routing. See "A job whose caller
   named its node" in the remote builds page.
+
+  The node is a name, and the machine a job goes to is the one of `SLOT_HOST`. A shell that had
+  exported a route (`SLOT_HOST`, `SLOT_SSH`, `SLOT_REMOTE`) and then named another node would
+  have sent the job to the machine of `SLOT_HOST` under the other name: a wrapper passes a call
+  with `SLOT_HOST` on as it is. A job that names a node and goes to a build server now runs only
+  when the node's entry in the host configuration file the client reads (`SLOT_CLUSTER_FILE`,
+  else `cluster.toml` in slot's configuration directory) has that host, the last word of its
+  `ssh` line. Otherwise it ends before a daemon or a node is asked, with exit 2 and one line
+  that names both:
+
+  ```text
+  slot: SLOT_NODE names build-2, and SLOT_HOST names build-1.example: the host of build-2 is build-2.example (/srv/u/.config/slot/cluster.toml); the job did not run. `eval "$(slot nodes route)"` sets SLOT_HOST for build-2; without SLOT_NODE the job goes to build-1.example
+  ```
+
+  The same holds for a name the file has no entry for (`no [remote.<node>] entry says that this
+  is its host (<file>)`, also when the file is not there), for a file that cannot be read and
+  for `SLOT_CLUSTER_FILE=off`: nothing says that the host is that node. A caller that sets
+  `SLOT_NODE` and `SLOT_HOST` by hand on a machine without such an entry drops `SLOT_NODE`, or
+  adds the entry.
 - Added: a job that starts on this machine with a `local_reason` is told the reason, in one line
   ahead of anything its command prints: `slot: job 4812 runs on this machine: slots free here
   first`. It is the reason of the job's record (`never sync: …`, `sync failed: …`, `here: needs

@@ -515,6 +515,26 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
             }
         }
     }
+    // The job goes to the build server of `SLOT_HOST`. With a node named,
+    // that is the named node's host by the registry, or the job runs
+    // nowhere: an environment that held a route before the caller named
+    // the node would send the job to another machine under that name.
+    if let (Some(node), Some(host)) = (&pinned, host) {
+        let file = crate::hostconfig::client_path();
+        let other = crate::named_node::other_host(
+            node,
+            host,
+            file.as_deref(),
+            crate::hostconfig::load_registry,
+        );
+        if let Some(why) = other {
+            eprintln!(
+                "slot: {}",
+                crate::named_node::host_refusal(node, host, &why)
+            );
+            return crate::named_node::REFUSED_EXIT;
+        }
+    }
     if let (Some(reason), Some(host), false) = (&never, &s.host, s.here) {
         // Only the daemon that handed the job to the node queues it here
         // again. With `SPILLED_ENV` from a caller's environment alone, the

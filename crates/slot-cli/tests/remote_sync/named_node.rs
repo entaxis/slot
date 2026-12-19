@@ -92,21 +92,35 @@ fn refusal(why: &str) -> String {
 const NO_ROUTE: &str = "SLOT_HOST is not set, so no route to a node was read (`eval \"$(slot \
                         nodes route)\"` reads it)";
 
-/// With a node named the job of `cmd` is refused with `why`: exit 2, the
-/// one line, and nothing ran, on this machine or on the node.
-fn refused_cmd(c: &Caller, cmd: &[&str], word: &str, why: &str) {
+/// With a node named the job of `cmd` is refused with the one line `line`:
+/// exit 2, and nothing ran, on this machine or on the node.
+fn refused_with(c: &Caller, cmd: &[&str], word: &str, line: &str) {
     let calls = c.node_calls();
     let out = c.run(cmd, true);
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{word}: {err}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{word}: {err}");
-    assert_eq!(
-        err.lines().collect::<Vec<_>>(),
-        [refusal(why).as_str()],
-        "{word}"
-    );
+    assert_eq!(err.lines().collect::<Vec<_>>(), [line], "{word}");
     assert!(!c.jobs().contains(word), "{word}: a daemon ran it");
     assert_eq!(c.node_calls(), calls, "{word}: the node got a call");
+}
+
+/// [`refused_with`] the line of a job that does not go to a node for `why`.
+fn refused_cmd(c: &Caller, cmd: &[&str], word: &str, why: &str) {
+    refused_with(c, cmd, word, &refusal(why));
+}
+
+/// The host configuration file `<root>/<name>` with one entry per `(node,
+/// host)`, each reached by `ssh`: the registry a client reads the host of a
+/// named node from. The stand-in node's `SLOT_HOST` is `node`.
+fn registry(root: &Path, name: &str, ssh: &Path, entries: &[(&str, &str)]) -> PathBuf {
+    let file = root.join(name);
+    let text: String = entries
+        .iter()
+        .map(|(node, host)| format!("[remote.{node}]\nssh = \"{} {host}\"\n", ssh.display()))
+        .collect();
+    std::fs::write(&file, text).unwrap();
+    file
 }
 
 /// [`refused_cmd`] for the command of [`says`].
@@ -573,10 +587,15 @@ fn a_node_that_does_not_start_the_job() {
             root.join("ssh.log").display()
         ),
     );
+    // The registry's entry of the named node has the host of the call.
+    let file = registry(&root, "cluster.toml", &ssh, &[(NODE, "node")]);
+    let cluster = ("SLOT_CLUSTER_FILE", file.to_str().unwrap());
     let fallback = [("SLOT_REMOTE_FALLBACK", "local")];
+    let named = [cluster];
+    let named_fallback = [cluster, fallback[0]];
     for (env, word) in [
-        (&[][..], "down-named"),
-        (&fallback[..], "down-fallback-named"),
+        (&named[..], "down-named"),
+        (&named_fallback[..], "down-fallback-named"),
     ] {
         let c = Caller {
             d: &d,
@@ -626,6 +645,141 @@ fn a_node_that_does_not_start_the_job() {
         told_before(&err, &reason, "down-fallback-unnamed"),
         "the reason comes before the command's output: {err}"
     );
+}
+
+/// The one line of a job whose caller named [`NODE`] beside a `SLOT_HOST`,
+/// `node`, that is not known to be that node's, for `why`.
+fn host_refusal(why: &str) -> String {
+    format!(
+        "slot: SLOT_NODE names {NODE}, and SLOT_HOST names node: {why}; the job did not run. \
+         `eval \"$(slot nodes route)\"` sets SLOT_HOST for {NODE}; without SLOT_NODE the job \
+         goes to node"
+    )
+}
+
+/// A node named beside a `SLOT_HOST` that is another machine's. The
+/// caller's environment held a route already (`SLOT_HOST`, `SLOT_SSH` and
+/// `SLOT_REMOTE` of an earlier `eval`, which a wrapper passes on as they
+/// are) when its command added `SLOT_NODE`: the job would run on the
+/// machine of `SLOT_HOST` under the name of the other node. It runs
+/// nowhere, with one line that names both: when the registry's entry of the
+/// node names another host, when the registry has no entry of that name or
+/// is not there, when it cannot be read, and when the client reads none.
+/// Without the name the same call goes to the build server of `SLOT_HOST`.
+#[test]
+fn a_named_node_that_is_not_the_exported_host() {
+    let d = Daemon::start();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let ssh = forced_ssh(&root, &d, "");
+    let tree = checkout(&root, "tree", None);
+    let elsewhere = registry(
+        &root,
+        "elsewhere.toml",
+        &ssh,
+        &[(NODE, "build-9.example"), ("build-8", "node")],
+    );
+    let unnamed = registry(&root, "unnamed.toml", &ssh, &[("build-8", "node")]);
+    let absent = root.join("absent.toml");
+    // An entry the registry refuses: its ssh line is empty.
+    let refused_entry = root.join("refused-entry.toml");
+    std::fs::write(&refused_entry, format!("[remote.{NODE}]\nssh = \"\"\n")).unwrap();
+    let no_entry = |file: &Path| {
+        format!(
+            "no [remote.{NODE}] entry says that this is its host ({})",
+            file.display()
+        )
+    };
+    let cases = [
+        (
+            "host-elsewhere",
+            Some(&elsewhere),
+            format!(
+                "the host of {NODE} is build-9.example ({})",
+                elsewhere.display()
+            ),
+        ),
+        ("host-unnamed", Some(&unnamed), no_entry(&unnamed)),
+        ("host-absent", Some(&absent), no_entry(&absent)),
+        (
+            "host-unread",
+            Some(&refused_entry),
+            format!(
+                "the host of {NODE} cannot be read ({}: [remote.{NODE}] ssh: empty command)",
+                refused_entry.display()
+            ),
+        ),
+        (
+            "host-off",
+            None,
+            "no host configuration file says that this is its host (SLOT_CLUSTER_FILE=off)"
+                .to_string(),
+        ),
+    ];
+    for (word, cluster, why) in &cases {
+        let env: Vec<(&str, &str)> = cluster
+            .iter()
+            .map(|f| ("SLOT_CLUSTER_FILE", f.to_str().unwrap()))
+            .collect();
+        let c = Caller {
+            d: &d,
+            ssh: &ssh,
+            cwd: &tree,
+            opts: &[],
+            env: &env,
+            host: true,
+        };
+        let cmd = says(word);
+        refused_with(
+            &c,
+            &cmd.each_ref().map(String::as_str),
+            word,
+            &host_refusal(why),
+        );
+    }
+
+    // A file that is no TOML keeps every tree here, as before (its lists
+    // cannot be read): the named job does not go to a node, and ends with
+    // that line.
+    let broken = root.join("broken.toml");
+    std::fs::write(&broken, "[remote.build-9\n").unwrap();
+    let env = [("SLOT_CLUSTER_FILE", broken.to_str().unwrap())];
+    let c = Caller {
+        d: &d,
+        ssh: &ssh,
+        cwd: &tree,
+        opts: &[],
+        env: &env,
+        host: true,
+    };
+    let word = "host-broken";
+    let cmd = says(word);
+    let out = c.run(&cmd.each_ref().map(String::as_str), true);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 1, "{err}");
+    assert!(
+        lines[0].starts_with(&format!(
+            "slot: SLOT_NODE names {NODE}, and this job does not go to a node: never sync: list \
+             unreadable ({}: ",
+            broken.display()
+        )),
+        "{err}"
+    );
+    assert!(!c.jobs().contains(word), "a daemon ran it");
+    assert_eq!(c.node_calls(), "", "the node got a call");
+
+    let env = [("SLOT_CLUSTER_FILE", elsewhere.to_str().unwrap())];
+    let c = Caller { env: &env, ..c };
+    let word = "route-kept";
+    let cmd = says(word);
+    let out = c.run(&cmd.each_ref().map(String::as_str), false);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("slot: synced to node"), "{err}");
+    assert!(err.lines().any(|l| l == word), "{err}");
+    assert!(!err.contains("SLOT_NODE"), "{err}");
 }
 
 /// A daemon whose cluster file names a node that takes jobs and never

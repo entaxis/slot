@@ -149,6 +149,14 @@ pub struct RemoteNode {
 }
 
 impl RemoteNode {
+    /// The node's host, as a client names it in `SLOT_HOST`: the last word
+    /// of its ssh line, when a command stands before it
+    /// ([`assignments_why`]).
+    pub fn host(&self) -> Option<&str> {
+        let (host, ssh) = self.ssh.split_last()?;
+        (!ssh.is_empty()).then_some(host.as_str())
+    }
+
     /// The command that runs the `state` step on the node.
     pub fn state_command(&self) -> Vec<String> {
         let mut argv = self.ssh.clone();

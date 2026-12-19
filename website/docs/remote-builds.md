@@ -1617,6 +1617,23 @@ on this machine:
   it)``: the call names a node and read no route. `SLOT_NODE` alone sends a job nowhere:
   `SLOT_HOST`, `SLOT_SSH` and `SLOT_REMOTE` of the route do.
 
+The node is a name; the machine a job goes to is the one of `SLOT_HOST`. A job that names a
+node goes there only when the two are the same machine: the entry of the node in the host
+configuration file the client reads (`SLOT_CLUSTER_FILE`, else `~/.config/slot/cluster.toml`)
+has that host, the last word of its `ssh` line. `eval "$(slot nodes route)"` sets them that
+way. A shell that exported a route earlier and then names another node, or a name without an
+entry, would send the job to the machine of `SLOT_HOST` under the other name; a wrapper passes
+such a call on as it is. That job ends the same way, with exit 2 and one line that names both:
+
+```text
+slot: SLOT_NODE names build-2, and SLOT_HOST names build-1.example: the host of build-2 is build-2.example (/srv/u/.config/slot/cluster.toml); the job did not run. `eval "$(slot nodes route)"` sets SLOT_HOST for build-2; without SLOT_NODE the job goes to build-1.example
+```
+
+The reason is one of `the host of <node> is <host> (<file>)`,
+`no [remote.<node>] entry says that this is its host (<file>)` (also when the file is not there),
+`the host of <node> cannot be read (<file>: …)` and
+`no host configuration file says that this is its host (SLOT_CLUSTER_FILE=off)`.
+
 A start that fails on the named node ends the job as well. `SLOT_REMOTE_FALLBACK=local` does
 not send it to this machine's daemon, and the exit is 3, as for every remote start that failed:
 

@@ -17,6 +17,13 @@
 //! node ends the job ([`not_started`]). `--here` is the caller's own word
 //! for this machine: it wins over the name, and the job says so
 //! ([`here_wins`]).
+//!
+//! The node is a name; the machine a job goes to is the one of `SLOT_HOST`.
+//! A job that goes to a build server is therefore refused the same way
+//! unless the registry's entry of the named node has that host
+//! ([`other_host`], [`host_refusal`]).
+
+use std::path::Path;
 
 use crate::hostconfig;
 use crate::server::spill;
@@ -111,6 +118,69 @@ pub fn refusal(node: &str, why: &str) -> String {
     )
 }
 
+/// Why the build server `host` of a job (`SLOT_HOST`) is not known to be
+/// the node `node` its caller named, or `None` when it is: the entry of
+/// `node` in the host configuration file `file` has that host. `file` is
+/// the one a client reads ([`hostconfig::client_path`]; `None`: it reads
+/// none), and `load` reads it ([`hostconfig::load_registry`]).
+///
+/// A caller's environment may hold a route already when its command adds
+/// `SLOT_NODE`: `SLOT_HOST`, `SLOT_SSH` and `SLOT_REMOTE` of an earlier
+/// `eval`, which a wrapper in front of the binary passes on as they are.
+/// The job would then run on the machine of `SLOT_HOST`, and every line
+/// would name the other node. Only the registry says which host a node is,
+/// so a name it has no entry for, a registry that cannot be read and a
+/// client that reads none are no match either: nothing says that `host` is
+/// that node, and `slot nodes route` refuses the same name.
+pub fn other_host(
+    node: &str,
+    host: &str,
+    file: Option<&Path>,
+    load: impl FnOnce(&Path) -> Result<hostconfig::Registry, String>,
+) -> Option<String> {
+    let Some(file) = file else {
+        return Some(
+            "no host configuration file says that this is its host (SLOT_CLUSTER_FILE=off)".into(),
+        );
+    };
+    let registry = match load(file) {
+        Ok(registry) => registry,
+        Err(e) => {
+            return Some(format!(
+                "the host of {node} cannot be read ({})",
+                spill::first_line(&e)
+            ));
+        }
+    };
+    let entry = registry
+        .nodes
+        .iter()
+        .find(|n| n.name == node)
+        .and_then(hostconfig::RemoteNode::host);
+    match entry {
+        Some(named) if named == host => None,
+        Some(named) => Some(format!(
+            "the host of {node} is {named} ({})",
+            file.display()
+        )),
+        None => Some(format!(
+            "no [remote.{node}] entry says that this is its host ({})",
+            file.display()
+        )),
+    }
+}
+
+/// The line, after `slot: `, of a job whose caller named `node` beside the
+/// build server `host`, which is not known to be that node for `why`
+/// ([`other_host`]): it names both, says that nothing ran, and the two
+/// ways on.
+pub fn host_refusal(node: &str, host: &str, why: &str) -> String {
+    format!(
+        "{ENV} names {node}, and SLOT_HOST names {host}: {why}; the job did not run. `eval \
+         \"$(slot nodes route)\"` sets SLOT_HOST for {node}; without {ENV} the job goes to {host}"
+    )
+}
+
 /// The line, after `slot: `, of a job that runs here by `--here` although
 /// its caller named `node`.
 pub fn here_wins(node: &str) -> String {
@@ -200,9 +270,64 @@ mod tests {
         assert_eq!(refused(&bare), NO_ROUTE);
     }
 
+    /// The host of a named job is the one the registry has for the node: a
+    /// name with another host, without an entry, with an entry whose ssh
+    /// line has no command before the host, in a registry that cannot be
+    /// read or with none read, is no match.
+    #[test]
+    fn the_host_of_a_named_job_is_the_registrys_host_of_that_node() {
+        let file = Path::new("/etc/slot/cluster.toml");
+        let text = "[remote.build-1]\nssh = \"ssh -o BatchMode=yes build-1.example\"\n\
+                    [remote.build-2]\nssh = \"ssh build-2.example\"\n\
+                    [remote.bare]\nssh = \"bare.example\"\n";
+        let load = |_: &Path| hostconfig::parse_registry(text);
+        assert_eq!(
+            other_host("build-2", "build-2.example", Some(file), load),
+            None
+        );
+        assert_eq!(
+            other_host("build-2", "build-1.example", Some(file), load),
+            Some("the host of build-2 is build-2.example (/etc/slot/cluster.toml)".into())
+        );
+        for missing in ["build-9", "bare"] {
+            assert_eq!(
+                other_host(missing, "bare.example", Some(file), load),
+                Some(format!(
+                    "no [remote.{missing}] entry says that this is its host \
+                     (/etc/slot/cluster.toml)"
+                ))
+            );
+        }
+        let unread = |_: &Path| Err("/etc/slot/cluster.toml: no access\nsecond line".to_string());
+        assert_eq!(
+            other_host("build-2", "build-2.example", Some(file), unread),
+            Some("the host of build-2 cannot be read (/etc/slot/cluster.toml: no access)".into())
+        );
+        assert_eq!(
+            other_host("build-2", "build-2.example", None, |_| panic!(
+                "no file is read"
+            )),
+            Some(
+                "no host configuration file says that this is its host (SLOT_CLUSTER_FILE=off)"
+                    .into()
+            )
+        );
+    }
+
     /// The lines name the node, the reason and what lets the job run.
     #[test]
     fn the_lines_name_the_node_the_reason_and_the_way_on() {
+        assert_eq!(
+            host_refusal(
+                "build-2",
+                "build-1.example",
+                "the host of build-2 is build-2.example (/etc/slot/cluster.toml)"
+            ),
+            "SLOT_NODE names build-2, and SLOT_HOST names build-1.example: the host of build-2 is \
+             build-2.example (/etc/slot/cluster.toml); the job did not run. `eval \"$(slot nodes \
+             route)\"` sets SLOT_HOST for build-2; without SLOT_NODE the job goes to \
+             build-1.example"
+        );
         assert_eq!(
             refusal("build-9", "never sync: no allowed remote (/srv/work/notes)"),
             "SLOT_NODE names build-9, and this job does not go to a node: never sync: no allowed \
