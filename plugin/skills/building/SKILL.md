@@ -162,7 +162,20 @@ When `SLOT_HOST` names a build server, `slot` syncs the repository to it with `r
 `.git`, `target` and cargo build directories, and by default without what git ignores, by git's own rules (`!` lines apply, a tracked file is always sent);
 `SLOT_SYNC_IGNORED=1` sends those too, and the node wrapper sets it; uncommitted changes are included), runs the command
 there through `ssh <host> slot proxy` and rewrites the server's paths in the output to the local
-ones. If the server cannot be reached, the command runs locally and `slot` says so in one line.
+ones. A job that cannot start on the server does not run: `slot` says why in one line and exits
+with 3. It runs on this machine's daemon instead only when the caller set
+`SLOT_REMOTE_FALLBACK=local`.
+
+- A job whose caller named its node (`SLOT_NODE=<node> slot …`) runs on that node or nowhere,
+  whatever `SLOT_REMOTE_FALLBACK` says. Exit 2 and one line that starts `slot: SLOT_NODE names
+  <node>`: the job does not go to a node (the tree may not leave, `.slot.toml` lists the command
+  as local, `--needs`, no route was read), or `SLOT_HOST` is not that node's host. Exit 3: its
+  start on the node failed. `--here` still keeps such a job on this machine.
+- A `Cargo.lock` with a git dependency that is out of date against its manifest, in the tree or
+  in a root the job names, ends every remote job that may not update it (`slot task …`, `slot
+  cargo … --locked`) with exit 2 and one line that names the file and the command that brings
+  it up to date: `slot cargo fetch` in its directory, run by the owner of that checkout. The
+  job ran nowhere.
 
 - Only the toolchain's own variables (for cargo: `CARGO_*` except `CARGO_TARGET_DIR`,
   `CARGO_HOME` and `CARGO_BUILD_JOBS`, plus `RUSTFLAGS` and the like) and the names listed in

@@ -9,14 +9,16 @@
   manifest (`slot: git dependencies: cargo fetch updated <path>`). That happened in a checkout
   the job only named with `--root`, which was left with uncommitted changes, and before a
   wrapper's job (`slot task gate`), whose own `cargo metadata --locked` check then passed on a
-  commit whose lock file was out of date. The fetch now writes a lock file only where cargo
-  itself would have, by the caller's own command: in the job's own tree, for a cargo command
-  that passes neither `--locked` nor `--frozen` (`slot cargo build`, the shim's `cargo test`),
-  with the same line as before. In every other case (a root that is not the job's tree; a job
-  whose command is no cargo command, such as `task`, `make` or `npx`; a cargo command with
-  `--locked` or `--frozen`) it runs `--locked` and writes no file of the checkout. A lock file
-  that is out of date there ends the job before any tree is sent, with exit 2 and one line that
-  names the file, why it is not updated, and the command that brings it up to date:
+  commit whose lock file was out of date. The fetch now writes a lock file only in the job's own
+  tree, and only for a cargo command of the caller's own that passes neither `--locked` nor
+  `--frozen` (`slot cargo build`, the shim's `cargo test`), with the same line as before. That
+  is every such cargo command, also one that writes no lock file itself (`slot cargo fmt`), and
+  every lock file of the tree that has a git dependency, also one the command does not read (a
+  nested workspace's). In every other case (a root that is not the job's tree; a job whose
+  command is no cargo command, such as `task`, `make` or `npx`; a cargo command with `--locked`
+  or `--frozen`) it runs `--locked` and writes no file of the checkout. A lock file that is out
+  of date there ends the job before any tree is sent, with exit 2 and one line that names the
+  file, why it is not updated, and the command that brings it up to date:
 
   ```text
   slot: /srv/u/specs/tools/Cargo.lock is out of date against its manifest and is not updated for this job (a root of the job is only read): `slot cargo fetch` in /srv/u/specs/tools, run by the owner of that checkout, brings it up to date; the job did not run
@@ -29,11 +31,22 @@
   queues the job here again (`slot: node <node> did not run job <id> (exit 3); queued here
   again`), where it runs as it would without a node. No variable or option brings the old
   behaviour back. Only lock files with a git dependency are read by this step, as before.
-- Changed: a cargo job with `--locked` or `--frozen` whose lock file is out of date ends with
-  that line and exit 2. Before, it ended with exit 3 and `git dependency not here: <source>, not
-  in <lock file>: cargo fetch --locked in <dir> failed: …`; with `SLOT_REMOTE_FALLBACK=local`, or
-  when the daemon had handed it to a node, it then ran on this machine, where cargo failed on
-  the same lock file.
+
+  The step reads every such lock file the sync sends, in the job's tree and in each root the
+  job names, whether the job's command reads the file or not. One that is out of date therefore
+  stops every remote job of that tree whose fetch may not update it (`task`, `make`, `npx`, `go
+  test`, a cargo command with `--locked`), also a job that never reads it: a nested workspace's
+  lock file, a root named for other files. Up to 0.65.1 those of them without `--locked` ran,
+  because the fetch rewrote the file. `slot cargo fetch` in the directory the line names, and a
+  commit of the lock file, lets them run again; for a root that is its own checkout's owner's
+  to do.
+- Changed: a cargo job with `--locked` or `--frozen` that an out-of-date lock file stops ends
+  with that line and exit 2. Before, it ended with exit 3 and `git dependency not here:
+  <source>, not in <lock file>: cargo fetch --locked in <dir> failed: …`; with
+  `SLOT_REMOTE_FALLBACK=local`, or when the daemon had handed it to a node, it then ran on this
+  machine. There cargo failed on the same lock file when it was the command's own; a job that
+  another lock file of the tree or a root's had stopped ran to its end. With the fallback such
+  a job no longer runs; the handed one still does (above).
 - Fixed: a job whose caller named its node (`SLOT_NODE` of its own, not the node of
   `SLOT_PLACED`) ran on this machine when it did not go to a node, with no line in its output. A
   client read `SLOT_NODE` for nothing: a job in a tree that may not leave (a never-sync rule, no

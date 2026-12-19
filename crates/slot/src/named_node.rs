@@ -189,12 +189,14 @@ pub fn here_wins(node: &str) -> String {
 
 /// The line, after `slot: `, of a job whose start on `host` failed with
 /// `why` and whose caller named `node`: it runs nowhere else, whatever
-/// `SLOT_REMOTE_FALLBACK` says.
+/// `SLOT_REMOTE_FALLBACK` says. It promises nothing of a second try: `why`
+/// may be a node that answers again later or a cause that stays until the
+/// caller mends it (a root that is missing).
 pub fn not_started(host: &str, why: &str, node: &str) -> String {
     format!(
         "remote build on {host} did not start ({why}); the job did not run: {ENV} names {node}, \
-         so it runs nowhere else ({}=local does not apply). Run it again when {node} takes jobs; \
-         without {ENV} slot routes it itself",
+         so it runs nowhere else ({}=local does not apply). It runs on {node} once the cause in \
+         brackets is mended; without {ENV} slot routes it itself",
         crate::client::FALLBACK_ENV
     )
 }
@@ -342,8 +344,8 @@ mod tests {
             not_started("build-9.example", "ssh: connect timed out", "build-9"),
             "remote build on build-9.example did not start (ssh: connect timed out); the job did \
              not run: SLOT_NODE names build-9, so it runs nowhere else \
-             (SLOT_REMOTE_FALLBACK=local does not apply). Run it again when build-9 takes jobs; \
-             without SLOT_NODE slot routes it itself"
+             (SLOT_REMOTE_FALLBACK=local does not apply). It runs on build-9 once the cause in \
+             brackets is mended; without SLOT_NODE slot routes it itself"
         );
     }
 }

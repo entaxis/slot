@@ -12,6 +12,12 @@
 # - `--local`: the job runs here, outside the node.
 # - `--needs <device>` or SLOT_NEEDS: the job goes to this host's daemon, which runs it where the
 #   device is (here, or a node that has it).
+# - a SLOT_NODE of the caller's own (not the SLOT_PLACED of a route) names the job's node: the
+#   binary runs it there or nowhere. A job this script keeps from the route (a never-sync rule,
+#   the home directory, ~/.cache, `--needs`, node mode off) is then refused by the binary with
+#   exit 2 and the reason; `--here` and `--local` still run it here. With SLOT_HOST exported
+#   already this script passes the call on as it is, and the binary refuses it unless that host
+#   is the named node's.
 # - after a node job, the client copies back what the job wrote and deletes here what it deleted
 #   (SLOT_RETURN_SYNC, on unless the caller set it to 0).
 # - the sync itself (what is sent, the upload cap and slots, which files it deletes while another

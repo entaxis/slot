@@ -619,8 +619,8 @@ fn a_node_that_does_not_start_the_job() {
         assert!(
             lines[0].ends_with(&format!(
                 "); the job did not run: SLOT_NODE names {NODE}, so it runs nowhere else \
-                 (SLOT_REMOTE_FALLBACK=local does not apply). Run it again when {NODE} takes \
-                 jobs; without SLOT_NODE slot routes it itself"
+                 (SLOT_REMOTE_FALLBACK=local does not apply). It runs on {NODE} once the cause \
+                 in brackets is mended; without SLOT_NODE slot routes it itself"
             )),
             "{word}: {err}"
         );

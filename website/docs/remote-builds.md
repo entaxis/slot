@@ -822,14 +822,18 @@ source, so an entry of another URL with the same name and revision is never take
 missing from this machine's cargo git database (`$CARGO_HOME/git/db`), or a lock file that is out
 of date, gets `cargo fetch` there, outside the pool:
 
-- It writes a lock file only where cargo itself would have, by your own command: in the job's
-  own tree, for a cargo command that passes neither `--locked` nor `--frozen`
-  (`slot cargo build`, the shim's `cargo test`). There cargo updates a lock file that is out of
-  date as the same command here would, and says so; the sync then sends the new lock file:
+- It writes a lock file only in the job's own tree, and only for a cargo command of your own
+  that passes neither `--locked` nor `--frozen` (`slot cargo build`, the shim's `cargo test`).
+  There cargo updates a lock file that is out of date, and says so; the sync then sends the new
+  lock file:
 
   ```text
   slot: git dependencies: cargo fetch updated /srv/work/app/Cargo.lock
   ```
+
+  That is every such cargo command, also one that writes no lock file itself
+  (`slot cargo fmt`), and every lock file of the tree that the sync sends and that has a git
+  dependency, also one the command does not read (a nested workspace's).
 
   Everywhere else the fetch runs with `--locked` and writes no file of the checkout: in a root
   the job names ([Workspace roots](#workspace-roots)), which the job only reads; for a job whose
@@ -898,6 +902,12 @@ The reason in brackets is one of `a root of the job is only read`,
 `its command is no cargo command` and `its command passes --locked or --frozen`. Several such
 files of one checkout are named in one line. The roots are read before the job's own tree: a
 cargo job that ends for a root's lock file has not updated its own.
+
+The step reads every lock file with a git dependency that the sync sends, in the job's tree and
+in each root the job names, whether the job's command reads that file or not. One of them that
+is out of date therefore stops every remote job of that tree whose fetch may not update it
+(`task`, `make`, `npx`, `go test`, a cargo command with `--locked`), also a job that never
+reads it: the lock file of a nested workspace, a root the job names for other files.
 
 Whoever owns the checkout runs `slot cargo fetch` in the directory the line names and commits the
 lock file; then the job starts. With `slot` in front that is a remote cargo job of its own tree
@@ -1638,8 +1648,12 @@ A start that fails on the named node ends the job as well. `SLOT_REMOTE_FALLBACK
 not send it to this machine's daemon, and the exit is 3, as for every remote start that failed:
 
 ```text
-slot: remote build on build-2.example did not start (rsync exited with exit status: 255); the job did not run: SLOT_NODE names build-2, so it runs nowhere else (SLOT_REMOTE_FALLBACK=local does not apply). Run it again when build-2 takes jobs; without SLOT_NODE slot routes it itself
+slot: remote build on build-2.example did not start (rsync exited with exit status: 255); the job did not run: SLOT_NODE names build-2, so it runs nowhere else (SLOT_REMOTE_FALLBACK=local does not apply). It runs on build-2 once the cause in brackets is mended; without SLOT_NODE slot routes it itself
 ```
+
+The line promises nothing of a second try. The cause in brackets may pass by itself (a node
+that does not answer now) or stay until it is mended: a root that is missing, a git dependency
+that cannot be fetched here.
 
 `--here` is the caller's own word for this machine and wins over the name. The job runs in
 this machine's pool and says so before it is queued:
