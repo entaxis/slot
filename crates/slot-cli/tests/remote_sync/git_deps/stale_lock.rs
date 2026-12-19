@@ -233,6 +233,49 @@ fn an_out_of_date_lock_file_of_a_root_stays_as_it_is_and_the_job_does_not_run() 
     }
 }
 
+/// A job that ends for the lock file of a root has written nothing of its
+/// own tree either. The job is a cargo command without `--locked` whose own
+/// lock file is out of date too, the one case in which the fetch here
+/// would update it; a root of it has an out-of-date lock file. The roots
+/// are read before the job's own tree is fetched: the job ends for the
+/// root's file, and its own lock file and checkout are as they were.
+#[test]
+fn a_job_that_ends_for_a_roots_lock_file_leaves_its_own_lock_file_as_it_was() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (url, rev) = forge(&root);
+    let lib = app_ahead_of_its_lock(&root.join("lib"), &url, &rev);
+    let lib_lock = lib.join("Cargo.lock");
+    let lib_before = std::fs::read(&lib_lock).unwrap();
+    let job = app_with_an_old_lock(&root.join("job"), &url, &rev);
+    let lock = job.join("Cargo.lock");
+    let before = std::fs::read(&lock).unwrap();
+    let d = Daemon::start_with(&["--same-path-root".as_ref(), root.as_os_str()]);
+    let ssh = forced_ssh_with(
+        &root,
+        &d,
+        "",
+        &format!("--same-path-root {}", root.display()),
+    );
+    let here_home = root.join("cargo-here");
+    let env = [SAME_PATH[0], here_env(&here_home)[0]];
+    let argv = [env!("CARGO"), "check"];
+    let call = [&["--root", "../../lib/app"][..], &argv].concat();
+    let out = remote_call_env(&d, &ssh, &job, &call, &env);
+    let err = String::from_utf8_lossy(&out.stderr);
+    refused_for(&out, &lib_lock);
+    assert_eq!(
+        std::fs::read(&lock).unwrap(),
+        before,
+        "the job's own lock file was written: {err}"
+    );
+    assert_eq!(changed(&job), "", "the job's tree changed: {err}");
+    assert_eq!(std::fs::read(&lib_lock).unwrap(), lib_before, "{err}");
+    assert_eq!(changed(&lib), "", "the root changed: {err}");
+    assert_eq!(sent(&root), "", "something was sent: {err}");
+    assert_eq!(d.logged(&argv), 0, "the job ran: {err}");
+}
+
 /// A wrapper's job (`task`, `make`, a script) on an out-of-date lock file
 /// of its own tree does not run and the file stays as it is: the wrapper's
 /// own `--locked` check is not answered for it by a lock file the client

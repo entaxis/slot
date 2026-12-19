@@ -22,12 +22,13 @@
   slot: /srv/u/specs/tools/Cargo.lock is out of date against its manifest and is not updated for this job (a root of the job is only read): `slot cargo fetch` in /srv/u/specs/tools, run by the owner of that checkout, brings it up to date; the job did not run
   ```
 
-  Such a job runs nowhere, also with `SLOT_REMOTE_FALLBACK=local`. One case runs: a job whose
-  caller named no node and that this machine's daemon handed to a node. Its start there prints
-  the line, ending `; the tree is not synced to <node>`, and the daemon queues the job here again
-  (`slot: node <node> did not run job <id> (exit 3); queued here again`), where it runs as it
-  would without a node. No variable or option brings the old behaviour back. Only lock files
-  with a git dependency are read by this step, as before.
+  The roots are read before the job's own tree, so a cargo job that ends for a root's lock file
+  has not updated its own. Such a job runs nowhere, also with `SLOT_REMOTE_FALLBACK=local`. One
+  case runs: a job whose caller named no node and that this machine's daemon handed to a node.
+  Its start there prints the line, ending `; the tree is not synced to <node>`, and the daemon
+  queues the job here again (`slot: node <node> did not run job <id> (exit 3); queued here
+  again`), where it runs as it would without a node. No variable or option brings the old
+  behaviour back. Only lock files with a git dependency are read by this step, as before.
 - Changed: a cargo job with `--locked` or `--frozen` whose lock file is out of date ends with
   that line and exit 2. Before, it ended with exit 3 and `git dependency not here: <source>, not
   in <lock file>: cargo fetch --locked in <dir> failed: …`; with `SLOT_REMOTE_FALLBACK=local`, or

@@ -2169,11 +2169,16 @@ fn remote(
     // (`StaleLock`, which the caller of this function takes out of the
     // error). A source that cannot reach the node keeps the job here. The
     // lists are read again: what is copied is checked as it is copied.
+    // The other roots come first and the job's own tree last: a job that
+    // ends for a root's lock file has then written nothing of its own
+    // tree, whose lock file is the only one this step may update.
     let lists = crate::git_deps::lists()
         .map_err(|e| anyhow!("{}list unreadable ({e})", crate::git_deps::REASON_PREFIX))?;
     let sources: Vec<PathBuf> = extra.iter().map(|r| from(r)).collect();
-    let roots = std::iter::once((top, cwd, true))
-        .chain(sources.iter().map(|r| (r.as_path(), r.as_path(), false)));
+    let roots = sources
+        .iter()
+        .map(|r| (r.as_path(), r.as_path(), false))
+        .chain(std::iter::once((top, cwd, true)));
     for (root, dir, own) in roots {
         match crate::git_deps::carry(root, dir, own, &req.argv, &lists, &target, &s.sync) {
             Ok(Some(line)) => eprintln!("{line}"),

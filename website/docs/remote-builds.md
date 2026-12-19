@@ -896,14 +896,16 @@ slot: /srv/u/specs/tools/Cargo.lock is out of date against its manifest and is n
 
 The reason in brackets is one of `a root of the job is only read`,
 `its command is no cargo command` and `its command passes --locked or --frozen`. Several such
-files of one checkout are named in one line. Whoever owns the checkout runs `slot cargo fetch` in
-the directory the line names and commits the lock file; then the job starts. With `slot` in front
-that is a remote cargo job of its own tree without `--locked`: the one case in which the fetch
-here updates the file, with the checkout's own git settings (above). `cargo fetch` without `slot`
-in front runs directly, also where the [PATH shim](agent-integration.md) is installed, with your
-account's git settings: it fails for a source only the checkout's credential helper reaches. So
-does a `slot cargo fetch` that stays on this machine (`--here`, a tree that never leaves), which
-is cargo's own fetch.
+files of one checkout are named in one line. The roots are read before the job's own tree: a
+cargo job that ends for a root's lock file has not updated its own.
+
+Whoever owns the checkout runs `slot cargo fetch` in the directory the line names and commits the
+lock file; then the job starts. With `slot` in front that is a remote cargo job of its own tree
+without `--locked`: the one case in which the fetch here updates the file, with the checkout's
+own git settings (above). `cargo fetch` without `slot` in front runs directly, also where the
+[PATH shim](agent-integration.md) is installed, with your account's git settings: it fails for a
+source only the checkout's credential helper reaches. So does a `slot cargo fetch` that stays on
+this machine (`--here`, a tree that never leaves), which is cargo's own fetch.
 
 One job still runs: a job whose caller named no node and that this machine's daemon
 [handed to a node](#hand-queued-jobs-to-a-node). Its start on the node prints the same line,
