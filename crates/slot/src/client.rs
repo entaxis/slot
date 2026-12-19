@@ -516,14 +516,20 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
         }
     }
     // The job goes to the build server of `SLOT_HOST`. With a node named,
-    // that is the named node's host by the registry, or the job runs
-    // nowhere: an environment that held a route before the caller named
-    // the node would send the job to another machine under that name.
+    // that is the named node's machine by the registry (its host, its ssh
+    // command and its `slot`), or the job runs nowhere: an environment
+    // that held a route before the caller named the node would send the
+    // job to another machine under that name.
     if let (Some(node), Some(host)) = (&pinned, host) {
         let file = crate::hostconfig::client_path();
+        let route = crate::named_node::Route {
+            host,
+            ssh: &s.ssh,
+            remote: &s.remote_slot,
+        };
         let other = crate::named_node::other_host(
             node,
-            host,
+            route,
             file.as_deref(),
             crate::hostconfig::load_registry,
         );

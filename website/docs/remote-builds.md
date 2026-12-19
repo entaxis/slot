@@ -1627,13 +1627,17 @@ on this machine:
   it)``: the call names a node and read no route. `SLOT_NODE` alone sends a job nowhere:
   `SLOT_HOST`, `SLOT_SSH` and `SLOT_REMOTE` of the route do.
 
-The node is a name; the machine a job goes to is the one of `SLOT_HOST`. A job that names a
-node goes there only when the two are the same machine: the entry of the node in the host
-configuration file the client reads (`SLOT_CLUSTER_FILE`, else `~/.config/slot/cluster.toml`)
-has that host, the last word of its `ssh` line. `eval "$(slot nodes route)"` sets them that
-way. A shell that exported a route earlier and then names another node, or a name without an
-entry, would send the job to the machine of `SLOT_HOST` under the other name; a wrapper passes
-such a call on as it is. That job ends the same way, with exit 2 and one line that names both:
+The node is a name; the machine a job goes to is the one of `SLOT_HOST`, reached by `SLOT_SSH`,
+with the `slot` of `SLOT_REMOTE`. A job that names a node goes there only when the two are the
+same machine: the entry of the node in the host configuration file the client reads
+(`SLOT_CLUSTER_FILE`, else `~/.config/slot/cluster.toml`) agrees with everything
+`slot nodes route` exports for the machine. `SLOT_HOST` is the last word of the entry's `ssh`
+line, `SLOT_SSH` the words before it, and `SLOT_REMOTE` its `slot_path` (`slot` without one).
+The host name alone proves nothing: two entries may reach two machines under one name, through
+another port or jump host. `eval "$(slot nodes route)"` sets the three that way. A shell that
+exported a route earlier and then names another node, or a name without an entry, would send
+the job to the machine of `SLOT_HOST` under the other name; a wrapper passes such a call on as
+it is. That job ends the same way, with exit 2 and one line that names both:
 
 ```text
 slot: SLOT_NODE names build-2, and SLOT_HOST names build-1.example: the host of build-2 is build-2.example (/srv/u/.config/slot/cluster.toml); the job did not run. `eval "$(SLOT_NODE=build-2 slot nodes route)"` reads the route of build-2; without SLOT_NODE the job goes to build-1.example
@@ -1648,6 +1652,8 @@ The reason, and the way on the line names for it, is one of:
 | Reason | Way on |
 |---|---|
 | `the host of <node> is <host> (<file>)` | `` `eval "$(SLOT_NODE=<node> slot nodes route)"` reads the route of <node> `` |
+| `SLOT_SSH is "<words>", and the ssh command of <node> is "<words>" (<file>)`: the host is the same and the words before it differ | the same command |
+| `SLOT_REMOTE is <path>, and slot on <node> is <path> (<file>)`: host and ssh command are the same and the path of `slot` differs | the same command |
 | `no [remote.<node>] entry says that this is its host (<file>)`, also when the file is not there | ``Add a [remote.<node>] entry with its ssh line to that file (`slot nodes add`), or name a node the file has`` |
 | `the host of <node> cannot be read (<file>: …)` | `Mend that file` |
 | `no host configuration file says that this is its host (SLOT_CLUSTER_FILE=off)` | `Set SLOT_CLUSTER_FILE to the host configuration file that has [remote.<node>], or unset it` |

@@ -111,14 +111,20 @@ fn refused_cmd(c: &Caller, cmd: &[&str], word: &str, why: &str) {
 }
 
 /// The host configuration file `<root>/<name>` with one entry per `(node,
-/// host)`, each reached by `ssh`: the registry a client reads the host of a
-/// named node from. The stand-in node's `SLOT_HOST` is `node`.
+/// host)`, each reached by `ssh` and with the tests' `slot` as the one on
+/// the node: the registry a client reads the route of a named node from, as
+/// `slot nodes route` would export it. The stand-in node's `SLOT_HOST` is
+/// `node`.
 fn registry(root: &Path, name: &str, ssh: &Path, entries: &[(&str, &str)]) -> PathBuf {
     use std::fmt::Write as _;
     let file = root.join(name);
     let mut text = String::new();
     for (node, host) in entries {
-        let _ = writeln!(text, "[remote.{node}]\nssh = \"{} {host}\"", ssh.display());
+        let _ = writeln!(
+            text,
+            "[remote.{node}]\nssh = \"{} {host}\"\nslot_path = \"{SLOT}\"",
+            ssh.display()
+        );
     }
     std::fs::write(&file, text).unwrap();
     file
@@ -956,6 +962,102 @@ fn a_named_node_that_is_not_the_exported_host() {
     assert!(err.contains("slot: synced to node"), "{err}");
     assert!(err.lines().any(|l| l == word), "{err}");
     assert!(!err.contains("SLOT_NODE"), "{err}");
+}
+
+/// Two nodes behind one host name and different ports: the last word of
+/// their ssh lines is the same. A shell that holds the route to the first
+/// (`SLOT_HOST`, `SLOT_SSH` and `SLOT_REMOTE` of an earlier `eval`) and
+/// names the second would run the job on the first under the name of the
+/// second. Everything the route exports for the machine is held against the
+/// entry of the named node: the job runs nowhere, and its line names the
+/// value that differs, the ssh command here and the path of `slot` on the
+/// node in the second case. With the route of the named node the job runs,
+/// through that node's port.
+#[test]
+fn a_named_node_behind_the_same_host_name_and_another_port() {
+    let d = Daemon::start();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    // The stand-in ssh takes `-p PORT HOST WORDS…`.
+    let ssh = forced_ssh(&root, &d, "shift 2");
+    let tree = checkout(&root, "tree", None);
+    let file = root.join("cluster.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "[remote.build-8]\nssh = \"{ssh} -p 2208 node\"\nslot_path = \"{SLOT}\"\n\
+             [remote.{NODE}]\nssh = \"{ssh} -p 2209 node\"\nslot_path = \"{SLOT}\"\n",
+            ssh = ssh.display()
+        ),
+    )
+    .unwrap();
+    let first = format!("{} -p 2208", ssh.display());
+    let second = format!("{} -p 2209", ssh.display());
+    let log = || std::fs::read_to_string(root.join("ssh.log")).unwrap_or_default();
+    let jobs =
+        || std::fs::read_to_string(d.dir.path().join("state/jobs.jsonl")).unwrap_or_default();
+    let run = |route: &[(&str, &str)], word: &str| {
+        let cmd = says(word);
+        let cluster = [("SLOT_CLUSTER_FILE", file.to_str().unwrap())];
+        let mut c = remote_command(
+            &d,
+            &ssh,
+            &tree,
+            &cmd.each_ref().map(String::as_str),
+            &cluster,
+        );
+        c.envs(route.iter().copied()).env("SLOT_NODE", NODE);
+        c.output().unwrap()
+    };
+    let way = read_the_route();
+    let cases = [
+        (
+            "port-of-the-other",
+            vec![("SLOT_SSH", first.as_str())],
+            format!(
+                "SLOT_SSH is \"{first}\", and the ssh command of {NODE} is \"{second}\" ({})",
+                file.display()
+            ),
+        ),
+        (
+            "slot-of-another",
+            vec![
+                ("SLOT_SSH", second.as_str()),
+                ("SLOT_REMOTE", "/opt/other/bin/slot"),
+            ],
+            format!(
+                "SLOT_REMOTE is /opt/other/bin/slot, and slot on {NODE} is {SLOT} ({})",
+                file.display()
+            ),
+        ),
+    ];
+    for (word, route, why) in &cases {
+        let word: &str = word;
+        let out = run(route.as_slice(), word);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{word}: {err}");
+        assert_eq!(
+            err.lines().collect::<Vec<_>>(),
+            [host_refusal(why, &way)],
+            "{word}"
+        );
+        assert!(!jobs().contains(word), "{word}: a daemon ran it");
+        assert_eq!(log(), "", "{word}: a node got a call");
+    }
+
+    let word = "port-of-its-own";
+    let out = run(&[("SLOT_SSH", second.as_str())], word);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("slot: synced to node"), "{err}");
+    assert!(err.lines().any(|l| l == word), "{err}");
+    assert!(!err.contains("SLOT_NODE"), "{err}");
+    let calls = log();
+    assert!(!calls.is_empty(), "the node got no call");
+    assert!(
+        calls.lines().all(|l| l.starts_with("2209 node ")),
+        "every call went through the port of {NODE}: {calls}"
+    );
 }
 
 /// The job of [`says`] `word` went to the node and ran there: exit 0, the

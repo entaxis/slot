@@ -75,9 +75,14 @@
   have sent the job to the machine of `SLOT_HOST` under the other name: a wrapper passes a call
   with `SLOT_HOST` on as it is. A job that names a node and goes to a build server now runs only
   when the node's entry in the host configuration file the client reads (`SLOT_CLUSTER_FILE`,
-  else `cluster.toml` in slot's configuration directory) has that host, the last word of its
-  `ssh` line. Otherwise it ends before a daemon or a node is asked, with exit 2 and one line
-  that names both:
+  else `cluster.toml` in slot's configuration directory) is that machine in everything `slot
+  nodes route` exports for it: `SLOT_HOST` is the last word of its `ssh` line, `SLOT_SSH` the
+  words before it, and `SLOT_REMOTE` its `slot_path` (`slot` without one). The host name alone
+  proves nothing: two entries may reach two machines under one name, through another port or
+  jump host. The first of the three that differs is the reason (`the host of <node> is <host>`,
+  `SLOT_SSH is "<words>", and the ssh command of <node> is "<words>"`, `SLOT_REMOTE is <path>,
+  and slot on <node> is <path>`). Such a job ends before a daemon or a node is asked, with exit
+  2 and one line that names both:
 
   ```text
   slot: SLOT_NODE names build-2, and SLOT_HOST names build-1.example: the host of build-2 is build-2.example (/srv/u/.config/slot/cluster.toml); the job did not run. `eval "$(SLOT_NODE=build-2 slot nodes route)"` reads the route of build-2; without SLOT_NODE the job goes to build-1.example

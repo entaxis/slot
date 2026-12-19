@@ -18,9 +18,10 @@
 //! for this machine: it wins over the name, and the job says so
 //! ([`here_wins`]).
 //!
-//! The node is a name; the machine a job goes to is the one of `SLOT_HOST`.
-//! A job that goes to a build server is therefore refused the same way
-//! unless the registry's entry of the named node has that host
+//! The node is a name; the machine a job goes to is the one of `SLOT_HOST`,
+//! reached by `SLOT_SSH`, with the `slot` of `SLOT_REMOTE`. A job that goes
+//! to a build server is therefore refused the same way unless the
+//! registry's entry of the named node is that machine in all three
 //! ([`other_host`], [`host_refusal`]).
 
 use std::path::Path;
@@ -118,11 +119,12 @@ pub fn refusal(node: &str, why: &str) -> String {
     )
 }
 
-/// Why the build server `host` of a job (`SLOT_HOST`) is not known to be
-/// the node `node` its caller named, or `None` when it is: the entry of
-/// `node` in the host configuration file `file` has that host. `file` is
-/// the one a client reads ([`hostconfig::client_path`]; `None`: it reads
-/// none), and `load` reads it ([`hostconfig::load_registry`]).
+/// Why the build server a job goes to (`route`: `SLOT_HOST`, `SLOT_SSH` and
+/// `SLOT_REMOTE` of its environment) is not known to be the node `node` its
+/// caller named, or `None` when it is: the entry of `node` in the host
+/// configuration file `file` is that machine. `file` is the one a client
+/// reads ([`hostconfig::client_path`]; `None`: it reads none), and `load`
+/// reads it ([`hostconfig::load_registry`]).
 ///
 /// A caller's environment may hold a route already when its command adds
 /// `SLOT_NODE`: `SLOT_HOST`, `SLOT_SSH` and `SLOT_REMOTE` of an earlier
@@ -132,40 +134,74 @@ pub fn refusal(node: &str, why: &str) -> String {
 /// so a name it has no entry for, a registry that cannot be read and a
 /// client that reads none are no match either: nothing says that `host` is
 /// that node, and `slot nodes route` refuses the same name.
+///
+/// The machine is everything `slot nodes route` exports of the entry for it
+/// ([`hostconfig::assignments`]): the host, the ssh command before it and
+/// the path of `slot` there. The last word of the ssh line alone proves
+/// nothing: two entries may reach two machines under one host name, through
+/// another port or another jump host. The first of the three that differs
+/// from the entry is the reason, named by its variable.
 pub fn other_host(
     node: &str,
-    host: &str,
+    route: Route,
     file: Option<&Path>,
     load: impl FnOnce(&Path) -> Result<hostconfig::Registry, String>,
 ) -> Option<Unproven> {
     let Some(file) = file else {
         return Some(Unproven::NoFile);
     };
+    let at = file.display();
+    let unread =
+        |e: &str| Unproven::Unread(format!("the host of {node} cannot be read ({e})"));
     let registry = match load(file) {
         Ok(registry) => registry,
-        Err(e) => {
-            return Some(Unproven::Unread(format!(
-                "the host of {node} cannot be read ({})",
-                spill::first_line(&e)
-            )));
-        }
+        Err(e) => return Some(unread(&spill::first_line(&e))),
     };
-    let entry = registry
-        .nodes
-        .iter()
-        .find(|n| n.name == node)
-        .and_then(hostconfig::RemoteNode::host);
-    match entry {
-        Some(named) if named == host => None,
-        Some(named) => Some(Unproven::Other(format!(
-            "the host of {node} is {named} ({})",
-            file.display()
-        ))),
-        None => Some(Unproven::NoEntry(format!(
-            "no [remote.{node}] entry says that this is its host ({})",
-            file.display()
-        ))),
+    let no_entry =
+        || Unproven::NoEntry(format!("no [remote.{node}] entry says that this is its host ({at})"));
+    let Some(entry) = registry.nodes.iter().find(|n| n.name == node) else {
+        return Some(no_entry());
+    };
+    let Some((host, ssh)) = entry.ssh.split_last().filter(|(_, ssh)| !ssh.is_empty()) else {
+        return Some(no_entry());
+    };
+    // No route exports such a line (`hostconfig::assignments`).
+    if let Some(w) = ssh.iter().find(|w| w.contains(char::is_whitespace)) {
+        return Some(unread(&format!(
+            "{at}: [remote.{node}] ssh: the word `{w}` holds a space"
+        )));
     }
+    let remote = entry.table.slot_path.as_deref().unwrap_or("slot");
+    let differs = if host != route.host {
+        format!("the host of {node} is {host} ({at})")
+    } else if ssh != route.ssh {
+        format!(
+            "SLOT_SSH is \"{}\", and the ssh command of {node} is \"{}\" ({at})",
+            route.ssh.join(" "),
+            ssh.join(" ")
+        )
+    } else if remote != route.remote {
+        format!(
+            "SLOT_REMOTE is {}, and slot on {node} is {remote} ({at})",
+            route.remote
+        )
+    } else {
+        return None;
+    };
+    Some(Unproven::Other(differs))
+}
+
+/// The route to a build server that a client's environment holds: what
+/// `slot nodes route` exports for a machine, as the client reads it
+/// ([`crate::client::Settings`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Route<'a> {
+    /// `SLOT_HOST`.
+    pub host: &'a str,
+    /// `SLOT_SSH`, as words; without it the client's own ssh command.
+    pub ssh: &'a [String],
+    /// `SLOT_REMOTE`, `slot` on the server; without it `slot`.
+    pub remote: &'a str,
 }
 
 /// Why the build server of a job is not known to be the node its caller
@@ -264,6 +300,16 @@ mod tests {
         }
     }
 
+    /// A route to `build.example` by the ssh command `ssh`, with `remote`
+    /// as the `slot` there.
+    fn route<'a>(ssh: &'a [String], remote: &'a str) -> Route<'a> {
+        Route {
+            host: "build.example",
+            ssh,
+            remote,
+        }
+    }
+
     /// `--here` keeps the job here whatever else holds, as a flag and as
     /// the reason a wrapper passes on for it.
     #[test]
@@ -335,19 +381,25 @@ mod tests {
                     [remote.build-2]\nssh = \"ssh build-2.example\"\n\
                     [remote.bare]\nssh = \"bare.example\"\n";
         let load = |_: &Path| hostconfig::parse_registry(text);
+        let ssh = ["ssh".to_string()];
+        let to = |host: &'static str| Route {
+            host,
+            ssh: &ssh,
+            remote: "slot",
+        };
         assert_eq!(
-            other_host("build-2", "build-2.example", Some(file), load),
+            other_host("build-2", to("build-2.example"), Some(file), load),
             None
         );
         assert_eq!(
-            other_host("build-2", "build-1.example", Some(file), load),
+            other_host("build-2", to("build-1.example"), Some(file), load),
             Some(Unproven::Other(
                 "the host of build-2 is build-2.example (/etc/slot/cluster.toml)".into()
             ))
         );
         for missing in ["build-9", "bare"] {
             assert_eq!(
-                other_host(missing, "bare.example", Some(file), load),
+                other_host(missing, to("bare.example"), Some(file), load),
                 Some(Unproven::NoEntry(format!(
                     "no [remote.{missing}] entry says that this is its host \
                      (/etc/slot/cluster.toml)"
@@ -356,16 +408,90 @@ mod tests {
         }
         let unread = |_: &Path| Err("/etc/slot/cluster.toml: no access\nsecond line".to_string());
         assert_eq!(
-            other_host("build-2", "build-2.example", Some(file), unread),
+            other_host("build-2", to("build-2.example"), Some(file), unread),
             Some(Unproven::Unread(
                 "the host of build-2 cannot be read (/etc/slot/cluster.toml: no access)".into()
             ))
         );
         assert_eq!(
-            other_host("build-2", "build-2.example", None, |_| panic!(
+            other_host("build-2", to("build-2.example"), None, |_| panic!(
                 "no file is read"
             )),
             Some(Unproven::NoFile)
+        );
+    }
+
+    /// The machine of a node is more than the last word of its ssh line.
+    /// Two entries with one host name and another port are two machines: a
+    /// route to the first is no route to the second. Each value a route
+    /// exports for the machine is held against the entry, and the reason
+    /// names the first that differs: the ssh command, then the path of
+    /// `slot` on the node (`slot` where the entry names none). An entry
+    /// whose ssh line no route exports is not read as a machine.
+    #[test]
+    fn a_route_is_the_named_nodes_only_when_all_it_exports_for_the_machine_agrees() {
+        let file = Path::new("/etc/slot/cluster.toml");
+        let text = "[remote.build-1]\nssh = \"ssh -p 2201 build.example\"\n\
+                    [remote.build-2]\nssh = \"ssh -p 2202 build.example\"\n\
+                    slot_path = \"/opt/slot/bin/slot\"\n\
+                    [remote.spaced]\nssh = \"ssh -o 'ProxyCommand=ssh -W %h:%p jump' \
+                    build.example\"\n";
+        let load = |_: &Path| hostconfig::parse_registry(text);
+        let words = |line: &str| -> Vec<String> {
+            line.split_whitespace().map(String::from).collect()
+        };
+        let (first, second) = (words("ssh -p 2201"), words("ssh -p 2202"));
+        let (first, second) = (first.as_slice(), second.as_slice());
+        assert_eq!(
+            other_host("build-1", route(first, "slot"), Some(file), load),
+            None
+        );
+        assert_eq!(
+            other_host(
+                "build-2",
+                route(second, "/opt/slot/bin/slot"),
+                Some(file),
+                load
+            ),
+            None
+        );
+        // The route to build-1, under the name of build-2.
+        assert_eq!(
+            other_host("build-2", route(first, "slot"), Some(file), load),
+            Some(Unproven::Other(
+                "SLOT_SSH is \"ssh -p 2201\", and the ssh command of build-2 is \"ssh -p 2202\" \
+                 (/etc/slot/cluster.toml)"
+                    .into()
+            ))
+        );
+        assert_eq!(
+            other_host("build-2", route(second, "slot"), Some(file), load),
+            Some(Unproven::Other(
+                "SLOT_REMOTE is slot, and slot on build-2 is /opt/slot/bin/slot \
+                 (/etc/slot/cluster.toml)"
+                    .into()
+            ))
+        );
+        assert_eq!(
+            other_host(
+                "build-1",
+                route(first, "/opt/slot/bin/slot"),
+                Some(file),
+                load
+            ),
+            Some(Unproven::Other(
+                "SLOT_REMOTE is /opt/slot/bin/slot, and slot on build-1 is slot \
+                 (/etc/slot/cluster.toml)"
+                    .into()
+            ))
+        );
+        assert_eq!(
+            other_host("spaced", route(first, "slot"), Some(file), load),
+            Some(Unproven::Unread(
+                "the host of spaced cannot be read (/etc/slot/cluster.toml: [remote.spaced] \
+                 ssh: the word `ProxyCommand=ssh -W %h:%p jump` holds a space)"
+                    .into()
+            ))
         );
     }
 
