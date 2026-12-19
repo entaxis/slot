@@ -17,6 +17,7 @@ mod git_state;
 mod go_products;
 mod install_git;
 mod local;
+mod named_node;
 mod node_view;
 mod node_wait;
 mod phases;
@@ -149,6 +150,11 @@ fn remote_command(
         // decide the return sync of every test.
         .env_remove("SLOT_SHIM_PID")
         .env_remove("SLOT_RETURN_SYNC")
+        // A node the caller of the tests named, the mark of its route and a
+        // reason of its wrapper are not a test's; a test may set its own.
+        .env_remove("SLOT_NODE")
+        .env_remove("SLOT_PLACED")
+        .env_remove("SLOT_LOCAL_REASON")
         .env("SLOT_REMOTE_SAME_PATH_ROOT", temp_root())
         .env("XDG_CONFIG_HOME", d.dir.path().join("config"))
         .env("SLOT_CLUSTER_FILE", "off")

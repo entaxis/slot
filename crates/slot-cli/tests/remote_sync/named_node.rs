@@ -1,0 +1,763 @@
+//! A job whose caller named its node runs on that node or nowhere, and a
+//! job that stays on this machine for a reason says the reason before its
+//! command starts.
+//!
+//! A caller names the node with a `SLOT_NODE` of its own: no `SLOT_PLACED`
+//! of a route stands beside it. Each test takes one reason slot has for
+//! keeping a job on this machine and runs the job twice. With a node named
+//! the job is refused in one line, exit 2, and nothing runs, here or on the
+//! node. Without one it runs here as before, and the line `slot: job N runs
+//! on this machine: <reason>` comes before the command's own output. The
+//! node is [`forced_ssh`] on this machine: it logs every call it gets.
+
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+use super::{Daemon, SLOT, forced_ssh, git, remote_command, same_path_node, script};
+
+/// The node the callers of these tests name.
+const NODE: &str = "build-9";
+
+/// A caller of `slot`: its daemon, its directory and what it adds to the
+/// call.
+struct Caller<'a> {
+    d: &'a Daemon,
+    ssh: &'a Path,
+    cwd: &'a Path,
+    /// slot's own options, in front of the command.
+    opts: &'a [&'a str],
+    env: &'a [(&'a str, &'a str)],
+    /// Whether the caller's environment holds a build node (`SLOT_HOST`).
+    /// Without one the call is the one a wrapper makes for a job it keeps
+    /// away from its route.
+    host: bool,
+}
+
+impl Caller<'_> {
+    /// `slot OPTS… CMD…`, with [`NODE`] named when `named`.
+    fn run(&self, cmd: &[&str], named: bool) -> Output {
+        let argv = [self.opts, cmd].concat();
+        let mut c = remote_command(self.d, self.ssh, self.cwd, &argv, self.env);
+        if !self.host {
+            for k in ["SLOT_HOST", "SLOT_SSH", "SLOT_REMOTE"] {
+                c.env_remove(k);
+            }
+        }
+        if named {
+            c.env("SLOT_NODE", NODE);
+        }
+        c.output().unwrap()
+    }
+
+    /// The calls the node got: syncs and jobs alike.
+    fn node_calls(&self) -> String {
+        std::fs::read_to_string(self.ssh.with_file_name("ssh.log")).unwrap_or_default()
+    }
+
+    /// The records of the jobs this machine's daemon ran.
+    fn jobs(&self) -> String {
+        std::fs::read_to_string(self.d.dir.path().join("state/jobs.jsonl")).unwrap_or_default()
+    }
+
+    /// The record of the one job whose command holds `word`, once it ended.
+    fn job(&self, word: &str) -> serde_json::Value {
+        let found = || self.jobs().lines().any(|l| l.contains(word));
+        assert!(
+            super::super::wait_for(found),
+            "{word}: not on this machine's daemon"
+        );
+        let jobs = self.jobs();
+        let line = jobs.lines().find(|l| l.contains(word)).unwrap();
+        serde_json::from_str(line).unwrap()
+    }
+}
+
+/// A command that writes `word` to its stderr, where slot's own lines go.
+fn says(word: &str) -> [String; 3] {
+    ["sh".into(), "-c".into(), format!("echo {word} >&2")]
+}
+
+/// The one line of a job that is refused because it cannot go to the node
+/// its caller named.
+fn refusal(why: &str) -> String {
+    format!(
+        "slot: SLOT_NODE names {NODE}, and this job does not go to a node: {why}; the job did \
+         not run. It goes to {NODE} once that no longer holds; without SLOT_NODE slot routes it \
+         itself"
+    )
+}
+
+/// What a client without a route says: its caller's wrapper kept the job
+/// from the route, or nothing read one.
+const NO_ROUTE: &str = "SLOT_HOST is not set, so no route to a node was read (`eval \"$(slot \
+                        nodes route)\"` reads it)";
+
+/// With a node named the job of `cmd` is refused with `why`: exit 2, the
+/// one line, and nothing ran, on this machine or on the node.
+fn refused_cmd(c: &Caller, cmd: &[&str], word: &str, why: &str) {
+    let calls = c.node_calls();
+    let out = c.run(cmd, true);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{word}: {err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{word}: {err}");
+    assert_eq!(
+        err.lines().collect::<Vec<_>>(),
+        [refusal(why).as_str()],
+        "{word}"
+    );
+    assert!(!c.jobs().contains(word), "{word}: a daemon ran it");
+    assert_eq!(c.node_calls(), calls, "{word}: the node got a call");
+}
+
+/// [`refused_cmd`] for the command of [`says`].
+fn refused(c: &Caller, word: &str, why: &str) {
+    let cmd = says(word);
+    refused_cmd(c, &cmd.each_ref().map(String::as_str), word, why);
+}
+
+/// The lines of `err` that say why a job runs on this machine.
+fn said(err: &str) -> Vec<&str> {
+    err.lines()
+        .filter(|l| l.starts_with("slot: job ") && l.contains(" runs on this machine: "))
+        .collect()
+}
+
+/// Whether `err` holds a line that `is_first` holds for ahead of the line
+/// `word`, which the command prints.
+fn comes_before(err: &str, is_first: impl Fn(&str) -> bool, word: &str) -> bool {
+    let lines: Vec<&str> = err.lines().collect();
+    let first = lines.iter().position(|&line| is_first(line));
+    let ran = lines.iter().position(|&line| line == word);
+    matches!((first, ran), (Some(first), Some(ran)) if first < ran)
+}
+
+/// Whether `err` says that the job runs on this machine for `reason`, in
+/// the daemon's line, ahead of the line `word` of the command.
+fn told_before(err: &str, reason: &str, word: &str) -> bool {
+    let end = format!(" runs on this machine: {reason}");
+    comes_before(
+        err,
+        |line| line.starts_with("slot: job ") && line.ends_with(&end),
+        word,
+    )
+}
+
+/// Without a node named the job of `cmd`, which writes `word` to its
+/// stderr, runs on this machine's daemon with `reason` in its record, and
+/// the reason is one line of its output before the command's own.
+fn runs_here_cmd(c: &Caller, cmd: &[&str], word: &str, reason: &str) -> String {
+    let out = c.run(cmd, false);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        told_before(&err, reason, word),
+        "{word}: `runs on this machine: {reason}` comes before the command's output: {err}"
+    );
+    assert_eq!(said(&err).len(), 1, "{word}: said once: {err}");
+    let job = c.job(word);
+    assert_eq!(job["local_reason"], reason, "{word}: {job}");
+    assert_eq!(job["node"], "local", "{word}: {job}");
+    err
+}
+
+/// [`runs_here_cmd`] for the command of [`says`]; it ends with exit 0.
+fn runs_here(c: &Caller, word: &str, reason: &str) -> String {
+    let cmd = says(word);
+    runs_here_cmd(c, &cmd.each_ref().map(String::as_str), word, reason)
+}
+
+/// Writes `text` to `file` in the client's configuration directory.
+fn config(d: &Daemon, file: &str, text: &str) {
+    let dir = d.dir.path().join("config/slot");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(file), text).unwrap();
+}
+
+/// A checkout `<root>/<name>` with one commit, and `origin` when given.
+fn checkout(root: &Path, name: &str, origin: Option<&str>) -> PathBuf {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q"]);
+    if let Some(url) = origin {
+        git(&dir, &["remote", "add", "origin", url]);
+    }
+    std::fs::write(dir.join("note.txt"), "a note\n").unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "one"]);
+    dir
+}
+
+/// The never-sync list: a tree under a listed prefix, and a tree that is
+/// the home directory.
+#[test]
+fn a_tree_on_the_never_sync_list() {
+    let d = Daemon::start();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let ssh = forced_ssh(&root, &d, "");
+    let listed = checkout(&root, "listed", None);
+    config(&d, "remote-deny", &format!("{}\n", listed.display()));
+    let c = Caller {
+        d: &d,
+        ssh: &ssh,
+        cwd: &listed,
+        opts: &[],
+        env: &[],
+        host: true,
+    };
+    let reason = format!("never sync: {}", listed.display());
+    refused(&c, "listed-named", &reason);
+    let err = runs_here(&c, "listed-unnamed", &reason);
+    assert!(
+        err.contains(&format!(
+            "slot: {reason}: the tree is not synced to node; running on this machine"
+        )),
+        "{err}"
+    );
+
+    let home = checkout(&root, "home", None);
+    let env = [("HOME", home.to_str().unwrap())];
+    let c = Caller {
+        cwd: &home,
+        env: &env,
+        ..c
+    };
+    refused(&c, "home-named", "never sync: home directory");
+    runs_here(&c, "home-unnamed", "never sync: home directory");
+}
+
+/// Under an allow list: a tree whose remote the list names and an
+/// `origin:` line of a deny list denies, and a tree none of whose remotes
+/// the list names.
+#[test]
+fn a_tree_whose_remotes_keep_it_here() {
+    let d = Daemon::start();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let ssh = forced_ssh(&root, &d, "");
+    let url = "https://git.example.org/team/app.git";
+    let denied = checkout(&root, "denied", Some(url));
+    config(&d, "remote-allow-origins", "*git.example.org[:/]*\n");
+    config(
+        &d,
+        "remote-deny-origins",
+        "origin:*git.example.org[:/]team/*\n",
+    );
+    let c = Caller {
+        d: &d,
+        ssh: &ssh,
+        cwd: &denied,
+        opts: &[],
+        env: &[],
+        host: true,
+    };
+    let reason = format!("never sync: origin {url} ({})", denied.display());
+    refused(&c, "origin-named", &reason);
+    runs_here(&c, "origin-unnamed", &reason);
+
+    std::fs::remove_file(d.dir.path().join("config/slot/remote-deny-origins")).unwrap();
+    config(&d, "remote-allow-origins", "*forge.example[:/]org/*\n");
+    let reason = format!("never sync: no allowed remote ({})", denied.display());
+    refused(&c, "allow-named", &reason);
+    runs_here(&c, "allow-unnamed", &reason);
+    // The call of a wrapper that kept the job from its route: no build node
+    // in the environment, a directory in no repository.
+    let folder = root.join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    let c = Caller {
+        cwd: &folder,
+        host: false,
+        ..c
+    };
+    let reason = format!("never sync: no allowed remote ({})", folder.display());
+    refused(&c, "folder-named", &reason);
+    runs_here(&c, "folder-unnamed", &reason);
+}
+
+/// A checkout whose lock file names a git dependency a deny list names.
+#[test]
+fn a_denied_git_dependency() {
+    let d = Daemon::start();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let ssh = forced_ssh(&root, &d, "");
+    let url = "https://git.example.org/team/dep.git";
+    let app = root.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        app.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndep = {{ git = \"{url}\" }}\n\n[workspace]\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("Cargo.lock"),
+        format!(
+            "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"dep\",\n]\n\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\nsource = \"git+{url}#0123456789abcdef0123456789abcdef01234567\"\n"
+        ),
+    )
+    .unwrap();
+    git(&app, &["init", "-q"]);
+    git(&app, &["add", "."]);
+    git(&app, &["commit", "-qm", "app"]);
+    config(
+        &d,
+        "remote-deny-origins",
+        "origin:*git.example.org[:/]team/*\n",
+    );
+    let c = Caller {
+        d: &d,
+        ssh: &ssh,
+        cwd: &app,
+        opts: &[],
+        env: &[],
+        host: true,
+    };
+    let reason = format!("git dependency denied: git+{url}");
+    refused(&c, "dependency-named", &reason);
+    runs_here(&c, "dependency-unnamed", &reason);
+}
+
+/// A `cargo install --git` of a repository a deny list names. The `cargo`
+/// is a stand-in that writes its word and installs nothing.
+#[test]
+fn a_denied_install_source() {
+    let d = Daemon::start();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let ssh = forced_ssh(&root, &d, "");
+    let tree = checkout(&root, "tree", None);
+    let bin = root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let cargo = bin.join("cargo");
+    script(&cargo, "echo \"installs-$SAY\" >&2");
+    config(
+        &d,
+        "remote-deny-origins",
+        "origin:*git.example.org[:/]team/*\n",
+    );
+    let url = "https://git.example.org/team/tool.git";
+    let cmd = [cargo.to_str().unwrap(), "install", "--git", url, "tool"];
+    let reason = format!("git dependency denied: git+{url}");
+    for (named, env) in [(true, [("SAY", "named")]), (false, [("SAY", "unnamed")])] {
+        let c = Caller {
+            d: &d,
+            ssh: &ssh,
+            cwd: &tree,
+            opts: &[],
+            env: &env,
+            host: true,
+        };
+        if named {
+            let calls = c.node_calls();
+            let out = c.run(&cmd, true);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{err}");
+            assert_eq!(err.lines().collect::<Vec<_>>(), [refusal(&reason).as_str()]);
+            assert_eq!(c.jobs(), "", "a daemon ran it");
+            assert_eq!(c.node_calls(), calls, "the node got a call");
+        } else {
+            let out = c.run(&cmd, false);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                told_before(&err, &reason, "installs-unnamed"),
+                "the reason comes before the command's output: {err}"
+            );
+            assert_eq!(c.job("install")["local_reason"], reason.as_str());
+        }
+    }
+}
+
+/// A root of the job that a list refuses, and a root `.slot.toml` names
+/// that does not exist.
+#[test]
+fn a_root_that_is_refused_or_missing() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (d, ssh) = same_path_node(&root);
+    let tree = checkout(&root, "tree", None);
+    let specs = checkout(&root, "specs", None);
+    config(&d, "remote-deny", &format!("{}\n", specs.display()));
+    let same_path = [("SLOT_REMOTE_SAME_PATH", "1")];
+    let c = Caller {
+        d: &d,
+        ssh: &ssh,
+        cwd: &tree,
+        opts: &["--root", "../specs"],
+        env: &same_path,
+        host: true,
+    };
+    let reason = format!("never sync: {} (root {})", specs.display(), specs.display());
+    refused(&c, "root-named", &reason);
+    runs_here(&c, "root-unnamed", &reason);
+
+    // Without a build node a root that is missing is the job's reason; with
+    // one the job ends (exit 3), named or not.
+    std::fs::write(tree.join(".slot.toml"), "roots = [\"../absent\"]\n").unwrap();
+    let c = Caller {
+        opts: &[],
+        host: false,
+        ..c
+    };
+    let reason = format!(
+        "root {} does not exist (.slot.toml `roots`)",
+        root.join("absent").display()
+    );
+    refused(&c, "missing-named", &reason);
+    runs_here(&c, "missing-unnamed", &reason);
+}
+
+/// A command `.slot.toml` lists as local.
+#[test]
+fn a_command_the_checkout_lists_as_local() {
+    let d = Daemon::start();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let ssh = forced_ssh(&root, &d, "");
+    let tree = checkout(&root, "tree", None);
+    std::fs::write(tree.join(".slot.toml"), "local = [\"sh -c\"]\n").unwrap();
+    let c = Caller {
+        d: &d,
+        ssh: &ssh,
+        cwd: &tree,
+        opts: &[],
+        env: &[],
+        host: true,
+    };
+    refused(
+        &c,
+        "listed-local-named",
+        "local requested (.slot.toml lists `sh -c` as local)",
+    );
+    let err = runs_here(&c, "listed-local-unnamed", "local requested");
+    assert!(
+        err.contains("slot: .slot.toml lists `sh -c` as local: running on this machine"),
+        "{err}"
+    );
+}
+
+/// A job that needs a device goes to this machine's daemon, which places
+/// it: with a node named it is refused; without one it runs where the
+/// device is, here, with no reason of its own.
+#[test]
+fn a_job_that_needs_a_device() {
+    let d = Daemon::start_with(&["--devices".as_ref(), "gpu=1".as_ref()]);
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let ssh = forced_ssh(&root, &d, "");
+    let tree = checkout(&root, "tree", None);
+    let c = Caller {
+        d: &d,
+        ssh: &ssh,
+        cwd: &tree,
+        opts: &["--needs", "gpu"],
+        env: &[],
+        host: true,
+    };
+    refused(
+        &c,
+        "device-named",
+        "needs gpu: this machine's daemon places a job that needs a device, where the device is",
+    );
+    let cmd = says("device-unnamed");
+    let out = c.run(&cmd.each_ref().map(String::as_str), false);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.lines().any(|l| l == "device-unnamed"), "{err}");
+    assert_eq!(
+        said(&err),
+        Vec::<&str>::new(),
+        "no reason, none said: {err}"
+    );
+    let job = c.job("device-unnamed");
+    assert_eq!(job["local_reason"], "", "{job}");
+    assert_eq!(c.node_calls(), "", "it went to the node");
+}
+
+/// `--here` is the caller's own word for this machine: the job runs here,
+/// named node or not, and with one the line names both.
+#[test]
+fn here_keeps_the_job_on_this_machine_also_with_a_node_named() {
+    let d = Daemon::start();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let ssh = forced_ssh(&root, &d, "");
+    let tree = checkout(&root, "tree", None);
+    let reason = "here: needs this host";
+    let c = Caller {
+        d: &d,
+        ssh: &ssh,
+        cwd: &tree,
+        opts: &["--here"],
+        env: &[],
+        host: true,
+    };
+    let err = runs_here(&c, "here-unnamed", reason);
+    assert!(!err.contains("SLOT_NODE"), "{err}");
+
+    // With the flag, and as a wrapper passes it on: the reason in the
+    // environment, the flag and the build node taken out.
+    let wrapped = [("SLOT_LOCAL_REASON", reason)];
+    let as_wrapper = Caller {
+        opts: &[],
+        env: &wrapped,
+        host: false,
+        ..c
+    };
+    for (c, word) in [(&c, "here-named"), (&as_wrapper, "here-wrapped-named")] {
+        let cmd = says(word);
+        let out = c.run(&cmd.each_ref().map(String::as_str), true);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{word}: {err}");
+        let conflict =
+            format!("slot: --here keeps this job on this machine: SLOT_NODE={NODE} is not used");
+        assert!(
+            comes_before(&err, |line| line == conflict, word),
+            "{word}: {err}"
+        );
+        assert_eq!(
+            said(&err).len(),
+            1,
+            "{word}: the reason is said once: {err}"
+        );
+        assert_eq!(c.job(word)["local_reason"], reason, "{word}");
+        assert_eq!(c.node_calls(), "", "{word}: the node got a call");
+    }
+}
+
+/// A wrapper's own reason (`SLOT_LOCAL_REASON`, with no build node in the
+/// environment it passes on), and a call with no build node and no reason.
+#[test]
+fn a_call_without_a_route() {
+    let d = Daemon::start();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let ssh = forced_ssh(&root, &d, "");
+    let tree = checkout(&root, "tree", None);
+    let wrapped = [("SLOT_LOCAL_REASON", "cache rule")];
+    let c = Caller {
+        d: &d,
+        ssh: &ssh,
+        cwd: &tree,
+        opts: &[],
+        env: &wrapped,
+        host: false,
+    };
+    refused(&c, "wrapped-named", "cache rule");
+    runs_here(&c, "wrapped-unnamed", "cache rule");
+
+    let c = Caller { env: &[], ..c };
+    refused(&c, "bare-named", NO_ROUTE);
+    let cmd = says("bare-unnamed");
+    let out = c.run(&cmd.each_ref().map(String::as_str), false);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(err.lines().collect::<Vec<_>>(), ["bare-unnamed"], "{err}");
+    assert_eq!(c.job("bare-unnamed")["local_reason"], "");
+}
+
+/// A node that takes no job: its start fails. Without a node named the job
+/// does not run, or runs here with `SLOT_REMOTE_FALLBACK=local` and says
+/// why; with one it runs nowhere, whatever that variable says.
+#[test]
+fn a_node_that_does_not_start_the_job() {
+    let d = Daemon::start();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let tree = checkout(&root, "tree", None);
+    let ssh = root.join("ssh");
+    script(
+        &ssh,
+        &format!(
+            "shift\necho \"$*\" >> {}\nexit 126",
+            root.join("ssh.log").display()
+        ),
+    );
+    let fallback = [("SLOT_REMOTE_FALLBACK", "local")];
+    for (env, word) in [
+        (&[][..], "down-named"),
+        (&fallback[..], "down-fallback-named"),
+    ] {
+        let c = Caller {
+            d: &d,
+            ssh: &ssh,
+            cwd: &tree,
+            opts: &[],
+            env,
+            host: true,
+        };
+        let cmd = says(word);
+        let out = c.run(&cmd.each_ref().map(String::as_str), true);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{word}: {err}");
+        // rsync says what failed in lines of its own; slot says one.
+        let lines: Vec<&str> = err.lines().filter(|l| l.starts_with("slot: ")).collect();
+        assert_eq!(lines.len(), 1, "{word}: {err}");
+        assert!(
+            lines[0].starts_with("slot: remote build on node did not start ("),
+            "{word}: {err}"
+        );
+        assert!(
+            lines[0].ends_with(&format!(
+                "); the job did not run: SLOT_NODE names {NODE}, so it runs nowhere else \
+                 (SLOT_REMOTE_FALLBACK=local does not apply). Run it again when {NODE} takes \
+                 jobs; without SLOT_NODE slot routes it itself"
+            )),
+            "{word}: {err}"
+        );
+        assert!(!c.jobs().contains(word), "{word}: a daemon ran it");
+    }
+    let c = Caller {
+        d: &d,
+        ssh: &ssh,
+        cwd: &tree,
+        opts: &[],
+        env: &fallback,
+        host: true,
+    };
+    let cmd = says("down-fallback-unnamed");
+    let out = c.run(&cmd.each_ref().map(String::as_str), false);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let job = c.job("down-fallback-unnamed");
+    let reason = job["local_reason"].as_str().unwrap().to_string();
+    assert!(reason.starts_with("sync failed: "), "{job}");
+    assert!(
+        told_before(&err, &reason, "down-fallback-unnamed"),
+        "the reason comes before the command's output: {err}"
+    );
+}
+
+/// A daemon whose cluster file names a node that takes jobs and never
+/// answers.
+fn daemon_with_a_node(root: &Path) -> Daemon {
+    let ssh = root.join("node-ssh");
+    script(&ssh, "exit 255");
+    let cluster = root.join("cluster.toml");
+    std::fs::write(
+        &cluster,
+        format!("[remote.node-a]\nssh = \"{} node-a\"\n", ssh.display()),
+    )
+    .unwrap();
+    Daemon::start_env(&[], &[("SLOT_CLUSTER_FILE", cluster.as_os_str())])
+}
+
+/// The reasons of a daemon that hands jobs to a node, for a job it keeps:
+/// its caller asked for this machine (`SLOT_NO_REMOTE`), its directory is
+/// under the caller's `~/.cache`, or it got slots here before a node took
+/// it. Such a call has no build node in its environment, so with a node
+/// named it has no route.
+#[test]
+fn a_job_the_daemon_keeps_from_its_nodes() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let d = daemon_with_a_node(&root);
+    let ssh = forced_ssh(&root, &d, "");
+    let tree = checkout(&root, "tree", None);
+    // The caller's home, so the cache rule holds for `scratch` alone,
+    // wherever the tests' own directory lies.
+    let home = root.join("home");
+    let scratch = home.join(".cache/scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let at_home = [("HOME", home.to_str().unwrap())];
+    let no_remote = [at_home[0], ("SLOT_NO_REMOTE", "1")];
+    for (cwd, env, word, reason) in [
+        (&tree, &no_remote[..], "asked", "local requested"),
+        (&scratch, &at_home[..], "scratch", "cache rule"),
+        (&tree, &at_home[..], "first", "slots free here first"),
+    ] {
+        let c = Caller {
+            d: &d,
+            ssh: &ssh,
+            cwd,
+            opts: &[],
+            env,
+            host: false,
+        };
+        refused(&c, &format!("{word}-named"), NO_ROUTE);
+        runs_here(&c, &format!("{word}-unnamed"), reason);
+    }
+}
+
+/// A job the daemon handed to a node that did not run it is queued here
+/// again and says so when it starts here.
+#[test]
+fn a_job_a_node_sent_back() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (nd, hd) = (root.join("node"), root.join("hub"));
+    std::fs::create_dir_all(&nd).unwrap();
+    std::fs::create_dir_all(&hd).unwrap();
+    let node = super::node_view::serve(&nd, "off");
+    // The node answers the daemon's poll and nothing else: the sync of a
+    // job handed to it fails.
+    let ssh = root.join("node-ssh");
+    script(
+        &ssh,
+        &format!(
+            "shift\ncase \"$*\" in *\" state\") ;; *) exit 255 ;; esac\n\
+             SSH_ORIGINAL_COMMAND=\"$*\" exec {SLOT} shell --socket {sock} --state-dir {state} --http {http}",
+            sock = nd.join("sock").display(),
+            state = nd.join("state").display(),
+            http = node.http,
+        ),
+    );
+    let cluster = root.join("cluster.toml");
+    std::fs::write(
+        &cluster,
+        format!(
+            "[remote.node-a]\nssh = \"{} node-a\"\nslot_path = \"{SLOT}\"\ndeadline = \"2030-01-01T00:00:00Z\"\n",
+            ssh.display()
+        ),
+    )
+    .unwrap();
+    let hub = super::node_view::serve(&hd, cluster.to_str().unwrap());
+    let ready = || {
+        super::node_view::get(&hub.http, "/api/nodes").is_some_and(|b| {
+            serde_json::from_str::<Vec<serde_json::Value>>(&b).is_ok_and(|rows| {
+                rows.iter()
+                    .any(|r| r["node_id"] == "node-a" && r["state"] == "Ready")
+            })
+        })
+    };
+    assert!(
+        super::node_view::until(ready),
+        "the node did not answer a poll"
+    );
+    let tree = checkout(&root, "tree", None);
+    let word = "sent-back";
+    let cmd = says(word);
+    let out = std::process::Command::new(SLOT)
+        .args(&cmd)
+        // The caller's home: the tree is not under its `.cache`, wherever
+        // the tests' own directory lies, so the daemon may hand the job on.
+        .env("HOME", root.join("home"))
+        .env("SLOT_SOCKET", hd.join("sock"))
+        .env("XDG_CONFIG_HOME", hd.join("config"))
+        .env("SLOT_CLUSTER_FILE", "off")
+        .env("SLOT_REMOTE_SAME_PATH_ROOT", &root)
+        .env("SLOT_SYNC_STALL", "2s")
+        .env("SLOT_SYNC_LIMIT", "30s")
+        .env("SLOT_NODE_WAIT", "0")
+        .env_remove("SLOT_JOB")
+        .env_remove("SLOT_HOST")
+        .env_remove("SLOT_NODE")
+        .env_remove("SLOT_PLACED")
+        .env_remove("SLOT_LOCAL_REASON")
+        .env_remove("SLOT_SPILLED")
+        .env_remove("SLOT_PHASES_FILE")
+        .current_dir(&tree)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(
+        told_before(&err, "sent back by a node", word),
+        "the reason comes before the command's output: {err}"
+    );
+    assert!(
+        err.contains("did not run job") && err.contains("queued here again"),
+        "{err}"
+    );
+}

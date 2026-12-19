@@ -2997,6 +2997,24 @@ impl Server {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
+        // Why the job runs on this machine and on no node, with the reason
+        // of its record as it is now (one it got at its claim or when a
+        // node sent it back included). Not for a job another machine's
+        // client synced here: for its caller this machine is the node.
+        if req.workspace.is_none() {
+            let reason = {
+                let g = self.inner.lock().expect("server lock");
+                g.active
+                    .get(&id)
+                    .map(|l| l.job.local_reason.clone())
+                    .unwrap_or_default()
+            };
+            if !reason.is_empty() {
+                let _ = tx.send(Frame::Info {
+                    msg: spill::runs_here(id, &reason),
+                });
+            }
+        }
         // Sent as the job starts, ahead of anything the command prints. An
         // `info` frame, so a client of any version prints it.
         for w in &warnings {

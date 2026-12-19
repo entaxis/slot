@@ -287,7 +287,12 @@ already set, through a wrapper or without one. A list file that cannot be read, 
 configuration that does not parse, keeps every job on this machine.
 
 Nothing failed, so the job runs here without `SLOT_REMOTE_FALLBACK`, and it runs here whatever
-else the caller's environment holds. One call ends with exit 3 instead, and its line has no
+else the caller's environment holds, with one exception: a job whose caller named its node
+with a `SLOT_NODE` of its own does not run at all, exit 2
+([A job whose caller named its node](#a-job-whose-caller-named-its-node)). When the job
+starts here the daemon says so once more, with the job's id
+(`slot: job 4812 runs on this machine: never sync: /srv/work/customer-a`). One call ends with
+exit 3 instead, and its line has no
 `; running on this machine`: the client that this machine's daemon started itself for a job it
 handed to a node ([Hand queued jobs to a node](#hand-queued-jobs-to-a-node)). The daemon gives
 that client `SLOT_SPILLED` and `SLOT_PHASES_FILE`, and it queues the job here again when the
@@ -458,6 +463,10 @@ job then waits for slots in the local pool like any other. From 0.8.0 to 0.38.0 
 default; before 0.8.0 the command ran directly, outside the pool. If the connection drops while
 the job runs, `slot` prints `slot: connection to daemon lost` and exits with 3; the daemon
 cancels the job.
+
+`SLOT_REMOTE_FALLBACK=local` does not apply to a job whose caller named its node with a
+`SLOT_NODE` of its own: that job runs on its node or nowhere, and a start that fails ends it
+with exit 3 ([A job whose caller named its node](#a-job-whose-caller-named-its-node)).
 
 A slow link gets the same treatment. A sync whose rsync, with the processes it started (its
 ssh, its receiver), reads and writes no byte for `SLOT_SYNC_STALL` (default 60 s), or that runs
@@ -1320,7 +1329,8 @@ local = ["cargo test -p integration", "go test ./e2e/..."]
 A command whose first words are one of the entries runs on this machine's daemon, through the
 local pool, and slot prints `slot: .slot.toml lists `cargo test -p integration` as local: running
 on this machine`. For a one-off, `slot --local <command>` runs the command here without the
-daemon.
+daemon. With a node the caller named (`SLOT_NODE` of its own) a listed command is refused, not
+run here ([A job whose caller named its node](#a-job-whose-caller-named-its-node)).
 
 ## Jobs that need a device
 
@@ -1364,6 +1374,9 @@ in `/dev/dri` (`renderD*`) when it starts. A node advertises its devices in its 
 - A job that needs a device neither this host nor a node has (nor a node that has not answered
   yet) is refused before it queues, with exit 2: `slot: the job needs gpu: this host has no gpu
   (slot serve --devices: none) and no build node that takes jobs has it; not queued`.
+- With a node the caller named (`SLOT_NODE` of its own) the job is refused, exit 2: the daemon
+  places it by the device, which may be on another host than the one the caller named
+  ([A job whose caller named its node](#a-job-whose-caller-named-its-node)).
 
 Use `--needs` for a device, and `--here` only for a step that needs this host's credentials.
 
@@ -1484,7 +1497,9 @@ so it has none. A node with a hold file beside the cluster file (`node-hold`, or
   that one has room.
 - A job pinned to a node stays there. A caller pins a node with `SLOT_HOST` (no route at all)
   or with a `SLOT_NODE` of its own: `slot nodes route` then prints that node without the
-  placement mark. A pinned job does not spill, even when its node is full and its repository
+  placement mark. A job whose caller named its node with `SLOT_NODE` also never runs on this
+  machine instead ([A job whose caller named its node](#a-job-whose-caller-named-its-node)).
+  A pinned job does not spill, even when its node is full and its repository
   may go elsewhere: the caller named the node, for a reason the daemon cannot see (a warm cache,
   a file only that node has, a test of the node itself). `slot status` says so on the job:
   `waiting: pinned to build-2 while build-1 has room: its caller named the node (SLOT_HOST or
@@ -1547,6 +1562,74 @@ When a poll shows a node's job ended for the first time, the daemon appends it t
 with `node` set to the node's name and the id the node gave it. `slot usage` and
 `GET /api/usage` read both files; `slot usage --by node` and the **node** grouping of the web
 view's usage table show each node's share, `local` for this host's own jobs.
+
+### A job whose caller named its node
+
+A caller names the node of a job with a `SLOT_NODE` of its own (`SLOT_NODE=build-2 slot task
+gate`, through a wrapper that reads the route). Such a job runs on that node or nowhere: slot
+moves it to no other node, and it never runs it on this machine instead.
+
+A job that does not go to a node ends before it starts, with exit 2 and one line. The line
+names the node, the reason as slot has it, and the two ways on:
+
+```text
+slot: SLOT_NODE names build-2, and this job does not go to a node: never sync: no allowed remote (/srv/work/notes); the job did not run. It goes to build-2 once that no longer holds; without SLOT_NODE slot routes it itself
+```
+
+Nothing ran, and no daemon was asked. The reasons are the ones that keep a job of any caller
+on this machine:
+
+- `never sync: <prefix>` and `never sync: home directory`: the tree is on the never-sync list
+  ([Trees that never leave this machine](#trees-that-never-leave-this-machine)).
+- `never sync: no allowed remote (<tree>)` and `never sync: origin <url> (<tree>)`: the allow
+  list does not let the tree leave ([Only trees with an allowed
+  remote](#only-trees-with-an-allowed-remote)).
+- `git dependency denied: <source>`: a deny list names a git dependency of a lock file, or the
+  repository of a `cargo install --git`.
+- `never sync: <path> (root <path>)`: a list refuses a root of the job
+  ([Workspace roots](#workspace-roots)).
+- ``root <path> does not exist (.slot.toml `roots`)``: a root `.slot.toml` names is not there,
+  in a call without `SLOT_HOST`. With `SLOT_HOST` such a job ends as a remote start that failed.
+- ``local requested (.slot.toml lists `<entry>` as local)``: the checkout lists the command as
+  local ([Tests that need local services](#tests-that-need-local-services)).
+- `needs gpu: this machine's daemon places a job that needs a device, where the device is`:
+  with `--needs` the daemon picks the host by the device, not the caller
+  ([Jobs that need a device](#jobs-that-need-a-device)).
+- The text of `SLOT_LOCAL_REASON`: a wrapper kept the job from its route, for a rule of its own
+  (`cache rule`).
+- ``SLOT_HOST is not set, so no route to a node was read (`eval "$(slot nodes route)"` reads
+  it)``: the call names a node and read no route. `SLOT_NODE` alone sends a job nowhere:
+  `SLOT_HOST`, `SLOT_SSH` and `SLOT_REMOTE` of the route do.
+
+A start that fails on the named node ends the job as well. `SLOT_REMOTE_FALLBACK=local` does
+not send it to this machine's daemon, and the exit is 3, as for every remote start that failed:
+
+```text
+slot: remote build on build-2.example did not start (rsync exited with exit status: 255); the job did not run: SLOT_NODE names build-2, so it runs nowhere else (SLOT_REMOTE_FALLBACK=local does not apply). Run it again when build-2 takes jobs; without SLOT_NODE slot routes it itself
+```
+
+`--here` is the caller's own word for this machine and wins over the name. The job runs in
+this machine's pool and says so before it is queued:
+
+```text
+slot: --here keeps this job on this machine: SLOT_NODE=build-2 is not used
+```
+
+`slot --local` runs the command here without the daemon, as it does without `SLOT_NODE`, and so
+does a command slot runs here as no job (`cargo clean`).
+
+A node counts as named when `SLOT_NODE` is set and is not the node of `SLOT_PLACED`. A node
+`slot nodes route` chose by itself carries its name in `SLOT_PLACED`: its job keeps slot's
+routing, and when it stays on this machine it says why
+([Hand queued jobs to a node](#hand-queued-jobs-to-a-node)). `SLOT_HOST` without `SLOT_NODE`
+names a host and no node of the registry; its job keeps slot's routing too. The rule does not
+reach a client the daemon starts itself (for a job it hands to a node, for a warm-up), a job
+in a gate's sandbox or a job nested in another.
+
+Up to 0.65.1 a client read `SLOT_NODE` for nothing. A job that could not leave, or whose
+wrapper kept it from the route, ran on this machine's daemon with the reason in its record
+and no line in its output, so a release build its caller had sent to a node compiled on the
+workstation.
 
 ## Hand queued jobs to a node
 
@@ -1625,7 +1708,27 @@ failed and that ran the job on this machine's daemon instead (`SLOT_REMOTE_FALLB
 `SLOT_LOCAL_REASON=<text>`; a job with a reason is not handed to a node.
 `slot --here <command>` keeps a job that needs this host's credentials while it runs (a clone, a
 fetch, a push) in this host's pool, whatever `SLOT_HOST` says, with the reason `here: needs this
-host`; unlike `--local` it still waits for slots in the daemon's queue.
+host`; unlike `--local` it still waits for slots in the daemon's queue. It also wins over a
+node the caller named ([A job whose caller named its node](#a-job-whose-caller-named-its-node)).
+
+A job that starts on this machine with a reason is told the reason, in one line ahead of
+anything its command prints:
+
+```text
+slot: job 4812 runs on this machine: slots free here first
+```
+
+The reason is the `local_reason` of the job's record as it is at the start. One the client
+named comes on any daemon: `never sync: …`, `git dependency denied: …`, `sync failed: …`,
+`here: needs this host`, `local requested` for a command `.slot.toml` lists as local, a
+wrapper's `SLOT_LOCAL_REASON`. The daemon's own come while a node takes jobs:
+`slots free here first`, `sent back by a node`, `cache rule`, `local requested` for
+`SLOT_NO_REMOTE=1`, `nested job`, `gated job`, `needs gpu`. The daemon sends the line, so it
+comes with a daemon of this version; a client prints it whatever its own version. `remote job`
+has no line: that job came from another machine's client, and for its caller this machine is
+the node. A job that runs here for no reason (no node takes jobs, nothing kept it) has none
+either. Up to 0.65.1 the reason was in the record and in `slot status` only, and a job that ran
+here although a node was to take it showed no sign of it in its output.
 
 ## Security
 

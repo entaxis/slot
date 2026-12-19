@@ -474,6 +474,47 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
         local_fields(&mut req, &cwd);
         return crate::gate::submit(&dir, &req);
     }
+    // The node the caller named with a `SLOT_NODE` of its own
+    // (`named_node`). The client a daemon started for a node of its choice,
+    // a handed job's or a warm-up's, has none.
+    let pinned = if s.handed || s.warm {
+        None
+    } else {
+        crate::named_node::of_env()
+    };
+    let mut listed = None;
+    let host = if never.is_some() {
+        None
+    } else {
+        remote_host(&mut req, s, || {
+            listed = listed_local(top.as_deref(), argv);
+            listed.is_some()
+        })
+    };
+    // A job that does not go to the node its caller named runs nowhere:
+    // one line with the reason, before a daemon is asked. `--here` is the
+    // caller's own word for this machine and wins, said in one line.
+    if host.is_none()
+        && let Some(node) = &pinned
+    {
+        let wrapper = std::env::var(crate::server::spill::LOCAL_REASON_ENV).unwrap_or_default();
+        let kept = crate::named_node::Kept {
+            here: s.here,
+            reason: &req.local_reason,
+            wrapper: &wrapper,
+            listed: listed.as_deref(),
+            needs: &req.needs,
+        };
+        match crate::named_node::verdict(&kept) {
+            crate::named_node::Verdict::Here => {
+                eprintln!("slot: {}", crate::named_node::here_wins(node));
+            }
+            crate::named_node::Verdict::Refused(why) => {
+                eprintln!("slot: {}", crate::named_node::refusal(node, &why));
+                return crate::named_node::REFUSED_EXIT;
+            }
+        }
+    }
     if let (Some(reason), Some(host), false) = (&never, &s.host, s.here) {
         // Only the daemon that handed the job to the node queues it here
         // again. With `SPILLED_ENV` from a caller's environment alone, the
@@ -484,11 +525,12 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
         }
         eprintln!("slot: {reason}: the tree is not synced to {host}; running on this machine");
     }
-    let host = if never.is_some() {
-        None
-    } else {
-        remote_host(&mut req, s, || listed_local(top.as_deref(), argv))
-    };
+    if let Some(entry) = &listed {
+        eprintln!(
+            "slot: {} lists `{entry}` as local: running on this machine",
+            repo_config::FILE
+        );
+    }
     if host.is_none() && !replaced.is_empty() {
         let why = if req.local_reason.is_empty() {
             format!("it needs {}", req.needs.join(", "))
@@ -762,6 +804,13 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
         drop(tree_jobs);
         drop(landing);
         drop(track);
+        // A job whose caller named its node runs on that node or nowhere:
+        // not on this machine's daemon, whatever `SLOT_REMOTE_FALLBACK`
+        // says. The exit is the one of a remote start that failed.
+        if let Some(node) = &pinned {
+            eprintln!("slot: {}", crate::named_node::not_started(host, &why, node));
+            return crate::server::spill::INFRA_EXIT;
+        }
         // A job the daemon handed to a node goes back to the daemon's queue.
         if std::env::var_os(crate::server::spill::SPILLED_ENV).is_some_and(|v| !v.is_empty()) {
             eprintln!("slot: remote build on {host} did not start ({why})");
@@ -1359,22 +1408,16 @@ fn amend(host: &str, s: &Settings, a: crate::proto::Amend) {
     closer();
 }
 
-/// Whether the repository's `.slot.toml` lists `argv` under `local`, so it
-/// runs on this machine's daemon although `SLOT_HOST` is set. Says so on
-/// stderr; a `.slot.toml` that does not parse is reported and ignored.
-fn listed_local(top: Option<&Path>, argv: &[String]) -> bool {
-    let Some(top) = top else { return false };
-    match RepoConfig::load(top) {
-        Ok(c) => c.local_match(argv).is_some_and(|p| {
-            eprintln!(
-                "slot: {} lists `{p}` as local: running on this machine",
-                repo_config::FILE
-            );
-            true
-        }),
+/// The entry of the repository's `.slot.toml` that lists `argv` under
+/// `local`, so it runs on this machine's daemon although `SLOT_HOST` is
+/// set; the caller says so, or refuses the job for it (`named_node`). A
+/// `.slot.toml` that does not parse is reported and ignored.
+fn listed_local(top: Option<&Path>, argv: &[String]) -> Option<String> {
+    match RepoConfig::load(top?) {
+        Ok(c) => c.local_match(argv).map(str::to_string),
         Err(e) => {
             eprintln!("slot: {e}; ignored");
-            false
+            None
         }
     }
 }

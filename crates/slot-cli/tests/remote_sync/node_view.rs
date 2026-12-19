@@ -75,7 +75,7 @@ fn serve_with(dir: &Path, cluster: &str, args: &[&str], bin: Option<&Path>) -> W
 
 /// The body of `GET path`, read to its end; none for an answer that is not
 /// 200.
-fn get(addr: &str, path: &str) -> Option<String> {
+pub(super) fn get(addr: &str, path: &str) -> Option<String> {
     let mut s = TcpStream::connect(addr).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(20))).ok()?;
     write!(s, "GET {path} HTTP/1.0\r\nHost: {addr}\r\n\r\n").ok()?;

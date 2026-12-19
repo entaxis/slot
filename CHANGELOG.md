@@ -30,6 +30,35 @@
   in <lock file>: cargo fetch --locked in <dir> failed: …`; with `SLOT_REMOTE_FALLBACK=local`, or
   when the daemon had handed it to a node, it then ran on this machine, where cargo failed on
   the same lock file.
+- Fixed: a job whose caller named its node (`SLOT_NODE` of its own, not the node of
+  `SLOT_PLACED`) ran on this machine when it did not go to a node, with no line in its output. A
+  client read `SLOT_NODE` for nothing: a job in a tree that may not leave (a never-sync rule, no
+  allowed remote, a denied git dependency, a refused root), a command `.slot.toml` lists as
+  local, a job with `--needs`, and a job whose wrapper kept it from the route (no `SLOT_HOST` in
+  the client's environment) all went to this machine's daemon, and so did a job whose start on
+  the node failed under `SLOT_REMOTE_FALLBACK=local`. A release build its caller had sent to a
+  node compiled on the workstation that way. Such a job now runs on its node or nowhere. When it
+  does not go to a node it ends before a daemon is asked, with exit 2 and one line that names
+  the node, the reason and the two ways on:
+
+  ```text
+  slot: SLOT_NODE names build-2, and this job does not go to a node: never sync: no allowed remote (/srv/work/notes); the job did not run. It goes to build-2 once that no longer holds; without SLOT_NODE slot routes it itself
+  ```
+
+  A start that fails on the named node ends the job with exit 3 and `slot: remote build on <host>
+  did not start (…); the job did not run: SLOT_NODE names <node>, so it runs nowhere else
+  (SLOT_REMOTE_FALLBACK=local does not apply). …`. `--here` is the caller's own word for this
+  machine and still wins: the job runs here and prints `slot: --here keeps this job on this
+  machine: SLOT_NODE=<node> is not used`. `slot --local` is unchanged. A job without a node named
+  (none, or the node `slot nodes route` placed it on) keeps its routing. See "A job whose caller
+  named its node" in the remote builds page.
+- Added: a job that starts on this machine with a `local_reason` is told the reason, in one line
+  ahead of anything its command prints: `slot: job 4812 runs on this machine: slots free here
+  first`. It is the reason of the job's record (`never sync: …`, `sync failed: …`, `here: needs
+  this host`, a wrapper's `SLOT_LOCAL_REASON`, and with a node that takes jobs `slots free here
+  first`, `sent back by a node`, `cache rule`, `local requested`, `nested job`, `gated job`,
+  `needs gpu`); `remote job` has no line. Until now the reason was in the record and in `slot
+  status` only. The daemon sends the line, so it comes once the daemon runs this version.
 
 ## 0.65.1 — 2026-12-18
 

@@ -77,6 +77,9 @@ impl Daemon {
             .env("SLOT_SOCKET", self.socket())
             .env_remove("SLOT_JOB")
             .env_remove("SLOT_HOST")
+            // A node the caller of the tests named is not a test's.
+            .env_remove("SLOT_NODE")
+            .env_remove("SLOT_PLACED")
             .current_dir(self.dir.path())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());

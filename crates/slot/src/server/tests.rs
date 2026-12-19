@@ -8197,3 +8197,155 @@ fn in_a_tree_view_a_second_tree_is_served_a_crate_over_8_mib() {
     assert!(job.hits >= 1, "{}", s.all);
     assert_eq!((job.misses, job.errors), (0, 0), "{}", s.all);
 }
+
+/// What `c` gets, in order: `info <msg>`, `start`, `out <text>`, `err
+/// <text>` and `exit <code>`.
+fn frames_in_order(c: UnixStream) -> Vec<String> {
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut seen = Vec::new();
+    for line in BufReader::new(c).lines() {
+        let Ok(line) = line else { break };
+        match serde_json::from_str::<Frame>(&line).unwrap() {
+            Frame::Info { msg } => seen.push(format!("info {msg}")),
+            Frame::Start { .. } => seen.push("start".into()),
+            Frame::Out { b } => seen.push(format!("out {}", b.trim_end())),
+            Frame::Err { b } => seen.push(format!("err {}", b.trim_end())),
+            Frame::Exit { code } => {
+                seen.push(format!("exit {code}"));
+                break;
+            }
+            _ => {}
+        }
+    }
+    seen
+}
+
+/// A job a daemon keeps on this machine for a reason is told the reason in
+/// one line before its command starts: the reason its client named
+/// (`local_reason` of the request, `SLOT_LOCAL_REASON` of a wrapper), and
+/// each one of a daemon whose cluster file names a node that takes jobs.
+/// The line is the record's `local_reason`. A job a client on another
+/// machine synced here gets none: for its caller this machine is the node.
+#[test]
+fn a_job_that_stays_here_for_a_reason_is_told_before_its_command_starts() {
+    let f = start_cfg(2, |c| {
+        let file = c.state_dir.with_file_name("cluster.toml");
+        std::fs::write(&file, "[remote.node-a]\nssh = \"false node-a\"\n").unwrap();
+        c.cluster_file = Some(file);
+        c.devices = crate::devices::parse("gpu").unwrap();
+    });
+    let home = f.root.join("home");
+    let scratch = home.join(".cache/scratch");
+    let tree = f.root.join("tree");
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::create_dir_all(f.root.join("ws/w1")).unwrap();
+    let job = |cwd: &Path, env: &[&str]| {
+        let mut r = sh(cwd, "echo ran");
+        r.env = vec![
+            format!("PATH={}", std::env::var("PATH").unwrap()),
+            format!("HOME={}", home.display()),
+        ];
+        r.env.extend(env.iter().map(|e| (*e).to_string()));
+        r
+    };
+    let named = |reason: &str| Request {
+        local_reason: reason.into(),
+        ..job(&tree, &[])
+    };
+    let cases = [
+        (
+            named("never sync: /srv/work/customer-a"),
+            "never sync: /srv/work/customer-a",
+        ),
+        (
+            named("sync failed: rsync exited 12"),
+            "sync failed: rsync exited 12",
+        ),
+        (named(spill::HERE), "here: needs this host"),
+        (
+            job(&tree, &["SLOT_LOCAL_REASON=a rule of the host"]),
+            "a rule of the host",
+        ),
+        (job(&tree, &["SLOT_NO_REMOTE=1"]), "local requested"),
+        (job(&scratch, &[]), "cache rule"),
+        (job(&tree, &["SLOT_JOB=7"]), "nested job"),
+        (job(&tree, &["SLOT_SPILLED=1"]), "sent back by a node"),
+        (
+            Request {
+                hold_for: Some(vec!["echo".into(), "held".into()]),
+                ..job(&tree, &[])
+            },
+            "gated job",
+        ),
+        (
+            Request {
+                needs: vec!["gpu".into()],
+                ..job(&tree, &[])
+            },
+            "needs gpu",
+        ),
+        (job(&tree, &[]), "slots free here first"),
+    ];
+    for (req, reason) in cases {
+        let seen = frames_in_order(send(&f.socket, req));
+        let line = seen.iter().position(|s| {
+            s.starts_with("info slot: job ")
+                && s.ends_with(&format!(" runs on this machine: {reason}"))
+        });
+        let start = seen.iter().position(|s| s == "start");
+        let ran = seen.iter().position(|s| s == "out ran");
+        assert!(
+            matches!(
+                (line, start, ran),
+                (Some(line), Some(start), Some(ran)) if line < start && line < ran
+            ),
+            "{reason}: {seen:?}"
+        );
+        assert_eq!(
+            seen.iter()
+                .filter(|s| s.contains(" runs on this machine: "))
+                .count(),
+            1,
+            "{reason}: said once: {seen:?}"
+        );
+        assert_eq!(seen.last().map(String::as_str), Some("exit 0"), "{seen:?}");
+        assert_eq!(last_logged(&f).local_reason, reason);
+    }
+    let remote = Request {
+        argv: vec!["sh".into(), "-c".into(), "echo ran".into()],
+        workspace: Some(Workspace {
+            id: "w1".into(),
+            rel_cwd: ".".into(),
+            client_root: "/c".into(),
+            ..Workspace::default()
+        }),
+        ..Request::default()
+    };
+    let seen = frames_in_order(send(&f.socket, remote));
+    assert!(seen.contains(&"out ran".to_string()), "{seen:?}");
+    assert!(
+        !seen.iter().any(|s| s.contains(" runs on this machine")),
+        "{seen:?}"
+    );
+    assert_eq!(last_logged(&f).local_reason, "remote job");
+}
+
+/// A daemon without a node that takes jobs gives a job no reason of its
+/// own, and a job without a reason is told nothing.
+#[test]
+fn a_job_without_a_reason_is_told_nothing_about_this_machine() {
+    let f = start(1);
+    let req = Request {
+        env: vec![format!("PATH={}", std::env::var("PATH").unwrap())],
+        ..sh(&f.root, "echo ran")
+    };
+    let seen = frames_in_order(send(&f.socket, req));
+    assert!(seen.contains(&"out ran".to_string()), "{seen:?}");
+    assert!(
+        !seen.iter().any(|s| s.contains(" runs on this machine")),
+        "{seen:?}"
+    );
+    assert_eq!(seen.last().map(String::as_str), Some("exit 0"), "{seen:?}");
+    assert_eq!(last_logged(&f).local_reason, "");
+}

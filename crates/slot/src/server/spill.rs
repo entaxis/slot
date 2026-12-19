@@ -120,6 +120,15 @@ pub const SENT_BACK: &str = "sent back by a node";
 /// one took it.
 pub const HERE_FIRST: &str = "slots free here first";
 
+/// What job `id` is told when it starts on this machine with the
+/// `local_reason` `reason`: one line ahead of anything its command prints,
+/// as a job a node takes is told its node. Up to 0.65.1 the reason was in
+/// the job's record and `slot status` alone, and the caller of a job that
+/// was to run on a node saw no sign that it ran here.
+pub fn runs_here(id: i64, reason: &str) -> String {
+    format!("slot: job {id} runs on this machine: {reason}")
+}
+
 /// The longest reason kept from a request.
 const REASON_MAX: usize = 200;
 

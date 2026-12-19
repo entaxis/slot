@@ -364,9 +364,10 @@ fn denied_checkout(root: &Path, d: &Daemon) -> (PathBuf, String) {
 /// A caller's environment may carry `SLOT_SPILLED` beside `SLOT_HOST` (a
 /// wrapper that wants no run here after a failed start). No daemon waits
 /// for that client's exit 3, so a denied git dependency still keeps the job
-/// in this machine's pool: one line names the reason, nothing reaches the
-/// node, and the job's record carries the reason, also on a daemon that
-/// hands jobs to a node.
+/// in this machine's pool: the client names the reason in one line, the
+/// daemon in the line of the job's start here, nothing reaches the node,
+/// and the job's record carries the reason, also on a daemon that hands
+/// jobs to a node.
 #[test]
 fn a_denied_git_dependency_runs_here_when_the_callers_environment_says_spilled() {
     let t0 = Instant::now();
@@ -384,11 +385,15 @@ fn a_denied_git_dependency_runs_here_when_the_callers_environment_says_spilled()
         .lines()
         .filter(|l| l.contains("git dependency denied"))
         .collect();
+    assert_eq!(said.len(), 2, "{err}");
     assert_eq!(
-        said,
-        [format!(
-            "slot: {reason}: the tree is not synced to node; running on this machine"
-        )],
+        said[0],
+        format!("slot: {reason}: the tree is not synced to node; running on this machine"),
+        "{err}"
+    );
+    assert!(
+        said[1].starts_with("slot: job ")
+            && said[1].ends_with(&format!(" runs on this machine: {reason}")),
         "{err}"
     );
     assert_eq!(
