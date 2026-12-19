@@ -710,9 +710,11 @@ the new file. In every other case (a root that is not the job's tree, a job whos
 cargo command, a `--locked` or `--frozen` cargo command) it runs `--locked` and writes no file
 of the checkout; a lock file cargo then reports as out of date (`git_deps::says_out_of_date`,
 cargo's own message for `--locked`) ends the job with exit 2 and one line that names the file
-and the command that brings it up to date (`git_deps::StaleLock`), whatever
-`SLOT_REMOTE_FALLBACK` says, and a job the daemon handed to a node is not queued on the
-workstation again: the exit is not the one of a failed remote start. Up to 0.65.1 the fetch ran
+and the command that brings it up to date, `slot cargo fetch` in its directory
+(`git_deps::StaleLock`), whatever `SLOT_REMOTE_FALLBACK` says. The client of a job the daemon
+handed to a node prints the line and ends with the exit of a failed remote start (3), so the
+daemon queues the job on the workstation again: its caller named no node, the lock file is as it
+was, and there the job runs as it would without a node. Up to 0.65.1 the fetch ran
 unlocked for every job without `--locked`, in a root too: it left another checkout with
 uncommitted changes, and a wrapper's own `cargo metadata --locked` check passed on a lock file
 the client had rewritten first (decided 2026-12-19). That fetch uses git

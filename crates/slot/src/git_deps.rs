@@ -25,7 +25,9 @@
 //! that is out of date there ends the job before a tree is sent, and the
 //! job runs neither on a node nor here (`StaleLock`): a wrapper's own
 //! `--locked` check must see the lock file as it is, and a root is another
-//! checkout's to change.
+//! checkout's to change. Only a job this machine's daemon handed to a node
+//! still runs: its client ends as a remote start that failed, and the
+//! daemon queues the job here again, where it runs as without a node.
 //! Only that entry of each source counts: another entry of the same name
 //! (a fork that holds the same commit) never does. A source that is still
 //! not here keeps the job from leaving, named in its reason. The client
@@ -146,10 +148,14 @@ pub fn says_out_of_date(err: &str) -> bool {
         .any(|l| l.contains("the lock file") && l.contains("--locked was passed to prevent this"))
 }
 
-/// The exit code of a job that does not run because a lock file is out of
-/// date ([`StaleLock`]). Not [`crate::server::spill::INFRA_EXIT`]: nothing
-/// failed that another machine or a second try would mend, and a daemon
-/// that handed the job to a node must not queue it here again.
+/// The exit code of a caller's job that does not run because a lock file is
+/// out of date ([`StaleLock`]). Not [`crate::server::spill::INFRA_EXIT`]:
+/// nothing failed that another machine or a second try would mend. The
+/// client of a job this machine's daemon handed to a node is the one that
+/// ends with [`crate::server::spill::INFRA_EXIT`] instead
+/// ([`crate::client::run`]): the daemon then queues the job here again. Its
+/// caller named no node, no file was written, and without a node the same
+/// job would have run here.
 pub const STALE_LOCK_EXIT: i32 = 2;
 
 /// Lock files of one checkout that are out of date against their manifests

@@ -886,10 +886,9 @@ later for `slot shell` to admit the probe (`slot __cargo-git`) and the copy.
 
 A lock file the fetch may not update (a root's, a wrapper's job, a `--locked` job) and that is
 out of date against its manifest ends the job. The file stays as it is, no tree is sent, and the
-job runs nowhere: not on the server, not on this machine's daemon with
-`SLOT_REMOTE_FALLBACK=local`, and a job this machine's daemon handed to a node is not queued here
-again. `slot` exits with 2 and one line that names the file, why it is not updated, and the
-command that brings it up to date:
+job runs nowhere: not on the server, and not on this machine's daemon with
+`SLOT_REMOTE_FALLBACK=local`. `slot` exits with 2 and one line that names the file, why it is not
+updated, and the command that brings it up to date:
 
 ```text
 slot: /srv/u/specs/tools/Cargo.lock is out of date against its manifest and is not updated for this job (a root of the job is only read): `slot cargo fetch` in /srv/u/specs/tools, run by the owner of that checkout, brings it up to date; the job did not run
@@ -905,6 +904,17 @@ in front runs directly, also where the [PATH shim](agent-integration.md) is inst
 account's git settings: it fails for a source only the checkout's credential helper reaches. So
 does a `slot cargo fetch` that stays on this machine (`--here`, a tree that never leaves), which
 is cargo's own fetch.
+
+One job still runs: a job whose caller named no node and that this machine's daemon
+[handed to a node](#hand-queued-jobs-to-a-node). Its start on the node prints the same line,
+ending with the node the tree did not go to, and the daemon queues the job here again, where it
+runs as it would without a node:
+
+```text
+slot: /srv/work/app/Cargo.lock is out of date against its manifest and is not updated for this job (its command is no cargo command): `slot cargo fetch` in /srv/work/app, run by the owner of that checkout, brings it up to date; the tree is not synced to build-2
+slot: node build-2 did not run job 4812 (exit 3); queued here again
+slot: job 4812 runs on this machine: sent back by a node
+```
 
 Up to 0.65.1 the fetch updated every such file itself. A root, which is another checkout, was
 left with uncommitted changes, and a `task` whose recipe checks the lock file

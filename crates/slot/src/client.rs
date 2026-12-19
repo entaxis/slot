@@ -786,14 +786,21 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
                 track.ended_with(code, job_used());
                 return code;
             }
-            // A lock file the fetch here may not update is out of date: the
-            // job runs nowhere. Not on this machine's daemon, whatever
-            // `SLOT_REMOTE_FALLBACK` says, and with an exit on which a daemon
-            // that handed the job to a node does not queue it here again.
+            // A lock file the fetch here may not update is out of date: a
+            // caller's job runs nowhere. Not on this machine's daemon,
+            // whatever `SLOT_REMOTE_FALLBACK` says. The client of a job this
+            // machine's daemon handed to a node says the same line and ends
+            // as a remote start that failed, so that daemon queues the job
+            // here again: its caller named no node, the lock file is as it
+            // was, and here the job runs as it would without a node.
             Err(e) if e.is::<crate::git_deps::StaleLock>() => {
                 drop(tree_jobs);
                 drop(landing);
                 drop(track);
+                if s.handed {
+                    eprintln!("slot: {e}; the tree is not synced to {host}");
+                    return crate::server::spill::INFRA_EXIT;
+                }
                 eprintln!("slot: {e}; the job did not run");
                 return crate::git_deps::STALE_LOCK_EXIT;
             }

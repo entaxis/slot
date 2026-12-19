@@ -5,13 +5,15 @@
 //! in the module above). In a root the job reads, for a wrapper's job and
 //! for a `--locked` job the file stays as it is and the job runs nowhere,
 //! with one line that names the file and the command that brings it up to
-//! date.
+//! date. A job this machine's daemon handed to a node, whose caller named
+//! no node, goes back to that daemon's queue and runs here.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use super::super::{
-    Daemon, FALLBACK, SAME_PATH, forced_ssh_with, git, remote_call_env, tiny_crate,
+    Daemon, FALLBACK, SAME_PATH, SLOT, forced_ssh_with, git, node_view, remote_call_env, script,
+    tiny_crate,
 };
 use super::{app, app_with_an_old_lock, forge, here_env, node};
 
@@ -48,14 +50,11 @@ fn changed(dir: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// `out` is a job that did not run for the out-of-date lock file `lock`:
-/// exit 2, no output, and one line that names the file, says it is out of
-/// date against its manifest and names the command that brings it up to
-/// date in its directory. No line says a lock file was updated.
-pub(super) fn refused_for(out: &Output, lock: &Path) {
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(2), "{err}");
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{err}");
+/// The one line of `err` about the out-of-date lock file `lock`: it names
+/// the file, says it is out of date against its manifest and names the
+/// command that brings it up to date in its directory. No line says a lock
+/// file was updated or a tree synced.
+fn stale_line<'a>(err: &'a str, lock: &Path) -> &'a str {
     let named: Vec<&str> = err.lines().filter(|l| l.contains("Cargo.lock")).collect();
     assert_eq!(named.len(), 1, "one line names the lock file: {err}");
     let line = named[0];
@@ -73,9 +72,37 @@ pub(super) fn refused_for(out: &Output, lock: &Path) {
         )),
         "{err}"
     );
-    assert!(line.ends_with("the job did not run"), "{err}");
     assert!(!err.contains("cargo fetch updated"), "{err}");
     assert!(!err.contains("slot: synced to"), "{err}");
+    line
+}
+
+/// `out` is a job that did not run for the out-of-date lock file `lock`:
+/// exit 2, no output, and the one line of [`stale_line`], which ends by
+/// saying so.
+pub(super) fn refused_for(out: &Output, lock: &Path) {
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{err}");
+    let line = stale_line(&err, lock);
+    assert!(line.ends_with("the job did not run"), "{err}");
+}
+
+/// `out` is the client of a job a daemon handed to the node `host`, ended
+/// on the out-of-date lock file `lock`: the one line of [`stale_line`],
+/// which ends with the node the tree did not go to, and the exit of a
+/// remote start that failed (3), on which that daemon queues the job on
+/// its own machine again. The line does not say that the job did not run.
+fn sent_back_for(out: &Output, lock: &Path, host: &str) {
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{err}");
+    let line = stale_line(&err, lock);
+    assert!(
+        line.ends_with(&format!("; the tree is not synced to {host}")),
+        "{err}"
+    );
+    assert!(!err.contains("the job did not run"), "{err}");
 }
 
 /// What ssh was asked to run; empty when nothing was sent to the node.
@@ -211,9 +238,12 @@ fn an_out_of_date_lock_file_of_a_root_stays_as_it_is_and_the_job_does_not_run() 
 /// own `--locked` check is not answered for it by a lock file the client
 /// rewrote first. Neither a lock file that lacks a git dependency of its
 /// manifest nor one that names its git sources and is behind its manifest
-/// is written. The job runs nowhere: not on this machine's daemon with
-/// `SLOT_REMOTE_FALLBACK=local`, and the client of a job a daemon handed to
-/// a node does not end with the exit that queues the job here again.
+/// is written. A caller's job runs nowhere: not on this machine's daemon
+/// with `SLOT_REMOTE_FALLBACK=local`, and not with `SLOT_SPILLED` of a
+/// caller's environment. The client of a job a daemon handed to a node runs
+/// nothing either, and ends with the exit on which that daemon queues the
+/// job on its own machine again ([`sent_back_for`]): its caller named no
+/// node, and the job runs there as it would without one.
 #[test]
 fn a_wrappers_job_on_an_out_of_date_lock_file_of_its_tree_runs_nowhere() {
     type Fixture = fn(&Path, &str, &str) -> PathBuf;
@@ -260,7 +290,11 @@ fn a_wrappers_job_on_an_out_of_date_lock_file_of_its_tree_runs_nowhere() {
             let out = remote_call_env(&n.d, &n.ssh, &repo, &argv, env);
             let err = String::from_utf8_lossy(&out.stderr);
             eprintln!("{name}, {context}: {err}");
-            refused_for(&out, &lock);
+            if *context == "handed" {
+                sent_back_for(&out, &lock, "node");
+            } else {
+                refused_for(&out, &lock);
+            }
             assert_eq!(
                 std::fs::read(&lock).unwrap(),
                 before,
@@ -271,4 +305,136 @@ fn a_wrappers_job_on_an_out_of_date_lock_file_of_its_tree_runs_nowhere() {
             assert_eq!(n.d.logged(&argv), 0, "{name}, {context}: ran: {err}");
         }
     }
+}
+
+/// rustup's home as the tests' own environment has it: a `cargo` on `PATH`
+/// that is rustup's finds its toolchains there also for a caller with
+/// another `HOME`.
+fn rustup_home() -> PathBuf {
+    std::env::var_os("RUSTUP_HOME").map_or_else(
+        || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".rustup"),
+        PathBuf::from,
+    )
+}
+
+/// The index of the first line of `lines` that `is` holds for.
+fn at(lines: &[&str], is: impl Fn(&str) -> bool) -> Option<usize> {
+    lines.iter().position(|line| is(line))
+}
+
+/// A job whose caller named no node, handed to a node by this machine's
+/// daemon, comes back for an out-of-date lock file and runs here. The job's
+/// own client ends with the exit of a remote start that failed; the daemon
+/// queues the job again and says why it then runs on this machine. The lock
+/// file stays as it is and nothing reaches the node. The job is a wrapper's
+/// that never reads the lock file: here it runs as it would without a node.
+#[test]
+fn a_handed_job_on_an_out_of_date_lock_file_is_queued_here_again_and_runs() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (url, rev) = forge(&root);
+    let repo = app_ahead_of_its_lock(&root, &url, &rev);
+    let lock = repo.join("Cargo.lock");
+    let before = std::fs::read(&lock).unwrap();
+    let (nd, hd) = (root.join("node"), root.join("hub"));
+    std::fs::create_dir_all(&nd).unwrap();
+    std::fs::create_dir_all(&hd).unwrap();
+    let node = node_view::serve(&nd, "off");
+    // The node answers the daemon's poll. Any other call is logged and
+    // fails: none is expected.
+    let ssh = root.join("node-ssh");
+    script(
+        &ssh,
+        &format!(
+            "shift\ncase \"$*\" in *\" state\") ;; *) echo \"$*\" >> {log}; exit 255 ;; esac\n\
+             SSH_ORIGINAL_COMMAND=\"$*\" exec {SLOT} shell --socket {sock} --state-dir {state} --http {http}",
+            log = root.join("ssh.log").display(),
+            sock = nd.join("sock").display(),
+            state = nd.join("state").display(),
+            http = node.http,
+        ),
+    );
+    let cluster = root.join("cluster.toml");
+    std::fs::write(
+        &cluster,
+        format!(
+            "[remote.node-a]\nssh = \"{} node-a\"\nslot_path = \"{SLOT}\"\ndeadline = \"2030-01-01T00:00:00Z\"\n",
+            ssh.display()
+        ),
+    )
+    .unwrap();
+    let hub = node_view::serve(&hd, cluster.to_str().unwrap());
+    let ready = || {
+        node_view::get(&hub.http, "/api/nodes").is_some_and(|b| {
+            serde_json::from_str::<Vec<serde_json::Value>>(&b).is_ok_and(|rows| {
+                rows.iter()
+                    .any(|r| r["node_id"] == "node-a" && r["state"] == "Ready")
+            })
+        })
+    };
+    assert!(node_view::until(ready), "the node did not answer a poll");
+    let word = "ran-here";
+    let out = Command::new(SLOT)
+        .args(["sh", "-c", &format!("echo {word} >&2")])
+        // The caller's home: the tree is not under its `.cache`, wherever
+        // the tests' own directory lies, so the daemon may hand the job on.
+        .env("HOME", root.join("home"))
+        .env("RUSTUP_HOME", rustup_home())
+        .env("CARGO_HOME", root.join("cargo-here"))
+        .env("SLOT_SOCKET", hd.join("sock"))
+        .env("XDG_CONFIG_HOME", hd.join("config"))
+        .env("SLOT_CLUSTER_FILE", "off")
+        .env("SLOT_REMOTE_SAME_PATH_ROOT", &root)
+        .env("SLOT_SYNC_STALL", "2s")
+        .env("SLOT_SYNC_LIMIT", "30s")
+        .env("SLOT_NODE_WAIT", "0")
+        .env_remove("CARGO_NET_OFFLINE")
+        .env_remove("SLOT_JOB")
+        .env_remove("SLOT_HOST")
+        .env_remove("SLOT_NODE")
+        .env_remove("SLOT_PLACED")
+        .env_remove("SLOT_LOCAL_REASON")
+        .env_remove("SLOT_SPILLED")
+        .env_remove("SLOT_PHASES_FILE")
+        .env_remove("SLOT_REMOTE_FALLBACK")
+        .current_dir(&repo)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let stale = stale_line(&err, &lock);
+    assert!(
+        stale.ends_with("; the tree is not synced to node-a"),
+        "{err}"
+    );
+    let lines: Vec<&str> = err.lines().collect();
+    let order = [
+        at(&lines, |l| l == stale),
+        at(&lines, |l| {
+            l.starts_with("slot: node node-a did not run job ")
+                && l.ends_with(" (exit 3); queued here again")
+        }),
+        at(&lines, |l| {
+            l.starts_with("slot: job ") && l.ends_with(" runs on this machine: sent back by a node")
+        }),
+        at(&lines, |l| l == word),
+    ];
+    assert!(
+        order.iter().all(Option::is_some) && order.is_sorted(),
+        "the line of the lock file, the daemon's two lines, then the command's output \
+         ({order:?}): {err}"
+    );
+    assert_eq!(std::fs::read(&lock).unwrap(), before, "{err}");
+    assert_eq!(changed(&repo), "", "{err}");
+    assert_eq!(sent(&root), "", "a call reached the node: {err}");
+    let jobs = std::fs::read_to_string(hd.join("state/jobs.jsonl")).unwrap_or_default();
+    let record: serde_json::Value = jobs
+        .lines()
+        .find(|l| l.contains(word))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .unwrap_or_else(|| panic!("no record of the job: {jobs}"));
+    assert_eq!(record["local_reason"], "sent back by a node", "{record}");
+    assert_eq!(record["node"], "local", "{record}");
+    assert_eq!(record["exit"], 0, "{record}");
 }
