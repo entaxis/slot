@@ -85,6 +85,18 @@ it saw and decides; its `case` block is the one path list. A pull request that c
 documentation build) and not the code's build and tests. A push to `main` builds everything.
 Test: `sh .github/scripts/pr-scope.test.sh`, also run by `cargo test`.
 
+- A test client that starts a job removes a caller's `SLOT_NODE` and `SLOT_PLACED`. Check the suite
+  under a pin with `slot env SLOT_NODE=build-9 cargo test --workspace --locked` (`SLOT_ENV` did not
+  carry `SLOT_NODE` to a node job).
+- `task check` runs past the pool's 10-minute run-time limit on a build node: start it as
+  `slot --timeout 30m task check`.
+- `a_burst_of_reloads_never_ends_the_daemon` (`tests/handover.rs`) fails about once in 20 to 40
+  runs, at 0.65.1 too. By reading: a job that arrives while the daemon hands over is queued in the
+  old image, and its client never ends. It is an open defect with a change of its own; a run that
+  fails only there is rerun once and named in the report, and the test is not loosened.
+- A test registry of a named node writes `slot_path`: the client holds `SLOT_HOST`, `SLOT_SSH` and
+  `SLOT_REMOTE` against the entry.
+
 ## UX gates and rounds
 
 `ui/ux/` holds the UI iteration loop. Every merge: `ui/ux/gates.spec.ts` (no sideways page scroll,
