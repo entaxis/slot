@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
-  "asOf": "2026-12-18",
-  "source": "CHANGELOG.md 0.1.0 to 0.65.1 and docs/design.md sections 10 to 26",
+  "asOf": "2026-12-19",
+  "source": "CHANGELOG.md 0.1.0 to 0.65.2 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -357,7 +357,7 @@
       "area": "Remote",
       "label": "A denied git dependency keeps the job here",
       "status": "shipped",
-      "detail": "A job whose Cargo.lock names a git source on a deny list runs in this machine's pool, also when it was sent with SLOT_HOST set, and its record names the reason (0.40.0); a git dependency this machine cannot fetch with the checkout's own git settings, or cannot copy to the node, stops the job here with exit 3 and names the source, and a same-path node gets no credential settings of a checkout's git config (0.62.0); slot cargo install --git URL --rev COMMIT of a github.com repository fetches it and the git sources of its lock file here, so a node without forge credentials installs it (0.65.0); an install builds in a directory of that one run, so a later commit never comes out with an earlier commit's code, and a fetch here prints whose git settings it uses (0.65.1).",
+      "detail": "A job whose Cargo.lock names a git source on a deny list runs in this machine's pool, also when it was sent with SLOT_HOST set, and its record names the reason (0.40.0); a git dependency this machine cannot fetch with the checkout's own git settings, or cannot copy to the node, stops the job here with exit 3 and names the source, and a same-path node gets no credential settings of a checkout's git config (0.62.0); slot cargo install --git URL --rev COMMIT of a github.com repository fetches it and the git sources of its lock file here, so a node without forge credentials installs it (0.65.0); an install builds in a directory of that one run, so a later commit never comes out with an earlier commit's code, and a fetch here prints whose git settings it uses (0.65.1); the fetch here updates a lock file only in the job's own tree and only for a cargo command without --locked or --frozen, and a lock file that is out of date anywhere else ends the job with exit 2 and a line that names the file and slot cargo fetch (0.65.2).",
       "href": "/docs/remote-builds#trees-that-never-leave-this-machine"
     },
     {
@@ -371,7 +371,7 @@
       "area": "Remote",
       "label": "One registry of build nodes",
       "status": "shipped",
-      "detail": "cluster.toml lists every build node and the repositories each takes; slot nodes route names a job's node, status, the web view and slot usage show every node's jobs, and a node added to or removed from the file is picked up without a restart (0.41.0). A repository may be listed under several nodes: the route places each job on the one with the most free share, and a queued job moves to a node with room before it starts (0.53.0); a tree stays on the node that holds its newest build unless its wait there costs more than a cold build (0.54.0); slot status and slot nodes route name the slot each node's daemon runs, from the daemon's own answer (0.64.0).",
+      "detail": "cluster.toml lists every build node and the repositories each takes; slot nodes route names a job's node, status, the web view and slot usage show every node's jobs, and a node added to or removed from the file is picked up without a restart (0.41.0). A repository may be listed under several nodes: the route places each job on the one with the most free share, and a queued job moves to a node with room before it starts (0.53.0); a tree stays on the node that holds its newest build unless its wait there costs more than a cold build (0.54.0); slot status and slot nodes route name the slot each node's daemon runs, from the daemon's own answer (0.64.0); a job whose caller named its node with SLOT_NODE runs on that node or nowhere, and only when the route it holds is that node's in the file, and a job that starts on this machine for a recorded reason prints the reason in one line first (0.65.2).",
       "href": "/docs/remote-builds#one-registry-of-build-nodes"
     },
     {

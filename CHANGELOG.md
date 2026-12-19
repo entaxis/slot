@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.65.2 — 2026-12-19
+
 - Fixed: before a remote job, the client's fetch of the job's git dependencies rewrote tracked
   lock files it had no right to. `cargo fetch` on this machine brings the `git+` sources of every
   `Cargo.lock` the sync sends into this machine's cargo database. For a job that did not pass
