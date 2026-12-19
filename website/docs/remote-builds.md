@@ -892,15 +892,19 @@ again. `slot` exits with 2 and one line that names the file, why it is not updat
 command that brings it up to date:
 
 ```text
-slot: /srv/u/specs/tools/Cargo.lock is out of date against its manifest and is not updated for this job (a root of the job is only read): `cargo fetch` in /srv/u/specs/tools, run by the owner of that checkout, brings it up to date; the job did not run
+slot: /srv/u/specs/tools/Cargo.lock is out of date against its manifest and is not updated for this job (a root of the job is only read): `slot cargo fetch` in /srv/u/specs/tools, run by the owner of that checkout, brings it up to date; the job did not run
 ```
 
 The reason in brackets is one of `a root of the job is only read`,
 `its command is no cargo command` and `its command passes --locked or --frozen`. Several such
-files of one checkout are named in one line. Whoever owns the checkout runs `cargo fetch` in the
-directory the line names and commits the lock file; then the job starts. Through the
-[PATH shim](agent-integration.md) that `cargo fetch` is a cargo job of its own tree, the one case
-in which the fetch here updates the file.
+files of one checkout are named in one line. Whoever owns the checkout runs `slot cargo fetch` in
+the directory the line names and commits the lock file; then the job starts. With `slot` in front
+that is a remote cargo job of its own tree without `--locked`: the one case in which the fetch
+here updates the file, with the checkout's own git settings (above). `cargo fetch` without `slot`
+in front runs directly, also where the [PATH shim](agent-integration.md) is installed, with your
+account's git settings: it fails for a source only the checkout's credential helper reaches. So
+does a `slot cargo fetch` that stays on this machine (`--here`, a tree that never leaves), which
+is cargo's own fetch.
 
 Up to 0.65.1 the fetch updated every such file itself. A root, which is another checkout, was
 left with uncommitted changes, and a `task` whose recipe checks the lock file

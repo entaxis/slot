@@ -19,7 +19,7 @@
   names the file, why it is not updated, and the command that brings it up to date:
 
   ```text
-  slot: /srv/u/specs/tools/Cargo.lock is out of date against its manifest and is not updated for this job (a root of the job is only read): `cargo fetch` in /srv/u/specs/tools, run by the owner of that checkout, brings it up to date; the job did not run
+  slot: /srv/u/specs/tools/Cargo.lock is out of date against its manifest and is not updated for this job (a root of the job is only read): `slot cargo fetch` in /srv/u/specs/tools, run by the owner of that checkout, brings it up to date; the job did not run
   ```
 
   Such a job runs nowhere: not on this machine's daemon with `SLOT_REMOTE_FALLBACK=local`, and a

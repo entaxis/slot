@@ -155,7 +155,13 @@ pub const STALE_LOCK_EXIT: i32 = 2;
 /// Lock files of one checkout that are out of date against their manifests
 /// and that the fetch here may not update ([`keeps_lock`]): the job runs
 /// nowhere. As text, the one line that names them and the command that
-/// brings each up to date.
+/// brings each up to date: `slot cargo fetch` in the lock file's directory.
+/// Through slot that is a cargo command without `--locked` in its own tree,
+/// the one case in which the fetch here updates the file, with the
+/// checkout's own git settings ([`fetch_env`]). A `cargo fetch` without
+/// `slot` in front is run directly, by the PATH shim too: it reads the
+/// account's git settings and fails for a source only the checkout's
+/// credential helper reaches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaleLock {
     /// The lock files, in the order they were read; at least one.
@@ -183,7 +189,8 @@ impl std::fmt::Display for StaleLock {
         write!(
             f,
             "{locks} {is} out of date against {its} and {is} not updated for this job ({}): \
-             `cargo fetch` in {dirs}, run by the owner of that checkout, brings {it} up to date",
+             `slot cargo fetch` in {dirs}, run by the owner of that checkout, brings {it} up to \
+             date",
             self.keeps.why()
         )
     }
@@ -2217,7 +2224,7 @@ mod tests {
         assert_eq!(
             one.to_string(),
             "/srv/u/specs/tools/Cargo.lock is out of date against its manifest and is not \
-             updated for this job (a root of the job is only read): `cargo fetch` in \
+             updated for this job (a root of the job is only read): `slot cargo fetch` in \
              /srv/u/specs/tools, run by the owner of that checkout, brings it up to date"
         );
         let two = StaleLock {
@@ -2231,8 +2238,8 @@ mod tests {
             two.to_string(),
             "/srv/app/Cargo.lock, /srv/app/tools/Cargo.lock are out of date against their \
              manifests and are not updated for this job (its command is no cargo command): \
-             `cargo fetch` in /srv/app, /srv/app/tools, run by the owner of that checkout, brings \
-             them up to date"
+             `slot cargo fetch` in /srv/app, /srv/app/tools, run by the owner of that checkout, \
+             brings them up to date"
         );
         let locked = StaleLock {
             locks: vec![PathBuf::from("/srv/app/Cargo.lock")],

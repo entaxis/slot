@@ -68,7 +68,7 @@ pub(super) fn refused_for(out: &Output, lock: &Path) {
     );
     assert!(
         line.contains(&format!(
-            "`cargo fetch` in {}",
+            "`slot cargo fetch` in {}",
             lock.parent().unwrap().display()
         )),
         "{err}"
@@ -81,6 +81,89 @@ pub(super) fn refused_for(out: &Output, lock: &Path) {
 /// What ssh was asked to run; empty when nothing was sent to the node.
 fn sent(root: &Path) -> String {
     std::fs::read_to_string(root.join("ssh.log")).unwrap_or_default()
+}
+
+/// The command the line of a refused job names does what the line says,
+/// also for a git dependency that only the checkout's own git settings
+/// reach (a URL rewrite here, as for a credential helper). `slot cargo
+/// fetch` in the directory is a cargo job of that tree without `--locked`:
+/// the fetch on this machine updates the lock file with the checkout's
+/// settings, and the job that was refused then runs. The same `cargo fetch`
+/// run directly, as the PATH shim runs it, reads the account's settings and
+/// not the checkout's: it fails and leaves the lock file out of date.
+#[test]
+fn slot_cargo_fetch_in_the_named_directory_brings_the_lock_file_up_to_date() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (_, rev) = forge(&root);
+    let alias = format!("file://{}/alias/dep.git", root.display());
+    let repo = app_with_an_old_lock(&root, &alias, &rev);
+    git(
+        &repo,
+        &[
+            "config",
+            &format!("url.file://{}/forge/.insteadOf", root.display()),
+            &format!("file://{}/alias/", root.display()),
+        ],
+    );
+    let global = root.join("gitconfig");
+    std::fs::write(&global, "").unwrap();
+    let lock = repo.join("Cargo.lock");
+    let before = std::fs::read(&lock).unwrap();
+    let here_home = root.join("cargo-here");
+    let n = node(&root, |_| String::new());
+    let env = [
+        ("CARGO_HOME", here_home.to_str().unwrap()),
+        ("GIT_CONFIG_GLOBAL", global.to_str().unwrap()),
+    ];
+    // A wrapper's job that builds with the lock file as it is.
+    let job = ["sh", "-c", "exec \"$0\" run -q --locked", env!("CARGO")];
+    let out = remote_call_env(&n.d, &n.ssh, &repo, &job, &env);
+    refused_for(&out, &lock);
+    assert_eq!(std::fs::read(&lock).unwrap(), before);
+
+    let direct = Command::new(env!("CARGO"))
+        .arg("fetch")
+        .current_dir(&repo)
+        .envs(env)
+        .env("SLOT_SHIM_OFF", "1")
+        .env_remove("CARGO_NET_OFFLINE")
+        .output()
+        .unwrap();
+    assert!(
+        !direct.status.success(),
+        "cargo fetch outside slot reached the dependency: {}",
+        String::from_utf8_lossy(&direct.stderr)
+    );
+    assert_eq!(std::fs::read(&lock).unwrap(), before);
+
+    let fetch = remote_call_env(&n.d, &n.ssh, &repo, &[env!("CARGO"), "fetch"], &env);
+    let err = String::from_utf8_lossy(&fetch.stderr);
+    assert_eq!(fetch.status.code(), Some(0), "{err}");
+    assert!(
+        err.lines().any(|l| l
+            == format!(
+                "slot: git dependencies: cargo fetch updated {}",
+                lock.display()
+            )),
+        "{err}"
+    );
+    let now = std::fs::read_to_string(&lock).unwrap();
+    assert!(
+        now.contains(&format!("source = \"git+{alias}#{rev}\"")),
+        "{now}"
+    );
+
+    let out = remote_call_env(&n.d, &n.ssh, &repo, &job, &env);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "dep says 7\n",
+        "{err}"
+    );
+    assert!(!err.contains("out of date"), "{err}");
+    assert_eq!(std::fs::read_to_string(&lock).unwrap(), now, "{err}");
 }
 
 /// A root the job names with `--root` is read, never written: its lock
