@@ -137,19 +137,17 @@ pub fn other_host(
     host: &str,
     file: Option<&Path>,
     load: impl FnOnce(&Path) -> Result<hostconfig::Registry, String>,
-) -> Option<String> {
+) -> Option<Unproven> {
     let Some(file) = file else {
-        return Some(
-            "no host configuration file says that this is its host (SLOT_CLUSTER_FILE=off)".into(),
-        );
+        return Some(Unproven::NoFile);
     };
     let registry = match load(file) {
         Ok(registry) => registry,
         Err(e) => {
-            return Some(format!(
+            return Some(Unproven::Unread(format!(
                 "the host of {node} cannot be read ({})",
                 spill::first_line(&e)
-            ));
+            )));
         }
     };
     let entry = registry
@@ -159,25 +157,79 @@ pub fn other_host(
         .and_then(hostconfig::RemoteNode::host);
     match entry {
         Some(named) if named == host => None,
-        Some(named) => Some(format!(
+        Some(named) => Some(Unproven::Other(format!(
             "the host of {node} is {named} ({})",
             file.display()
-        )),
-        None => Some(format!(
+        ))),
+        None => Some(Unproven::NoEntry(format!(
             "no [remote.{node}] entry says that this is its host ({})",
             file.display()
-        )),
+        ))),
+    }
+}
+
+/// Why the build server of a job is not known to be the node its caller
+/// named ([`other_host`]). The cases differ in what mends them: only where
+/// the registry has the node can a route to it be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unproven {
+    /// The registry's entry of the node is another machine than the one
+    /// the environment holds a route to; the reason, as the line has it.
+    Other(String),
+    /// The registry has no entry of the node with a host; the reason.
+    NoEntry(String),
+    /// The registry cannot be read; the reason.
+    Unread(String),
+    /// The client reads no registry (`SLOT_CLUSTER_FILE=off`).
+    NoFile,
+}
+
+impl Unproven {
+    /// The reason, as the line has it.
+    pub fn why(&self) -> &str {
+        match self {
+            Self::Other(why) | Self::NoEntry(why) | Self::Unread(why) => why,
+            Self::NoFile => {
+                "no host configuration file says that this is its host (SLOT_CLUSTER_FILE=off)"
+            }
+        }
+    }
+
+    /// What lets a job that names `node` run. Where the registry has the
+    /// node it is the command that reads the node's route: with the name
+    /// in front, since `slot nodes route` in a shell that exported a route
+    /// slot placed (`SLOT_NODE` equal to `SLOT_PLACED`) reads no name and
+    /// answers with the repository's node again. In the other cases that
+    /// command fails for the same cause, so the line names what to add or
+    /// mend.
+    pub fn way_on(&self, node: &str) -> String {
+        match self {
+            Self::Other(_) => format!(
+                "`eval \"$({ENV}={node} slot nodes route)\"` reads the route of {node}"
+            ),
+            Self::NoEntry(_) => format!(
+                "Add a [remote.{node}] entry with its ssh line to that file (`slot nodes add`), \
+                 or name a node the file has"
+            ),
+            Self::Unread(_) => "Mend that file".into(),
+            Self::NoFile => format!(
+                "Set SLOT_CLUSTER_FILE to the host configuration file that has [remote.{node}], \
+                 or unset it"
+            ),
+        }
     }
 }
 
 /// The line, after `slot: `, of a job whose caller named `node` beside the
 /// build server `host`, which is not known to be that node for `why`
 /// ([`other_host`]): it names both, says that nothing ran, and the two
-/// ways on.
-pub fn host_refusal(node: &str, host: &str, why: &str) -> String {
+/// ways on ([`Unproven::way_on`]).
+pub fn host_refusal(node: &str, host: &str, why: &Unproven) -> String {
     format!(
-        "{ENV} names {node}, and SLOT_HOST names {host}: {why}; the job did not run. `eval \
-         \"$(slot nodes route)\"` sets SLOT_HOST for {node}; without {ENV} the job goes to {host}"
+        "{ENV} names {node}, and SLOT_HOST names {host}: {}; the job did not run. {}; without \
+         {ENV} the job goes to {host}",
+        why.why(),
+        why.way_on(node)
     )
 }
 
@@ -289,47 +341,94 @@ mod tests {
         );
         assert_eq!(
             other_host("build-2", "build-1.example", Some(file), load),
-            Some("the host of build-2 is build-2.example (/etc/slot/cluster.toml)".into())
+            Some(Unproven::Other(
+                "the host of build-2 is build-2.example (/etc/slot/cluster.toml)".into()
+            ))
         );
         for missing in ["build-9", "bare"] {
             assert_eq!(
                 other_host(missing, "bare.example", Some(file), load),
-                Some(format!(
+                Some(Unproven::NoEntry(format!(
                     "no [remote.{missing}] entry says that this is its host \
                      (/etc/slot/cluster.toml)"
-                ))
+                )))
             );
         }
         let unread = |_: &Path| Err("/etc/slot/cluster.toml: no access\nsecond line".to_string());
         assert_eq!(
             other_host("build-2", "build-2.example", Some(file), unread),
-            Some("the host of build-2 cannot be read (/etc/slot/cluster.toml: no access)".into())
+            Some(Unproven::Unread(
+                "the host of build-2 cannot be read (/etc/slot/cluster.toml: no access)".into()
+            ))
         );
         assert_eq!(
             other_host("build-2", "build-2.example", None, |_| panic!(
                 "no file is read"
             )),
-            Some(
-                "no host configuration file says that this is its host (SLOT_CLUSTER_FILE=off)"
-                    .into()
+            Some(Unproven::NoFile)
+        );
+    }
+
+    /// The way on of a job beside a host that is not its node's: the
+    /// command that reads the node's route, with the name in front, where
+    /// the registry has the node; where it has not, that command fails, and
+    /// the line names what to add or mend.
+    #[test]
+    fn the_way_on_is_a_command_only_where_the_registry_has_the_node() {
+        let line = |why: &Unproven| host_refusal("build-2", "build-1.example", why);
+        let head = "SLOT_NODE names build-2, and SLOT_HOST names build-1.example: ";
+        let tail = "; without SLOT_NODE the job goes to build-1.example";
+        assert_eq!(
+            line(&Unproven::Other(
+                "the host of build-2 is build-2.example (/etc/slot/cluster.toml)".into()
+            )),
+            format!(
+                "{head}the host of build-2 is build-2.example (/etc/slot/cluster.toml); the job \
+                 did not run. `eval \"$(SLOT_NODE=build-2 slot nodes route)\"` reads the route \
+                 of build-2{tail}"
             )
         );
+        assert_eq!(
+            line(&Unproven::NoEntry(
+                "no [remote.build-2] entry says that this is its host (/etc/slot/cluster.toml)"
+                    .into()
+            )),
+            format!(
+                "{head}no [remote.build-2] entry says that this is its host \
+                 (/etc/slot/cluster.toml); the job did not run. Add a [remote.build-2] entry \
+                 with its ssh line to that file (`slot nodes add`), or name a node the file \
+                 has{tail}"
+            )
+        );
+        assert_eq!(
+            line(&Unproven::Unread(
+                "the host of build-2 cannot be read (/etc/slot/cluster.toml: no access)".into()
+            )),
+            format!(
+                "{head}the host of build-2 cannot be read (/etc/slot/cluster.toml: no access); \
+                 the job did not run. Mend that file{tail}"
+            )
+        );
+        assert_eq!(
+            line(&Unproven::NoFile),
+            format!(
+                "{head}no host configuration file says that this is its host \
+                 (SLOT_CLUSTER_FILE=off); the job did not run. Set SLOT_CLUSTER_FILE to the host \
+                 configuration file that has [remote.build-2], or unset it{tail}"
+            )
+        );
+        for no_command in [
+            Unproven::NoEntry(String::new()),
+            Unproven::Unread(String::new()),
+            Unproven::NoFile,
+        ] {
+            assert!(!no_command.way_on("build-2").contains("nodes route"));
+        }
     }
 
     /// The lines name the node, the reason and what lets the job run.
     #[test]
     fn the_lines_name_the_node_the_reason_and_the_way_on() {
-        assert_eq!(
-            host_refusal(
-                "build-2",
-                "build-1.example",
-                "the host of build-2 is build-2.example (/etc/slot/cluster.toml)"
-            ),
-            "SLOT_NODE names build-2, and SLOT_HOST names build-1.example: the host of build-2 is \
-             build-2.example (/etc/slot/cluster.toml); the job did not run. `eval \"$(slot nodes \
-             route)\"` sets SLOT_HOST for build-2; without SLOT_NODE the job goes to \
-             build-1.example"
-        );
         assert_eq!(
             refusal("build-9", "never sync: no allowed remote (/srv/work/notes)"),
             "SLOT_NODE names build-9, and this job does not go to a node: never sync: no allowed \

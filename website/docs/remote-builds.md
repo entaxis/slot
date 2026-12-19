@@ -1636,13 +1636,24 @@ entry, would send the job to the machine of `SLOT_HOST` under the other name; a 
 such a call on as it is. That job ends the same way, with exit 2 and one line that names both:
 
 ```text
-slot: SLOT_NODE names build-2, and SLOT_HOST names build-1.example: the host of build-2 is build-2.example (/srv/u/.config/slot/cluster.toml); the job did not run. `eval "$(slot nodes route)"` sets SLOT_HOST for build-2; without SLOT_NODE the job goes to build-1.example
+slot: SLOT_NODE names build-2, and SLOT_HOST names build-1.example: the host of build-2 is build-2.example (/srv/u/.config/slot/cluster.toml); the job did not run. `eval "$(SLOT_NODE=build-2 slot nodes route)"` reads the route of build-2; without SLOT_NODE the job goes to build-1.example
 ```
 
-The reason is one of `the host of <node> is <host> (<file>)`,
-`no [remote.<node>] entry says that this is its host (<file>)` (also when the file is not there),
-`the host of <node> cannot be read (<file>: …)` and
-`no host configuration file says that this is its host (SLOT_CLUSTER_FILE=off)`.
+The command in the line carries the name. `slot nodes route` alone would not do in a shell whose
+route slot placed (`SLOT_NODE` equal to `SLOT_PLACED`): it reads no name there and answers with
+the repository's node again.
+
+The reason, and the way on the line names for it, is one of:
+
+| Reason | Way on |
+|---|---|
+| `the host of <node> is <host> (<file>)` | `` `eval "$(SLOT_NODE=<node> slot nodes route)"` reads the route of <node> `` |
+| `no [remote.<node>] entry says that this is its host (<file>)`, also when the file is not there | ``Add a [remote.<node>] entry with its ssh line to that file (`slot nodes add`), or name a node the file has`` |
+| `the host of <node> cannot be read (<file>: …)` | `Mend that file` |
+| `no host configuration file says that this is its host (SLOT_CLUSTER_FILE=off)` | `Set SLOT_CLUSTER_FILE to the host configuration file that has [remote.<node>], or unset it` |
+
+In the last three cases no route to the node can be read, so the line names what to add or mend
+in place of that command.
 
 A start that fails on the named node ends the job as well. `SLOT_REMOTE_FALLBACK=local` does
 not send it to this machine's daemon, and the exit is 3, as for every remote start that failed:

@@ -649,13 +649,172 @@ fn a_node_that_does_not_start_the_job() {
 }
 
 /// The one line of a job whose caller named [`NODE`] beside a `SLOT_HOST`,
-/// `node`, that is not known to be that node's, for `why`.
-fn host_refusal(why: &str) -> String {
+/// `node`, that is not known to be that node's, for `why`, with the way on
+/// `way`.
+fn host_refusal(why: &str, way: &str) -> String {
     format!(
         "slot: SLOT_NODE names {NODE}, and SLOT_HOST names node: {why}; the job did not run. \
-         `eval \"$(slot nodes route)\"` sets SLOT_HOST for {NODE}; without SLOT_NODE the job \
-         goes to node"
+         {way}; without SLOT_NODE the job goes to node"
     )
+}
+
+/// The way on of a job whose node has an entry: the command that reads the
+/// route of that node.
+fn read_the_route() -> String {
+    format!("`eval \"$(SLOT_NODE={NODE} slot nodes route)\"` reads the route of {NODE}")
+}
+
+/// The way on of a job whose node has no entry in the registry.
+fn add_the_entry() -> String {
+    format!(
+        "Add a [remote.{NODE}] entry with its ssh line to that file (`slot nodes add`), or name \
+         a node the file has"
+    )
+}
+
+/// The way on of a job whose client reads no registry.
+fn name_the_file() -> String {
+    format!(
+        "Set SLOT_CLUSTER_FILE to the host configuration file that has [remote.{NODE}], or unset \
+         it"
+    )
+}
+
+/// A caller's shell with `slot` on its `PATH`: `sh -c <text>` in `cwd`, with
+/// the settings of the tests' clients, the registry `cluster`, and no route
+/// and no node of its own.
+fn shell(d: &Daemon, root: &Path, cwd: &Path, cluster: &Path, text: &str) -> Output {
+    let bin = root.join("bin");
+    if !bin.exists() {
+        std::fs::create_dir(&bin).unwrap();
+        std::os::unix::fs::symlink(SLOT, bin.join("slot")).unwrap();
+    }
+    let mut dirs = vec![bin];
+    dirs.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let mut c = std::process::Command::new("sh");
+    c.args(["-c", text])
+        .current_dir(cwd)
+        .env("PATH", std::env::join_paths(dirs).unwrap())
+        .env("SLOT_REMOTE_SAME_PATH_ROOT", super::temp_root())
+        .env("XDG_CONFIG_HOME", d.dir.path().join("config"))
+        .env("SLOT_CLUSTER_FILE", cluster)
+        .env("SLOT_UPLOAD_SLOTS", "0")
+        .env("SLOT_UPLOAD_BWLIMIT", "0")
+        .env("SLOT_SYNC_STALL", "2s")
+        .env("SLOT_SYNC_LIMIT", "30s")
+        .env("SLOT_WSROOT", d.dir.path().join("state/ws"))
+        .env("SLOT_SOCKET", d.socket())
+        // No daemon's web view answers for the version of a node.
+        .env("SLOT_HTTP", "127.0.0.1:1")
+        .stdin(std::process::Stdio::null());
+    for k in [
+        "SLOT_REMOTE_SAME_PATH",
+        "SLOT_NODE_WAIT",
+        "SLOT_SPILLED",
+        "SLOT_PHASES_FILE",
+        "CARGO_TARGET_DIR",
+        "SLOT_SHIM_PID",
+        "SLOT_RETURN_SYNC",
+        "SLOT_LOCAL_REASON",
+        "SLOT_JOB",
+        "SLOT_NODE",
+        "SLOT_PLACED",
+        "SLOT_PLACED_WHY",
+        "SLOT_HOST",
+        "SLOT_SSH",
+        "SLOT_REMOTE",
+        "SLOT_NODE_END",
+    ] {
+        c.env_remove(k);
+    }
+    c.output().unwrap()
+}
+
+/// The command the line of a refused job names does what the line says. A
+/// shell exported the route slot chose for its repository (`eval "$(slot
+/// nodes route)"`: node `build-8`, on another machine) and then names
+/// [`NODE`]: the job is refused. The command between the line's backticks,
+/// run in that same shell, reads the route of [`NODE`], and the next job
+/// with that name runs on its node. The other machine gets no call.
+#[test]
+fn the_command_of_the_refusal_line_reads_the_route_of_the_named_node() {
+    let d = Daemon::start();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let ssh = forced_ssh(&root, &d, "");
+    let tree = checkout(&root, "tree", None);
+    let other = root.join("other-ssh");
+    let other_log = root.join("other-ssh.log");
+    script(
+        &other,
+        &format!("echo \"$*\" >> {}\nexit 255", other_log.display()),
+    );
+    let cluster = root.join("cluster.toml");
+    std::fs::write(
+        &cluster,
+        format!(
+            "default_node = \"build-8\"\n\
+             [remote.build-8]\nssh = \"{} elsewhere\"\nslot_path = \"{SLOT}\"\n\
+             [remote.{NODE}]\nssh = \"{} node\"\nslot_path = \"{SLOT}\"\n",
+            other.display(),
+            ssh.display()
+        ),
+    )
+    .unwrap();
+    let routed = "eval \"$(slot nodes route)\"";
+    let job = |word: &str| format!("SLOT_NODE={NODE} exec slot sh -c 'echo {word} >&2'");
+
+    let out = shell(
+        &d,
+        &root,
+        &tree,
+        &cluster,
+        &format!("{routed}\n{}", job("named-first")),
+    );
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 1, "{err}");
+    assert!(
+        lines[0].starts_with(&format!(
+            "slot: SLOT_NODE names {NODE}, and SLOT_HOST names elsewhere: the host of {NODE} is \
+             node ("
+        )),
+        "{err}"
+    );
+    let mut parts = lines[0].split('`');
+    let command = parts.nth(1).expect("the line names a command");
+    assert!(command.starts_with("eval "), "{err}");
+
+    let out = shell(
+        &d,
+        &root,
+        &tree,
+        &cluster,
+        &format!("{routed}\n{command}\n{}", job("named-second")),
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "after `{command}` the job runs: {err}"
+    );
+    assert!(err.contains("slot: synced to node"), "{err}");
+    assert!(err.lines().any(|l| l == "named-second"), "{err}");
+    assert!(!err.contains("SLOT_NODE"), "{err}");
+    assert!(
+        !std::fs::read_to_string(root.join("ssh.log"))
+            .unwrap_or_default()
+            .is_empty(),
+        "the node got no call"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&other_log).unwrap_or_default(),
+        "",
+        "the other machine got a call"
+    );
 }
 
 /// A node named beside a `SLOT_HOST` that is another machine's. The
@@ -691,6 +850,9 @@ fn a_named_node_that_is_not_the_exported_host() {
             file.display()
         )
     };
+    // Each reason with its way on: the command that reads the node's route
+    // where the registry has the node, and what to add or mend where it has
+    // not, since that command fails there.
     let cases = [
         (
             "host-elsewhere",
@@ -699,9 +861,20 @@ fn a_named_node_that_is_not_the_exported_host() {
                 "the host of {NODE} is build-9.example ({})",
                 elsewhere.display()
             ),
+            read_the_route(),
         ),
-        ("host-unnamed", Some(&unnamed), no_entry(&unnamed)),
-        ("host-absent", Some(&absent), no_entry(&absent)),
+        (
+            "host-unnamed",
+            Some(&unnamed),
+            no_entry(&unnamed),
+            add_the_entry(),
+        ),
+        (
+            "host-absent",
+            Some(&absent),
+            no_entry(&absent),
+            add_the_entry(),
+        ),
         (
             "host-unread",
             Some(&refused_entry),
@@ -709,15 +882,17 @@ fn a_named_node_that_is_not_the_exported_host() {
                 "the host of {NODE} cannot be read ({}: [remote.{NODE}] ssh: empty command)",
                 refused_entry.display()
             ),
+            "Mend that file".to_string(),
         ),
         (
             "host-off",
             None,
             "no host configuration file says that this is its host (SLOT_CLUSTER_FILE=off)"
                 .to_string(),
+            name_the_file(),
         ),
     ];
-    for (word, cluster, why) in &cases {
+    for (word, cluster, why, way) in &cases {
         let env: Vec<(&str, &str)> = cluster
             .iter()
             .map(|f| ("SLOT_CLUSTER_FILE", f.to_str().unwrap()))
@@ -735,7 +910,7 @@ fn a_named_node_that_is_not_the_exported_host() {
             &c,
             &cmd.each_ref().map(String::as_str),
             word,
-            &host_refusal(why),
+            &host_refusal(why, way),
         );
     }
 
@@ -893,6 +1068,7 @@ fn a_client_the_daemon_started_is_not_held_to_its_callers_node() {
         "callers-own",
         &host_refusal(
             "no host configuration file says that this is its host (SLOT_CLUSTER_FILE=off)",
+            &name_the_file(),
         ),
     );
 

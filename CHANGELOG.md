@@ -80,14 +80,19 @@
   that names both:
 
   ```text
-  slot: SLOT_NODE names build-2, and SLOT_HOST names build-1.example: the host of build-2 is build-2.example (/srv/u/.config/slot/cluster.toml); the job did not run. `eval "$(slot nodes route)"` sets SLOT_HOST for build-2; without SLOT_NODE the job goes to build-1.example
+  slot: SLOT_NODE names build-2, and SLOT_HOST names build-1.example: the host of build-2 is build-2.example (/srv/u/.config/slot/cluster.toml); the job did not run. `eval "$(SLOT_NODE=build-2 slot nodes route)"` reads the route of build-2; without SLOT_NODE the job goes to build-1.example
   ```
 
-  The same holds for a name the file has no entry for (`no [remote.<node>] entry says that this
-  is its host (<file>)`, also when the file is not there), for a file that cannot be read and
-  for `SLOT_CLUSTER_FILE=off`: nothing says that the host is that node. A caller that sets
-  `SLOT_NODE` and `SLOT_HOST` by hand on a machine without such an entry drops `SLOT_NODE`, or
-  adds the entry.
+  The command in the line carries the name: `slot nodes route` alone, in a shell whose route
+  slot placed, reads no name and answers with the repository's node again. The same refusal
+  holds for a name the file has no entry for (`no [remote.<node>] entry says that this is its
+  host (<file>)`, also when the file is not there), for a file that cannot be read and for
+  `SLOT_CLUSTER_FILE=off`: nothing says that the host is that node. No route to the node can be
+  read there, so the line names what to add or mend in place of that command: ``Add a
+  [remote.<node>] entry with its ssh line to that file (`slot nodes add`), or name a node the
+  file has``, `Mend that file`, `Set SLOT_CLUSTER_FILE to the host configuration file that has
+  [remote.<node>], or unset it`. A caller that sets `SLOT_NODE` and `SLOT_HOST` by hand on a
+  machine without such an entry drops `SLOT_NODE`, or adds the entry.
 - Added: a job that starts on this machine with a `local_reason` is told the reason, in one line
   ahead of anything its command prints: `slot: job 4812 runs on this machine: slots free here
   first`. It is the reason of the job's record (`never sync: …`, `sync failed: …`, `here: needs
