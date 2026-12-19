@@ -813,12 +813,21 @@ source, so an entry of another URL with the same name and revision is never take
 missing from this machine's cargo git database (`$CARGO_HOME/git/db`), or a lock file that is out
 of date, gets `cargo fetch` there, outside the pool:
 
-- With `--locked` when the job passes `--locked` or `--frozen`. Otherwise cargo updates the lock
-  file as a build here would, and says so; the sync then sends the new lock file:
+- It writes a lock file only where cargo itself would have, by your own command: in the job's
+  own tree, for a cargo command that passes neither `--locked` nor `--frozen`
+  (`slot cargo build`, the shim's `cargo test`). There cargo updates a lock file that is out of
+  date as the same command here would, and says so; the sync then sends the new lock file:
 
   ```text
   slot: git dependencies: cargo fetch updated /srv/work/app/Cargo.lock
   ```
+
+  Everywhere else the fetch runs with `--locked` and writes no file of the checkout: in a root
+  the job names ([Workspace roots](#workspace-roots)), which the job only reads; for a job whose
+  command is no cargo command (`task`, `make`, `npx`), whose own `--locked` check has to see the
+  lock file as it is; and for a cargo command that passes `--locked` or `--frozen`. A lock file
+  that is out of date there ends the job
+  ([A lock file that is out of date](#a-lock-file-that-is-out-of-date)).
 
 - With git (`CARGO_NET_GIT_FETCH_WITH_CLI=true`) and only the checkout's own `credential.*` and
   `url.*` settings (`git config --local`), passed to git as configuration of its command
@@ -852,9 +861,8 @@ did not ask for, or a line it does not know, keeps the job here. On the server t
 the account's own `~/.cargo/git/db`, whatever `CARGO_HOME` the ssh session sets.
 
 A git dependency that cannot reach the server stops the job before anything is sent: a fetch that
-fails, a revision that is still missing after it, a `--locked` job whose lock file does not name a
-member's git dependency, a server that does not answer the probe (an older slot) and a copy that
-fails. The reason names each source:
+fails, a revision that is still missing after it, a server that does not answer the probe (an
+older slot) and a copy that fails. The reason names each source:
 
 ```text
 slot: remote build on buildbox did not start (git dependency not here: git+https://git.example.org/team/dep.git#3f2a…: cargo fetch --locked in /srv/work/app failed: …); the job did not run (set SLOT_REMOTE_FALLBACK=local to run it on this machine's daemon instead)
@@ -864,6 +872,42 @@ The job gets no `CARGO_NET_OFFLINE`: it would change the compile cache's key (se
 [environment reference](reference/environment.md#cargo-variables-and-the-compile-cache)), and
 cargo on the server still downloads registry crates it lacks. The server needs slot 0.39.0 or
 later for `slot shell` to admit the probe (`slot __cargo-git`) and the copy.
+
+### A lock file that is out of date
+
+A lock file the fetch may not update (a root's, a wrapper's job, a `--locked` job) and that is
+out of date against its manifest ends the job. The file stays as it is, no tree is sent, and the
+job runs nowhere: not on the server, not on this machine's daemon with
+`SLOT_REMOTE_FALLBACK=local`, and a job this machine's daemon handed to a node is not queued here
+again. `slot` exits with 2 and one line that names the file, why it is not updated, and the
+command that brings it up to date:
+
+```text
+slot: /srv/u/specs/tools/Cargo.lock is out of date against its manifest and is not updated for this job (a root of the job is only read): `cargo fetch` in /srv/u/specs/tools, run by the owner of that checkout, brings it up to date; the job did not run
+```
+
+The reason in brackets is one of `a root of the job is only read`,
+`its command is no cargo command` and `its command passes --locked or --frozen`. Several such
+files of one checkout are named in one line. Whoever owns the checkout runs `cargo fetch` in the
+directory the line names and commits the lock file; then the job starts. Through the
+[PATH shim](agent-integration.md) that `cargo fetch` is a cargo job of its own tree, the one case
+in which the fetch here updates the file.
+
+Up to 0.65.1 the fetch updated every such file itself. A root, which is another checkout, was
+left with uncommitted changes, and a `task` whose recipe checks the lock file
+(`cargo metadata --locked`) passed on a commit whose lock file was out of date, because the
+client had rewritten the file before the sync. No setting brings that back.
+
+Only a lock file with a git dependency is read here: one that names a `git+` source, or one
+whose workspace has a git dependency it does not name yet. Any other lock file reaches the server
+as it is, and a `--locked` check there fails on it by itself.
+
+slot takes a lock file for out of date when cargo says so under `--locked`: cargo 1.98 to 1.100
+print `cannot update the lock file … because --locked was passed to prevent this`, older ones
+`the lock file … needs to be updated but --locked was passed to prevent this`. A cargo that words
+it another way still leaves the file as it is and its job still does not start, with cargo's own
+lines as the reason and exit 3
+(`git dependency not here: …: cargo fetch --locked in <dir> failed: …`).
 
 ### `cargo install --git`
 
@@ -1143,7 +1187,10 @@ Every root is synced alike: in same-path mode the client syncs each to its own p
 before the job, by the same sync as the repository of the working directory. Files git does not
 ignore, without `target/` and cargo's build directories, compared by content, within the same
 stall and time bounds, its git directory beside it so that `git` reads work there, and the git
-dependencies of its lock files. A root another job runs in keeps what that job wrote on the
+dependencies of its lock files. The client writes no file of a root that is not the job's own
+tree: the fetch of those dependencies runs with `--locked` there, and a lock file of a root that
+is out of date ends the job ([A lock file that is out of
+date](#a-lock-file-that-is-out-of-date)). A root another job runs in keeps what that job wrote on the
 server, as the job's own tree does, and with the return sync on, what the job changes in any root
 comes back. Each root prints its own `slot: synced to …` line, ending in `(root <path>)` for every
 root after the first. A root that lies in another root is synced once, with that one, under its

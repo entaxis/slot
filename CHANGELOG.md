@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- Fixed: before a remote job, the client's fetch of the job's git dependencies rewrote tracked
+  lock files it had no right to. `cargo fetch` on this machine brings the `git+` sources of every
+  `Cargo.lock` the sync sends into this machine's cargo database. For a job that did not pass
+  `--locked` it ran unlocked, and cargo rewrote each lock file that was out of date against its
+  manifest (`slot: git dependencies: cargo fetch updated <path>`). That happened in a checkout
+  the job only named with `--root`, which was left with uncommitted changes, and before a
+  wrapper's job (`slot task gate`), whose own `cargo metadata --locked` check then passed on a
+  commit whose lock file was out of date. The fetch now writes a lock file only where cargo
+  itself would have, by the caller's own command: in the job's own tree, for a cargo command
+  that passes neither `--locked` nor `--frozen` (`slot cargo build`, the shim's `cargo test`),
+  with the same line as before. In every other case (a root that is not the job's tree; a job
+  whose command is no cargo command, such as `task`, `make` or `npx`; a cargo command with
+  `--locked` or `--frozen`) it runs `--locked` and writes no file of the checkout. A lock file
+  that is out of date there ends the job before any tree is sent, with exit 2 and one line that
+  names the file, why it is not updated, and the command that brings it up to date:
+
+  ```text
+  slot: /srv/u/specs/tools/Cargo.lock is out of date against its manifest and is not updated for this job (a root of the job is only read): `cargo fetch` in /srv/u/specs/tools, run by the owner of that checkout, brings it up to date; the job did not run
+  ```
+
+  Such a job runs nowhere: not on this machine's daemon with `SLOT_REMOTE_FALLBACK=local`, and a
+  job the daemon handed to a node is not queued here again. No variable or option brings the old
+  behaviour back. Only lock files with a git dependency are read by this step, as before.
+- Changed: a cargo job with `--locked` or `--frozen` whose lock file is out of date ends with
+  that line and exit 2. Before, it ended with exit 3 and `git dependency not here: <source>, not
+  in <lock file>: cargo fetch --locked in <dir> failed: …`; with `SLOT_REMOTE_FALLBACK=local`, or
+  when the daemon had handed it to a node, it then ran on this machine, where cargo failed on
+  the same lock file.
+
 ## 0.65.1 — 2026-12-18
 
 - Fixed: `slot cargo install --git` on a build node built the second commit of a repository from

@@ -13,6 +13,8 @@ use std::time::Instant;
 
 use super::{Daemon, SLOT, forced_ssh, git, remote_call_env, script};
 
+mod stale_lock;
+
 /// A bare repository `<root>/forge/dep.git` holding crate `dep`, whose
 /// `n()` is 7; its URL and the commit id of its head.
 fn forge(root: &Path) -> (String, String) {
@@ -847,10 +849,12 @@ fn files_holding(dir: &Path, needle: &str) -> Vec<String> {
 }
 
 /// A manifest that took a git dependency whose `Cargo.lock` does not name
-/// it yet: the fetch here updates the lock file as a build here would, the
-/// sync sends the new one, and the job builds on a node that is offline.
-/// Nothing of this machine's credentials crosses with a mirror: not the cargo
-/// home's `credentials.toml`, not the checkout's credential helper.
+/// it yet, in a cargo job without `--locked` in its own tree: the fetch here
+/// updates the lock file as that cargo command here would, the sync sends
+/// the new one, and the job builds on a node that is offline. A wrapper's
+/// job gets no such update (`stale_lock`). Nothing of this machine's
+/// credentials crosses with a mirror: not the cargo home's
+/// `credentials.toml`, not the checkout's credential helper.
 #[test]
 fn a_git_dependency_the_lock_file_does_not_name_yet_builds_on_the_offline_node() {
     let t0 = Instant::now();
@@ -874,7 +878,8 @@ fn a_git_dependency_the_lock_file_does_not_name_yet_builds_on_the_offline_node()
     )
     .unwrap();
     let n = node(&root, |_| String::new());
-    let argv = ["sh", "-c", "exec \"$0\" run -q", env!("CARGO")];
+    // The caller's own cargo command, which would update the lock file here.
+    let argv = [env!("CARGO"), "run", "-q"];
     let out = remote_call_env(&n.d, &n.ssh, &repo, &argv, &here_env(&here_home));
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{err}");
@@ -920,8 +925,9 @@ fn a_git_dependency_the_lock_file_does_not_name_yet_builds_on_the_offline_node()
 
 /// A `--locked` job whose lock file does not name a git dependency of its
 /// manifest does not leave: cargo would fail on the node as it does here,
-/// so the job stops before anything is sent, and the reason names the
-/// dependency. The lock file stays as it was.
+/// so the job stops before anything is sent, with the line that names the
+/// lock file and the command that brings it up to date. The lock file stays
+/// as it was.
 #[test]
 fn a_locked_job_whose_lock_file_lacks_a_git_dependency_does_not_leave() {
     let t = tempfile::tempdir().unwrap();
@@ -934,15 +940,8 @@ fn a_locked_job_whose_lock_file_lacks_a_git_dependency_does_not_leave() {
     let argv = [env!("CARGO"), "build", "--locked"];
     let out = remote_call_env(&n.d, &n.ssh, &repo, &argv, &here_env(&here_home));
     let err = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(3), "{err}");
+    stale_lock::refused_for(&out, &repo.join("Cargo.lock"));
     assert!(err.contains("the job did not run"), "{err}");
-    assert!(
-        err.contains(&format!(
-            "git dependency not here: git+{url}, not in {}",
-            repo.join("Cargo.lock").display()
-        )) && err.contains("cargo fetch --locked in "),
-        "{err}"
-    );
     assert_eq!(
         std::fs::read_to_string(root.join("ssh.log")).unwrap_or_default(),
         "",

@@ -744,6 +744,17 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
                 track.ended_with(code, job_used());
                 return code;
             }
+            // A lock file the fetch here may not update is out of date: the
+            // job runs nowhere. Not on this machine's daemon, whatever
+            // `SLOT_REMOTE_FALLBACK` says, and with an exit on which a daemon
+            // that handed the job to a node does not queue it here again.
+            Err(e) if e.is::<crate::git_deps::StaleLock>() => {
+                drop(tree_jobs);
+                drop(landing);
+                drop(track);
+                eprintln!("slot: {e}; the job did not run");
+                return crate::git_deps::STALE_LOCK_EXIT;
+            }
             Err(e) => format!("{e:#}"),
         };
         // The job did not run on the node: it names no tree there, and its
@@ -2101,20 +2112,24 @@ fn remote(
     };
     // The git dependencies the lock files of every root name, from this
     // machine's cargo git database: the node has no way to their sources.
-    // Before the trees: the fetch here may update a lock file, which the
-    // sync then sends. A source that cannot reach the node keeps the job
-    // here. The lists are read again: what is copied is checked as it is
-    // copied.
+    // Before the trees: the fetch here may update a lock file of the job's
+    // own tree for the caller's cargo command, which the sync then sends.
+    // It writes no file of another root, and none for a wrapper's or a
+    // `--locked` job: a lock file that is out of date there ends the job
+    // (`StaleLock`, which the caller of this function takes out of the
+    // error). A source that cannot reach the node keeps the job here. The
+    // lists are read again: what is copied is checked as it is copied.
     let lists = crate::git_deps::lists()
         .map_err(|e| anyhow!("{}list unreadable ({e})", crate::git_deps::REASON_PREFIX))?;
     let sources: Vec<PathBuf> = extra.iter().map(|r| from(r)).collect();
-    let roots =
-        std::iter::once((top, cwd)).chain(sources.iter().map(|r| (r.as_path(), r.as_path())));
-    for (root, dir) in roots {
-        if let Some(line) = crate::git_deps::carry(root, dir, &req.argv, &lists, &target, &s.sync)
-            .map_err(|e| anyhow!("{e}"))?
-        {
-            eprintln!("{line}");
+    let roots = std::iter::once((top, cwd, true))
+        .chain(sources.iter().map(|r| (r.as_path(), r.as_path(), false)));
+    for (root, dir, own) in roots {
+        match crate::git_deps::carry(root, dir, own, &req.argv, &lists, &target, &s.sync) {
+            Ok(Some(line)) => eprintln!("{line}"),
+            Ok(None) => {}
+            Err(crate::git_deps::Stop::NotSent(why)) => return Err(anyhow!("{why}")),
+            Err(crate::git_deps::Stop::Stale(stale)) => return Err(anyhow::Error::new(stale)),
         }
     }
     // What a `cargo install --git` fetches: the repository it names and the

@@ -16,8 +16,16 @@
 //! is missing, does not hold the revision, or the lock file is out of
 //! date, `cargo fetch` runs here first, outside the pool, with git and the
 //! checkout's own credential and URL settings and none of the account's
-//! (`fetch_env`): `--locked` for a job that passes it, else cargo updates
-//! the lock file as a build here would, and the sync sends the new one.
+//! (`fetch_env`). That fetch writes a file of a checkout only where cargo
+//! itself would by the caller's own command (`keeps_lock`): in the job's
+//! own tree, for a cargo command that passes neither `--locked` nor
+//! `--frozen`, cargo updates the lock file and the sync sends the new one.
+//! Everywhere else (a root the job reads, a wrapper's job, a `--locked`
+//! job) it runs `--locked` and writes no file of the checkout. A lock file
+//! that is out of date there ends the job before a tree is sent, and the
+//! job runs neither on a node nor here (`StaleLock`): a wrapper's own
+//! `--locked` check must see the lock file as it is, and a root is another
+//! checkout's to change.
 //! Only that entry of each source counts: another entry of the same name
 //! (a fork that holds the same commit) never does. A source that is still
 //! not here keeps the job from leaving, named in its reason. The client
@@ -74,6 +82,131 @@ pub const LIMIT: Duration = Duration::from_secs(300);
 
 /// Longest one git or ssh lookup of the deny check may take.
 const LOOKUP: Duration = Duration::from_secs(10);
+
+/// Why the fetch here leaves the lock files of a checkout as they are
+/// ([`keeps_lock`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keeps {
+    /// The checkout is a root the job reads, not the job's own tree.
+    Root,
+    /// The job's command is no cargo command: what a wrapper's inner cargo
+    /// does with a lock file is that cargo's, where the job runs.
+    Wrapper,
+    /// The job's cargo command passes `--locked` or `--frozen`.
+    Locked,
+}
+
+impl Keeps {
+    /// The words of the refusal ([`StaleLock`]).
+    fn why(self) -> &'static str {
+        match self {
+            Self::Root => "a root of the job is only read",
+            Self::Wrapper => "its command is no cargo command",
+            Self::Locked => "its command passes --locked or --frozen",
+        }
+    }
+}
+
+/// Whether `argv` is a cargo command of the caller: its first word names
+/// `cargo`. A wrapper's inner cargo (`task check`, `make`, a script) is
+/// none.
+fn is_cargo(argv: &[String]) -> bool {
+    argv.first()
+        .and_then(|a| Path::new(a).file_name())
+        .is_some_and(|n| n == "cargo")
+}
+
+/// Whether the fetch here leaves the lock files of a checkout as they are,
+/// and why. It may update one only where cargo itself would by the caller's
+/// own command: in the job's own tree (`own`), for a cargo command `argv`
+/// that passes neither `--locked` nor `--frozen`. Everywhere else the fetch
+/// runs `--locked` and writes no file of the checkout.
+pub fn keeps_lock(argv: &[String], own: bool) -> Option<Keeps> {
+    if !own {
+        Some(Keeps::Root)
+    } else if !is_cargo(argv) {
+        Some(Keeps::Wrapper)
+    } else if crate::cargo_fetch::locked(argv) {
+        Some(Keeps::Locked)
+    } else {
+        None
+    }
+}
+
+/// Whether cargo's stderr `err` says that `--locked` kept it from changing
+/// a lock file, which is then out of date against its manifest. cargo 1.98
+/// to 1.100 print `cannot update the lock file <path> because --locked was
+/// passed to prevent this`, older ones `the lock file <path> needs to be
+/// updated but --locked was passed to prevent this`. A cargo that words it
+/// another way is not taken for it: its job still does not leave and the
+/// lock file stays as it is, with cargo's own lines as the reason
+/// ([`NOT_HERE_PREFIX`]).
+pub fn says_out_of_date(err: &str) -> bool {
+    err.lines()
+        .any(|l| l.contains("the lock file") && l.contains("--locked was passed to prevent this"))
+}
+
+/// The exit code of a job that does not run because a lock file is out of
+/// date ([`StaleLock`]). Not [`crate::server::spill::INFRA_EXIT`]: nothing
+/// failed that another machine or a second try would mend, and a daemon
+/// that handed the job to a node must not queue it here again.
+pub const STALE_LOCK_EXIT: i32 = 2;
+
+/// Lock files of one checkout that are out of date against their manifests
+/// and that the fetch here may not update ([`keeps_lock`]): the job runs
+/// nowhere. As text, the one line that names them and the command that
+/// brings each up to date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleLock {
+    /// The lock files, in the order they were read; at least one.
+    pub locks: Vec<PathBuf>,
+    /// Why the fetch here does not update them.
+    pub keeps: Keeps,
+}
+
+impl std::fmt::Display for StaleLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let join = |paths: Vec<&Path>| {
+            paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let locks = join(self.locks.iter().map(PathBuf::as_path).collect());
+        let dirs = join(self.locks.iter().filter_map(|l| l.parent()).collect());
+        let (is, its, it) = if self.locks.len() == 1 {
+            ("is", "its manifest", "it")
+        } else {
+            ("are", "their manifests", "them")
+        };
+        write!(
+            f,
+            "{locks} {is} out of date against {its} and {is} not updated for this job ({}): \
+             `cargo fetch` in {dirs}, run by the owner of that checkout, brings {it} up to date",
+            self.keeps.why()
+        )
+    }
+}
+
+impl std::error::Error for StaleLock {}
+
+/// Why the git dependencies of a checkout did not reach the node
+/// ([`carry`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stop {
+    /// The remote start failed, with the reason: a source denied, not here
+    /// or not copied.
+    NotSent(String),
+    /// A lock file is out of date and the fetch here may not update it.
+    Stale(StaleLock),
+}
+
+impl From<String> for Stop {
+    fn from(why: String) -> Self {
+        Self::NotSent(why)
+    }
+}
 
 /// One `git+` source of a `Cargo.lock`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -884,11 +1017,14 @@ pub fn git_rewrite(url: &str, dir: &Path, lk: &Lookup) -> Result<Option<String>,
     c.args(["ls-remote", "--get-url", "--", url])
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0");
-    let (ok, out, tail) = run_bounded(&mut c, Instant::now() + lk.limit)
+    let (ok, out, err) = run_bounded(&mut c, Instant::now() + lk.limit)
         .map_err(|e| format!("git ls-remote --get-url {url}: {e}"))?;
     let got = out.trim();
     if !ok || got.is_empty() {
-        return Err(format!("git ls-remote --get-url {url} failed: {tail}"));
+        return Err(format!(
+            "git ls-remote --get-url {url} failed: {}",
+            last_lines(&err)
+        ));
     }
     Ok((got != url).then(|| got.to_string()))
 }
@@ -902,10 +1038,10 @@ pub fn ssh_hostname(host: &str, lk: &Lookup) -> Result<Option<String>, String> {
     }
     let mut c = program(&lk.ssh);
     c.arg("-G").arg(host);
-    let (ok, out, tail) = run_bounded(&mut c, Instant::now() + lk.limit)
+    let (ok, out, err) = run_bounded(&mut c, Instant::now() + lk.limit)
         .map_err(|e| format!("ssh -G {host}: {e}"))?;
     if !ok {
-        return Err(format!("ssh -G {host} failed: {tail}"));
+        return Err(format!("ssh -G {host} failed: {}", last_lines(&err)));
     }
     let name = out
         .lines()
@@ -1284,8 +1420,15 @@ pub struct Wanted {
     pub rev: String,
 }
 
+/// The last three lines of a command's stderr `err` that are not empty, as
+/// one line: what a reason quotes of it.
+fn last_lines(err: &str) -> String {
+    let lines: Vec<&str> = err.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(3)..].join(" / ")
+}
+
 /// Runs a command with stdout and stderr read, killed at `deadline`;
-/// `(success, stdout, last stderr lines)`.
+/// `(success, stdout, stderr)`.
 fn run_bounded(cmd: &mut Command, deadline: Instant) -> Result<(bool, String, String), String> {
     let mut child = cmd
         .stdin(Stdio::null())
@@ -1309,10 +1452,8 @@ fn run_bounded(cmd: &mut Command, deadline: Instant) -> Result<(bool, String, St
     let st = sync::watch(&mut child, None, deadline, left);
     let out = r_out.join().unwrap_or_default();
     let err = r_err.join().unwrap_or_default();
-    let lines: Vec<&str> = err.lines().filter(|l| !l.trim().is_empty()).collect();
-    let tail = lines[lines.len().saturating_sub(3)..].join(" / ");
     match st {
-        Ok(st) => Ok((st.success(), out, tail)),
+        Ok(st) => Ok((st.success(), out, err)),
         Err(stop) => Err(stop.to_string()),
     }
 }
@@ -1554,8 +1695,13 @@ pub struct Prepared {
     pub wanted: Vec<Wanted>,
     /// Each git source that is not here after the fetch, with why.
     pub missing: Vec<String>,
-    /// The lock files the fetch here changed.
+    /// The lock files the fetch here changed. None of a fetch that is
+    /// `locked`.
     pub updated: Vec<PathBuf>,
+    /// The lock files a `locked` fetch found out of date against their
+    /// manifests ([`says_out_of_date`]) and left as they are. Their sources
+    /// are in `missing` too.
+    pub stale: Vec<PathBuf>,
 }
 
 /// The database entries the lock files of `pending` name, each the one
@@ -1563,9 +1709,12 @@ pub struct Prepared {
 /// database `db`. A lock file whose entries cargo cannot name offline, that
 /// lack a revision, or that is out of date gets one `cargo fetch` here
 /// with `cargo` (the job's cargo and toolchain) and `env` (`fetch_env`),
-/// outside the pool: `--locked` when the job is `locked`, else cargo
-/// updates the lock file as it would in a build here, and its sources are
-/// read again. Every source that is still not here is in `missing`.
+/// outside the pool: `--locked` when the fetch may write no lock file
+/// (`locked`: [`keeps_lock`], or the lock file of a repository a
+/// `cargo install --git --locked` names), else cargo updates the lock file
+/// as the caller's cargo command here would, and its sources are read
+/// again. Every source that is still not here is in `missing`, and every
+/// lock file a `locked` fetch found out of date in `stale`.
 pub fn prepare(
     pending: &[Pending],
     db: &Path,
@@ -1612,10 +1761,13 @@ pub fn prepare(
             let mut c = cargo_for(cargo, d, crate::cargo_fetch::fetch_args(locked), env);
             let failed = match run_bounded(&mut c, deadline) {
                 Ok((true, _, _)) => None,
-                Ok((false, _, tail)) => Some(tail),
-                Err(e) => Some(e),
+                Ok((false, _, err)) => Some((last_lines(&err), locked && says_out_of_date(&err))),
+                Err(e) => Some((e, false)),
             };
-            if let Some(why) = failed {
+            if let Some((why, stale)) = failed {
+                if stale {
+                    p.stale.push(lock.clone());
+                }
                 let why = format!("{what} in {} failed: {why}", dir.display());
                 p.missing.extend(
                     d.unlocked
@@ -1745,11 +1897,12 @@ fn ask_node(
         .arg(r.remote_slot)
         .arg("__cargo-git")
         .args(probe_words(wanted));
-    let (ok, out, tail) = run_bounded(&mut c, deadline)?;
+    let (ok, out, err) = run_bounded(&mut c, deadline)?;
     if !ok {
         return Err(format!(
-            "{} did not say which it holds (an older slot there?): {tail}",
-            r.host
+            "{} did not say which it holds (an older slot there?): {}",
+            r.host,
+            last_lines(&err)
         ));
     }
     missing_of(&out, wanted)
@@ -1816,22 +1969,27 @@ fn pending(top: &Path, locks: &Locks, cargo: &[String], deadline: Instant) -> Ve
 /// lock file does not name yet, is fetched here first (`prepare`, with the
 /// checkout's own git settings), and is in the node's database when the
 /// job leaves; an error names each one that cannot be, and the job does
-/// not leave. A lock file the fetch updated is read again, and its sources
-/// pass the deny check before they are sent. The sources it copies are
-/// checked against `lists` again first. `argv` names the cargo whose fetch
-/// fills this machine's database, and whether it is `--locked`.
+/// not leave. `own` says that the checkout is the job's own tree, not
+/// another root it reads. The fetch updates a lock file only there, and
+/// only for a cargo command `argv` without `--locked` or `--frozen`
+/// ([`keeps_lock`]): that file is read again, and its sources pass the deny
+/// check before they are sent. Everywhere else a lock file that is out of
+/// date is left as it is and ends the job ([`Stop::Stale`]). The sources it
+/// copies are checked against `lists` again first. `argv` also names the
+/// cargo whose fetch fills this machine's database.
 pub fn carry(
     top: &Path,
     cwd: &Path,
+    own: bool,
     argv: &[String],
     lists: &DenyLists,
     r: &sync::Remote<'_>,
     b: &sync::Bounds,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, Stop> {
     let mut locks = checkout(top, cwd);
     let lk = Lookup::here();
     if let Some(why) = check_with(&locks, lists, &lk) {
-        return Err(why);
+        return Err(why.into());
     }
     if locks.dirs.is_empty() {
         return Ok(None);
@@ -1839,20 +1997,13 @@ pub fn carry(
     let t0 = Instant::now();
     let deadline = t0 + LIMIT;
     // The job's own cargo and `+toolchain` when it is a cargo command; a
-    // wrapper's inner cargo is the one on `PATH`, and may update the lock
-    // file as a build here would.
-    let is_cargo = argv
-        .first()
-        .and_then(|a| Path::new(a).file_name())
-        .is_some_and(|n| n == "cargo");
-    let (cargo, locked) = if is_cargo {
-        (
-            crate::cargo_fetch::cargo_of(argv),
-            crate::cargo_fetch::locked(argv),
-        )
+    // wrapper's inner cargo is the one on `PATH`.
+    let cargo = if is_cargo(argv) {
+        crate::cargo_fetch::cargo_of(argv)
     } else {
-        (vec!["cargo".to_string()], false)
+        vec!["cargo".to_string()]
     };
+    let keeps = keeps_lock(argv, own);
     let pending = pending(top, &locks, &cargo, deadline);
     if pending.is_empty() {
         return Ok(None);
@@ -1863,24 +2014,32 @@ pub fn carry(
             .as_ref()
             .map_err(|e| format!("{NOT_HERE_PREFIX}{e}"))?,
     );
-    let p = prepare(&pending, &db, &cargo, &env, locked, deadline);
+    let p = prepare(&pending, &db, &cargo, &env, keeps.is_some(), deadline);
     for f in &p.updated {
         eprintln!(
             "slot: git dependencies: {} updated {}",
-            crate::cargo_fetch::label(locked),
+            crate::cargo_fetch::label(false),
             f.display()
         );
     }
+    if let Some(keeps) = keeps
+        && !p.stale.is_empty()
+    {
+        return Err(Stop::Stale(StaleLock {
+            locks: p.stale,
+            keeps,
+        }));
+    }
     if !p.missing.is_empty() {
-        return Err(format!("{NOT_HERE_PREFIX}{}", p.missing.join("; ")));
+        return Err(format!("{NOT_HERE_PREFIX}{}", p.missing.join("; ")).into());
     }
     if !p.updated.is_empty() {
         locks = checkout(top, cwd);
         if let Some(why) = check_with(&locks, lists, &lk) {
-            return Err(why);
+            return Err(why.into());
         }
     }
-    send(&p.wanted, &db, &locks, &lk, r, b, t0, deadline)
+    send(&p.wanted, &db, &locks, &lk, r, b, t0, deadline).map_err(Stop::NotSent)
 }
 
 /// Puts `wanted` into the node's database: asks the node which entries it
@@ -1964,6 +2123,128 @@ mod tests {
         );
         assert!(parse_lock("not toml [").is_err());
         assert!(Source::parse("git+https://x/y#short").is_none());
+    }
+
+    /// The fetch here may update a lock file only in the job's own tree,
+    /// for a cargo command that passes neither `--locked` nor `--frozen`:
+    /// where cargo itself would by the caller's own command.
+    #[test]
+    fn only_an_unlocked_cargo_command_in_the_jobs_own_tree_may_update_a_lock_file() {
+        let v =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+        for may in [
+            &["cargo", "build"][..],
+            &["/usr/bin/cargo", "+nightly", "test", "-p", "x"],
+            &["cargo", "test", "--", "--locked"],
+        ] {
+            assert_eq!(keeps_lock(&v(may), true), None, "{may:?}");
+            assert_eq!(keeps_lock(&v(may), false), Some(Keeps::Root), "{may:?}");
+        }
+        for wrapper in [
+            &["task", "check"][..],
+            &["make"],
+            &["npx", "vitest", "run"],
+            &["sh", "-c", "cargo build"],
+            &["cargo-nextest", "run"],
+        ] {
+            assert_eq!(
+                keeps_lock(&v(wrapper), true),
+                Some(Keeps::Wrapper),
+                "{wrapper:?}"
+            );
+            assert_eq!(
+                keeps_lock(&v(wrapper), false),
+                Some(Keeps::Root),
+                "{wrapper:?}"
+            );
+        }
+        for locked in [
+            &["cargo", "build", "--locked"][..],
+            &["cargo", "--frozen", "test"],
+            &[
+                "cargo", "+nightly", "clippy", "--locked", "--", "-D", "warnings",
+            ],
+        ] {
+            assert_eq!(
+                keeps_lock(&v(locked), true),
+                Some(Keeps::Locked),
+                "{locked:?}"
+            );
+            assert_eq!(
+                keeps_lock(&v(locked), false),
+                Some(Keeps::Root),
+                "{locked:?}"
+            );
+        }
+        assert_eq!(keeps_lock(&[], true), Some(Keeps::Wrapper));
+    }
+
+    /// cargo's own words for a lock file `--locked` kept it from changing,
+    /// in the wording of cargo 1.98 to 1.100 and in the older one; a fetch
+    /// that fails for another reason is not taken for it.
+    #[test]
+    fn cargo_says_that_locked_kept_it_from_changing_a_lock_file() {
+        for stale in [
+            "    Updating git repository `file:///srv/forge/dep.git`\n\
+             error: cannot update the lock file /srv/app/Cargo.lock because --locked was passed to prevent this\n\
+             help: to generate the lock file without accessing the network, remove the --locked flag and use --offline instead.\n",
+            "error: the lock file /srv/app/Cargo.lock needs to be updated but --locked was passed to prevent this\n\
+             If you want to try to generate the lock file without accessing the network, remove the --locked flag and use --offline instead.\n",
+        ] {
+            assert!(says_out_of_date(stale), "{stale}");
+        }
+        for other in [
+            "",
+            "error: failed to get `dep` as a dependency of package `app v0.1.0 (/srv/app)`\n\
+             Caused by:\n  failed to load source for dependency `dep`\n\
+             Caused by:\n  Unable to update file:///srv/forge/dep.git\n",
+            "error: failed to parse lock file at: /srv/app/Cargo.lock\n",
+            "warning: --locked was passed to prevent this\n",
+        ] {
+            assert!(!says_out_of_date(other), "{other}");
+        }
+    }
+
+    /// The refusal is one line that names each lock file, says it is out of
+    /// date against its manifest, why it is not updated, and the command
+    /// that brings it up to date in its directory.
+    #[test]
+    fn the_refusal_names_each_lock_file_and_the_command_in_its_directory() {
+        let one = StaleLock {
+            locks: vec![PathBuf::from("/srv/u/specs/tools/Cargo.lock")],
+            keeps: Keeps::Root,
+        };
+        assert_eq!(
+            one.to_string(),
+            "/srv/u/specs/tools/Cargo.lock is out of date against its manifest and is not \
+             updated for this job (a root of the job is only read): `cargo fetch` in \
+             /srv/u/specs/tools, run by the owner of that checkout, brings it up to date"
+        );
+        let two = StaleLock {
+            locks: vec![
+                PathBuf::from("/srv/app/Cargo.lock"),
+                PathBuf::from("/srv/app/tools/Cargo.lock"),
+            ],
+            keeps: Keeps::Wrapper,
+        };
+        assert_eq!(
+            two.to_string(),
+            "/srv/app/Cargo.lock, /srv/app/tools/Cargo.lock are out of date against their \
+             manifests and are not updated for this job (its command is no cargo command): \
+             `cargo fetch` in /srv/app, /srv/app/tools, run by the owner of that checkout, brings \
+             them up to date"
+        );
+        let locked = StaleLock {
+            locks: vec![PathBuf::from("/srv/app/Cargo.lock")],
+            keeps: Keeps::Locked,
+        };
+        assert!(
+            locked
+                .to_string()
+                .contains("(its command passes --locked or --frozen)"),
+            "{locked}"
+        );
+        assert!(!two.to_string().contains('\n'));
     }
 
     #[test]

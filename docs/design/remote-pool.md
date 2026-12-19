@@ -701,10 +701,22 @@ the exact source URL it was made from. A lock file without a `git+` source count
 workspace member has a git dependency (`cargo metadata --no-deps --offline`, asked only when a
 manifest the sync sends has a `git` key): the manifest changed and the lock file did not. It runs
 `cargo fetch` on the workstation for a lock file whose locked revision is in no such entry, or
-that is out of date (outside the pool, `SLOT_SHIM_OFF=1`), before the trees are synced: with
-`--locked` when the job passes `--locked` or `--frozen`, else cargo updates the lock file as a
-build on the workstation would, the client reads its sources again and passes them through the
-deny check, and the sync sends the new file. That fetch uses git (`CARGO_NET_GIT_FETCH_WITH_CLI`)
+that is out of date (outside the pool, `SLOT_SHIM_OFF=1`), before the trees are synced. The
+fetch writes a tracked file only where cargo itself would have, by the caller's own command
+(`git_deps::keeps_lock`): in the job's own tree, for a cargo command that passes neither
+`--locked` nor `--frozen`, cargo updates the lock file as that command on the workstation would,
+the client reads its sources again and passes them through the deny check, and the sync sends
+the new file. In every other case (a root that is not the job's tree, a job whose command is no
+cargo command, a `--locked` or `--frozen` cargo command) it runs `--locked` and writes no file
+of the checkout; a lock file cargo then reports as out of date (`git_deps::says_out_of_date`,
+cargo's own message for `--locked`) ends the job with exit 2 and one line that names the file
+and the command that brings it up to date (`git_deps::StaleLock`), whatever
+`SLOT_REMOTE_FALLBACK` says, and a job the daemon handed to a node is not queued on the
+workstation again: the exit is not the one of a failed remote start. Up to 0.65.1 the fetch ran
+unlocked for every job without `--locked`, in a root too: it left another checkout with
+uncommitted changes, and a wrapper's own `cargo metadata --locked` check passed on a lock file
+the client had rewritten first (decided 2026-12-19). That fetch uses git
+(`CARGO_NET_GIT_FETCH_WITH_CLI`)
 with only the checkout's own `credential.*` and `url.*` settings (`git config --local`) as
 configuration of git's command (`GIT_CONFIG_COUNT`, replacing the caller's), and no file of the
 account or the system (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`), no caller's
