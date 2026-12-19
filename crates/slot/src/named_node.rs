@@ -151,14 +151,16 @@ pub fn other_host(
         return Some(Unproven::NoFile);
     };
     let at = file.display();
-    let unread =
-        |e: &str| Unproven::Unread(format!("the host of {node} cannot be read ({e})"));
+    let unread = |e: &str| Unproven::Unread(format!("the host of {node} cannot be read ({e})"));
     let registry = match load(file) {
         Ok(registry) => registry,
         Err(e) => return Some(unread(&spill::first_line(&e))),
     };
-    let no_entry =
-        || Unproven::NoEntry(format!("no [remote.{node}] entry says that this is its host ({at})"));
+    let no_entry = || {
+        Unproven::NoEntry(format!(
+            "no [remote.{node}] entry says that this is its host ({at})"
+        ))
+    };
     let Some(entry) = registry.nodes.iter().find(|n| n.name == node) else {
         return Some(no_entry());
     };
@@ -240,9 +242,9 @@ impl Unproven {
     /// mend.
     pub fn way_on(&self, node: &str) -> String {
         match self {
-            Self::Other(_) => format!(
-                "`eval \"$({ENV}={node} slot nodes route)\"` reads the route of {node}"
-            ),
+            Self::Other(_) => {
+                format!("`eval \"$({ENV}={node} slot nodes route)\"` reads the route of {node}")
+            }
             Self::NoEntry(_) => format!(
                 "Add a [remote.{node}] entry with its ssh line to that file (`slot nodes add`), \
                  or name a node the file has"
@@ -437,9 +439,8 @@ mod tests {
                     [remote.spaced]\nssh = \"ssh -o 'ProxyCommand=ssh -W %h:%p jump' \
                     build.example\"\n";
         let load = |_: &Path| hostconfig::parse_registry(text);
-        let words = |line: &str| -> Vec<String> {
-            line.split_whitespace().map(String::from).collect()
-        };
+        let words =
+            |line: &str| -> Vec<String> { line.split_whitespace().map(String::from).collect() };
         let (first, second) = (words("ssh -p 2201"), words("ssh -p 2202"));
         let (first, second) = (first.as_slice(), second.as_slice());
         assert_eq!(
