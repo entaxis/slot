@@ -169,13 +169,18 @@ with 3. It runs on this machine's daemon instead only when the caller set
 - A job whose caller named its node (`SLOT_NODE=<node> slot …`) runs on that node or nowhere,
   whatever `SLOT_REMOTE_FALLBACK` says. Exit 2 and one line that starts `slot: SLOT_NODE names
   <node>`: the job does not go to a node (the tree may not leave, `.slot.toml` lists the command
-  as local, `--needs`, no route was read), or `SLOT_HOST` is not that node's host. Exit 3: its
-  start on the node failed. `--here` still keeps such a job on this machine.
+  as local, `--needs`, no route was read), or the route in the environment (`SLOT_HOST`,
+  `SLOT_SSH`, `SLOT_REMOTE`) is not that node's by the host configuration file; the line names
+  the way on, `eval "$(SLOT_NODE=<node> slot nodes route)"` where the file has the node. Exit 3:
+  its start on the node failed. `--here` still keeps such a job on this machine.
 - A `Cargo.lock` with a git dependency that is out of date against its manifest, in the tree or
   in a root the job names, ends every remote job that may not update it (`slot task …`, `slot
   cargo … --locked`) with exit 2 and one line that names the file and the command that brings
   it up to date: `slot cargo fetch` in its directory, run by the owner of that checkout. The
-  job ran nowhere.
+  job ran nowhere, with one exception: a job whose caller named no node and that this machine's
+  daemon handed to a node is queued on this machine again and runs there (`slot: node <node>
+  did not run job <id> (exit 3); queued here again`). A warm-up the daemon handed on is not
+  queued again and builds nowhere.
 
 - Only the toolchain's own variables (for cargo: `CARGO_*` except `CARGO_TARGET_DIR`,
   `CARGO_HOME` and `CARGO_BUILD_JOBS`, plus `RUSTFLAGS` and the like) and the names listed in

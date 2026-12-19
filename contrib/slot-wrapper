@@ -3,7 +3,9 @@
 # installed as `slot` in the shims directory that agent shells put first on PATH
 # (~/.local/share/slot/shims/slot), ahead of the real binary (~/.local/bin/slot); its helpers
 # tree-cd.sh, env-names.sh and refusal-log.sh go to ~/.local/share/slot/ (`task node-wrapper`).
-# contrib/slot-wrapper.test.sh checks each behaviour below.
+# contrib/slot-wrapper.test.sh checks the behaviours below, except the one of a named node
+# (SLOT_NODE): it has no case with a name. The binary's tests check that one
+# (crates/slot-cli/tests/remote_sync/named_node.rs).
 #
 # While node mode is switched on (~/.config/slot/remote-node.env exists), every job runs on a
 # node. No local rerun.
@@ -15,9 +17,11 @@
 # - a SLOT_NODE of the caller's own (not the SLOT_PLACED of a route) names the job's node: the
 #   binary runs it there or nowhere. A job this script keeps from the route (a never-sync rule,
 #   the home directory, ~/.cache, `--needs`, node mode off) is then refused by the binary with
-#   exit 2 and the reason; `--here` and `--local` still run it here. With SLOT_HOST exported
-#   already this script passes the call on as it is, and the binary refuses it unless that host
-#   is the named node's.
+#   exit 2 and the reason; `--here` and `--local` still run it here. A compile under ~/.cache is
+#   the exception: while node mode is on this script refuses it itself, with exit 3, before the
+#   binary sees it, named node or not. With SLOT_HOST exported already this script passes the
+#   call on as it is, and the binary refuses it unless the exported route (SLOT_HOST, SLOT_SSH,
+#   SLOT_REMOTE) is the named node's.
 # - after a node job, the client copies back what the job wrote and deletes here what it deleted
 #   (SLOT_RETURN_SYNC, on unless the caller set it to 0).
 # - the sync itself (what is sent, the upload cap and slots, which files it deletes while another
@@ -226,7 +230,9 @@ $sw_h1
   slot --here <cmd>   run in this host's pool (a step that needs this host's credentials)
   slot --local <cmd>  run here, outside the node
   slot --needs gpu <cmd>  run where the device is: this host, or a node that has it
-  Jobs under ~/.cache always run here.
+  SLOT_NODE=<node> slot <cmd>  run on that node or nowhere: a job that does not go there
+                      (--needs, a job under ~/.cache, a tree that may not leave) is refused, exit 2
+  Jobs under ~/.cache run here, unless they name a node. A compile there is refused (exit 3).
 A job waits, and never runs here instead, while:
   - $sw_h2 (prints "waiting for $sw_node: <reason>")
   - its tree's rust, go or node toolchain differs on $sw_node (at most ${SLOT_PARITY_WAIT_S:-300} s, then exit 3)

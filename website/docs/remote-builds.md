@@ -822,9 +822,10 @@ source, so an entry of another URL with the same name and revision is never take
 missing from this machine's cargo git database (`$CARGO_HOME/git/db`), or a lock file that is out
 of date, gets `cargo fetch` there, outside the pool:
 
-- It writes a lock file only in the job's own tree, and only for a cargo command of your own
-  that passes neither `--locked` nor `--frozen` (`slot cargo build`, the shim's `cargo test`).
-  There cargo updates a lock file that is out of date, and says so; the sync then sends the new
+- It writes a lock file only in the job's own tree, and only for a job whose own command is a
+  cargo command that passes neither `--locked` nor `--frozen`: `slot cargo build`, the shim's
+  `cargo test`, and the `cargo test --no-run` of a [warm-up](#warm-the-node-after-a-merge),
+  which nobody typed. There cargo updates a lock file that is out of date, and says so; the sync then sends the new
   lock file:
 
   ```text
@@ -919,11 +920,12 @@ this machine (`--here`, a tree that never leaves), which is cargo's own fetch.
 
 One job still runs: a job whose caller named no node and that this machine's daemon
 [handed to a node](#hand-queued-jobs-to-a-node). Its start on the node prints the same line,
-ending with the node the tree did not go to, and the daemon queues the job here again, where it
+ending with the host the tree did not go to (the node's `SLOT_HOST`, the last word of its `ssh`
+line; the daemon's own line names the node), and the daemon queues the job here again, where it
 runs as it would without a node:
 
 ```text
-slot: /srv/work/app/Cargo.lock is out of date against its manifest and is not updated for this job (its command is no cargo command): `slot cargo fetch` in /srv/work/app, run by the owner of that checkout, brings it up to date; the tree is not synced to build-2
+slot: /srv/work/app/Cargo.lock is out of date against its manifest and is not updated for this job (its command is no cargo command): `slot cargo fetch` in /srv/work/app, run by the owner of that checkout, brings it up to date; the tree is not synced to build-2.example
 slot: node build-2 did not run job 4812 (exit 3); queued here again
 slot: job 4812 runs on this machine: sent back by a node
 ```

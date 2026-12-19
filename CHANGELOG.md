@@ -10,9 +10,10 @@
   the job only named with `--root`, which was left with uncommitted changes, and before a
   wrapper's job (`slot task gate`), whose own `cargo metadata --locked` check then passed on a
   commit whose lock file was out of date. The fetch now writes a lock file only in the job's own
-  tree, and only for a cargo command of the caller's own that passes neither `--locked` nor
-  `--frozen` (`slot cargo build`, the shim's `cargo test`), with the same line as before. That
-  is every such cargo command, also one that writes no lock file itself (`slot cargo fmt`), and
+  tree, and only for a job whose own command is a cargo command that passes neither `--locked`
+  nor `--frozen` (`slot cargo build`, the shim's `cargo test`, and the `cargo test --no-run` of
+  a warm-up, which no caller typed), with the same line as before. That is every such cargo
+  command, also one that writes no lock file itself (`slot cargo fmt`), and
   every lock file of the tree that has a git dependency, also one the command does not read (a
   nested workspace's). In every other case (a root that is not the job's tree; a job whose
   command is no cargo command, such as `task`, `make` or `npx`; a cargo command with `--locked`
@@ -27,7 +28,8 @@
   The roots are read before the job's own tree, so a cargo job that ends for a root's lock file
   has not updated its own. Such a job runs nowhere, also with `SLOT_REMOTE_FALLBACK=local`. One
   case runs: a job whose caller named no node and that this machine's daemon handed to a node.
-  Its start there prints the line, ending `; the tree is not synced to <node>`, and the daemon
+  Its start there prints the line, ending `; the tree is not synced to <host>` with the node's
+  host (`SLOT_HOST`, the last word of its ssh line, not the node's name), and the daemon
   queues the job here again (`slot: node <node> did not run job <id> (exit 3); queued here
   again`), where it runs as it would without a node. A warm-up the daemon handed to a node does
   not come back: it exists to warm the node's cache, and on this machine it would only add load.
