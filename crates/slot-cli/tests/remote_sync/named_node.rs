@@ -782,6 +782,160 @@ fn a_named_node_that_is_not_the_exported_host() {
     assert!(!err.contains("SLOT_NODE"), "{err}");
 }
 
+/// The job of [`says`] `word` went to the node and ran there: exit 0, the
+/// sync and the command's line in its output, no line about this machine or
+/// about `SLOT_NODE`, and the node got calls.
+fn ran_on_the_node(c: &Caller, word: &str, named: bool) {
+    let calls = c.node_calls();
+    let cmd = says(word);
+    let out = c.run(&cmd.each_ref().map(String::as_str), named);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{word}: {err}");
+    assert!(err.contains("slot: synced to node"), "{word}: {err}");
+    assert!(err.lines().any(|l| l == word), "{word}: {err}");
+    assert_eq!(said(&err), [""; 0], "{word}: {err}");
+    assert!(!err.contains("SLOT_NODE"), "{word}: {err}");
+    assert_eq!(c.job(word)["local_reason"], "", "{word}");
+    assert_ne!(c.node_calls(), calls, "{word}: the node got no call");
+}
+
+/// A named job that goes to its node runs there: the registry's entry of
+/// the node has the host of the call, as after `eval "$(slot nodes
+/// route)"` with a `SLOT_NODE` of the caller's own.
+#[test]
+fn a_named_job_that_reaches_its_node_runs_there() {
+    let d = Daemon::start();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let ssh = forced_ssh(&root, &d, "");
+    let tree = checkout(&root, "tree", None);
+    let file = registry(&root, "cluster.toml", &ssh, &[(NODE, "node")]);
+    let env = [("SLOT_CLUSTER_FILE", file.to_str().unwrap())];
+    let c = Caller {
+        d: &d,
+        ssh: &ssh,
+        cwd: &tree,
+        opts: &[],
+        env: &env,
+        host: true,
+    };
+    ran_on_the_node(&c, "named-sent", true);
+}
+
+/// A node `slot nodes route` chose by itself is not named: the wrapper's
+/// `eval` exports `SLOT_NODE` and `SLOT_PLACED` with the same name beside
+/// the route. Such a job keeps slot's routing. With a reason to stay (a
+/// tree on the never-sync list, a command `.slot.toml` lists as local) it
+/// runs on this machine and says why; without one it goes to the node. No
+/// registry is read for it.
+#[test]
+fn a_node_the_route_placed_is_not_named() {
+    let d = Daemon::start();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let ssh = forced_ssh(&root, &d, "");
+    let placed = [("SLOT_NODE", NODE), ("SLOT_PLACED", NODE)];
+    let listed = checkout(&root, "listed", None);
+    config(&d, "remote-deny", &format!("{}\n", listed.display()));
+    let c = Caller {
+        d: &d,
+        ssh: &ssh,
+        cwd: &listed,
+        opts: &[],
+        env: &placed,
+        host: true,
+    };
+    let reason = format!("never sync: {}", listed.display());
+    let err = runs_here(&c, "placed-listed", &reason);
+    assert!(!err.contains("SLOT_NODE"), "{err}");
+    assert_eq!(c.node_calls(), "", "the node got a call");
+
+    let local = checkout(&root, "local", None);
+    std::fs::write(local.join(".slot.toml"), "local = [\"sh -c\"]\n").unwrap();
+    let c = Caller { cwd: &local, ..c };
+    let err = runs_here(&c, "placed-local", "local requested");
+    assert!(!err.contains("SLOT_NODE"), "{err}");
+    assert_eq!(c.node_calls(), "", "the node got a call");
+
+    let tree = checkout(&root, "tree", None);
+    let c = Caller { cwd: &tree, ..c };
+    ran_on_the_node(&c, "placed-sent", false);
+}
+
+/// The client a daemon starts for a job it hands to a node (`SLOT_SPILLED`
+/// with `SLOT_PHASES_FILE`) and the one of a warm-up (`slot run --warm`)
+/// carry the environment of the job's caller, a `SLOT_NODE` of its own
+/// included. The rule does not reach them: the node is the daemon's
+/// choice. The same call from a caller is refused (no registry names the
+/// host); the handed client and the warm-up go to the node, and a handed
+/// client whose tree may not leave ends as a start that failed (exit 3),
+/// which its daemon queues here again.
+#[test]
+fn a_client_the_daemon_started_is_not_held_to_its_callers_node() {
+    let d = Daemon::start();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let ssh = forced_ssh(&root, &d, "");
+    let tree = checkout(&root, "tree", None);
+    let c = Caller {
+        d: &d,
+        ssh: &ssh,
+        cwd: &tree,
+        opts: &[],
+        env: &[],
+        host: true,
+    };
+    let cmd = says("callers-own");
+    refused_with(
+        &c,
+        &cmd.each_ref().map(String::as_str),
+        "callers-own",
+        &host_refusal(
+            "no host configuration file says that this is its host (SLOT_CLUSTER_FILE=off)",
+        ),
+    );
+
+    let phases = root.join("phases");
+    let handed = [
+        ("SLOT_SPILLED", "1"),
+        ("SLOT_PHASES_FILE", phases.to_str().unwrap()),
+    ];
+    let c = Caller { env: &handed, ..c };
+    ran_on_the_node(&c, "handed-sent", true);
+
+    let listed = checkout(&root, "listed", None);
+    config(&d, "remote-deny", &format!("{}\n", listed.display()));
+    let kept = Caller { cwd: &listed, ..c };
+    let calls = kept.node_calls();
+    let cmd = says("handed-listed");
+    let out = kept.run(&cmd.each_ref().map(String::as_str), true);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert_eq!(
+        err.lines().collect::<Vec<_>>(),
+        [format!(
+            "slot: never sync: {}: the tree is not synced to node",
+            listed.display()
+        )],
+        "{err}"
+    );
+    assert!(!kept.jobs().contains("handed-listed"), "a daemon ran it");
+    assert_eq!(kept.node_calls(), calls, "the node got a call");
+
+    // A warm-up: the node's daemon runs it without the client.
+    let warm = Caller {
+        opts: &["run", "--warm", "--"],
+        env: &[],
+        ..c
+    };
+    let cmd = says("warm-sent");
+    let out = warm.run(&cmd.each_ref().map(String::as_str), true);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(!err.contains("SLOT_NODE"), "{err}");
+    assert_eq!(warm.job("warm-sent")["local_reason"], "", "{err}");
+}
+
 /// A daemon whose cluster file names a node that takes jobs and never
 /// answers.
 fn daemon_with_a_node(root: &Path) -> Daemon {

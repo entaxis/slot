@@ -45,6 +45,11 @@ fn request(args: &[&str], env: &[(&str, &str)]) -> Option<Request> {
         .env("SLOT_SOCKET", &socket)
         .env_remove("SLOT_JOB")
         .env_remove("SLOT_HOST")
+        // A node the caller of the tests named and the mark of its route
+        // are not a test's, here and in `unreachable_host`: a client with a
+        // node named runs on that node or nothing.
+        .env_remove("SLOT_NODE")
+        .env_remove("SLOT_PLACED")
         .env_remove("SLOT_TOKENS")
         .env_remove("SLOT_PRIORITY")
         .current_dir(dir.path())
@@ -168,6 +173,8 @@ fn unreachable_host(env: &[(&str, &str)]) -> (i32, String, Option<Request>) {
         .env("HOME", &home)
         .env("XDG_RUNTIME_DIR", dir.path())
         .env_remove("SLOT_JOB")
+        .env_remove("SLOT_NODE")
+        .env_remove("SLOT_PLACED")
         .env_remove("SLOT_SPILLED")
         .env_remove("SLOT_REMOTE_FALLBACK")
         .current_dir(&tree)

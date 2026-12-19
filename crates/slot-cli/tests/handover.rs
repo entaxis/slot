@@ -82,6 +82,11 @@ impl Daemon {
             .env("SLOT_SOCKET", self.socket())
             .env_remove("SLOT_JOB")
             .env_remove("SLOT_HOST")
+            // A node the caller of the tests named and the mark of its
+            // route are not a test's, here and in every client below: a
+            // client with a node named and no `SLOT_HOST` runs nothing.
+            .env_remove("SLOT_NODE")
+            .env_remove("SLOT_PLACED")
             .current_dir(self.dir.path())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -649,6 +654,8 @@ fn a_handed_over_job_keeps_its_run_time_limit_and_its_start() {
         .env("SLOT_TIMEOUT", "5")
         .env_remove("SLOT_JOB")
         .env_remove("SLOT_HOST")
+        .env_remove("SLOT_NODE")
+        .env_remove("SLOT_PLACED")
         .current_dir(d.dir.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -709,6 +716,8 @@ fn the_bound_per_job_holds_across_a_reload() {
             .args(["--http", &addr.to_string()])
             .env_remove("SLOT_JOB")
             .env_remove("SLOT_HOST")
+            .env_remove("SLOT_NODE")
+            .env_remove("SLOT_PLACED")
             .output()
             .unwrap();
         (
@@ -801,6 +810,8 @@ fn the_cpu_limit_holds_across_a_reload() {
             .args(["--http", &addr.to_string()])
             .env_remove("SLOT_JOB")
             .env_remove("SLOT_HOST")
+            .env_remove("SLOT_NODE")
+            .env_remove("SLOT_PLACED")
             .output()
             .unwrap();
         (
@@ -980,6 +991,8 @@ fn caller_with_soft_nofile(d: &Daemon, soft: u64, script: &str) -> Child {
         .env("SLOT_SOCKET", d.socket())
         .env_remove("SLOT_JOB")
         .env_remove("SLOT_HOST")
+        .env_remove("SLOT_NODE")
+        .env_remove("SLOT_PLACED")
         .current_dir(d.dir.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

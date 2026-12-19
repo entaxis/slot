@@ -30,6 +30,8 @@ fn a_remote_cargo_tests_records_name_its_sync_phases_and_seed() {
         .env("SLOT_UPLOAD_BWLIMIT", "0")
         .env("SLOT_PHASES_FILE", &report)
         .env_remove("SLOT_JOB")
+        .env_remove("SLOT_NODE")
+        .env_remove("SLOT_PLACED")
         .env_remove("SLOT_REMOTE_SAME_PATH")
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_TARGET")

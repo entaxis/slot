@@ -83,6 +83,8 @@ fn run_app(d: &Daemon, ssh: &Path, cwd: &Path) -> Output {
         .env("SLOT_CLUSTER_FILE", "off")
         .env("XDG_CONFIG_HOME", d.dir.path().join("config"))
         .env_remove("SLOT_JOB")
+        .env_remove("SLOT_NODE")
+        .env_remove("SLOT_PLACED")
         .env_remove("SLOT_REMOTE_SAME_PATH")
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_TARGET")
