@@ -114,11 +114,12 @@ fn refused_cmd(c: &Caller, cmd: &[&str], word: &str, why: &str) {
 /// host)`, each reached by `ssh`: the registry a client reads the host of a
 /// named node from. The stand-in node's `SLOT_HOST` is `node`.
 fn registry(root: &Path, name: &str, ssh: &Path, entries: &[(&str, &str)]) -> PathBuf {
+    use std::fmt::Write as _;
     let file = root.join(name);
-    let text: String = entries
-        .iter()
-        .map(|(node, host)| format!("[remote.{node}]\nssh = \"{} {host}\"\n", ssh.display()))
-        .collect();
+    let mut text = String::new();
+    for (node, host) in entries {
+        let _ = writeln!(text, "[remote.{node}]\nssh = \"{} {host}\"", ssh.display());
+    }
     std::fs::write(&file, text).unwrap();
     file
 }

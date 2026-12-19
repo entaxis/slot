@@ -472,11 +472,10 @@ fn a_handed_job_on_an_out_of_date_lock_file_is_queued_here_again_and_runs() {
     assert_eq!(changed(&repo), "", "{err}");
     assert_eq!(sent(&root), "", "a call reached the node: {err}");
     let jobs = std::fs::read_to_string(hd.join("state/jobs.jsonl")).unwrap_or_default();
-    let record: serde_json::Value = jobs
-        .lines()
-        .find(|l| l.contains(word))
-        .map(|l| serde_json::from_str(l).unwrap())
-        .unwrap_or_else(|| panic!("no record of the job: {jobs}"));
+    let Some(line) = jobs.lines().find(|l| l.contains(word)) else {
+        panic!("no record of the job: {jobs}");
+    };
+    let record: serde_json::Value = serde_json::from_str(line).unwrap();
     assert_eq!(record["local_reason"], "sent back by a node", "{record}");
     assert_eq!(record["node"], "local", "{record}");
     assert_eq!(record["exit"], 0, "{record}");
