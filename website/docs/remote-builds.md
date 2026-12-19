@@ -928,6 +928,11 @@ slot: node build-2 did not run job 4812 (exit 3); queued here again
 slot: job 4812 runs on this machine: sent back by a node
 ```
 
+A [warm-up](#warm-the-node-after-a-merge) the daemon handed to a node does not come back. It
+exists to warm the node's cache, and on this machine it would only add load: its job ends with
+the line of the lock file, ending `; the job did not run`, and exit 2 on the node's name in its
+record, and nothing is built on either machine.
+
 Up to 0.65.1 the fetch updated every such file itself. A root, which is another checkout, was
 left with uncommitted changes, and a `task` whose recipe checks the lock file
 (`cargo metadata --locked`) passed on a commit whose lock file was out of date, because the

@@ -818,12 +818,15 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
             // machine's daemon handed to a node says the same line and ends
             // as a remote start that failed, so that daemon queues the job
             // here again: its caller named no node, the lock file is as it
-            // was, and here the job runs as it would without a node.
+            // was, and here the job runs as it would without a node. Not a
+            // warm-up that daemon handed on: it exists to warm the node's
+            // cache, and on this machine it would only add load. It ends as
+            // a caller's job does and builds nowhere.
             Err(e) if e.is::<crate::git_deps::StaleLock>() => {
                 drop(tree_jobs);
                 drop(landing);
                 drop(track);
-                if s.handed {
+                if s.handed && !s.warm {
                     eprintln!("slot: {e}; the tree is not synced to {host}");
                     return crate::server::spill::INFRA_EXIT;
                 }

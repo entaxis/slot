@@ -6,7 +6,8 @@
 //! for a `--locked` job the file stays as it is and the job runs nowhere,
 //! with one line that names the file and the command that brings it up to
 //! date. A job this machine's daemon handed to a node, whose caller named
-//! no node, goes back to that daemon's queue and runs here.
+//! no node, goes back to that daemon's queue and runs here. A warm-up that
+//! daemon handed on does not: it builds nowhere.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -347,6 +348,22 @@ fn a_wrappers_job_on_an_out_of_date_lock_file_of_its_tree_runs_nowhere() {
             assert_eq!(sent(&root), "", "{name}, {context}: sent: {err}");
             assert_eq!(n.d.logged(&argv), 0, "{name}, {context}: ran: {err}");
         }
+        // The client of a warm-up a daemon handed to the node (`slot run
+        // --warm`, in the handed client's environment) does not send it
+        // back: it ends as a caller's job does, and builds nowhere.
+        let warm = [&["run", "--warm", "--"][..], &argv[..]].concat();
+        let out = remote_call_env(&n.d, &n.ssh, &repo, &warm, &contexts[2].1);
+        let err = String::from_utf8_lossy(&out.stderr);
+        eprintln!("{name}, handed warm-up: {err}");
+        refused_for(&out, &lock);
+        assert_eq!(
+            std::fs::read(&lock).unwrap(),
+            before,
+            "{name}, handed warm-up: the lock file was written: {err}"
+        );
+        assert_eq!(changed(&repo), "", "{name}, handed warm-up: {err}");
+        assert_eq!(sent(&root), "", "{name}, handed warm-up: sent: {err}");
+        assert_eq!(n.d.logged(&argv), 0, "{name}, handed warm-up: ran: {err}");
     }
 }
 
@@ -365,26 +382,22 @@ fn at(lines: &[&str], is: impl Fn(&str) -> bool) -> Option<usize> {
     lines.iter().position(|line| is(line))
 }
 
-/// A job whose caller named no node, handed to a node by this machine's
-/// daemon, comes back for an out-of-date lock file and runs here. The job's
-/// own client ends with the exit of a remote start that failed; the daemon
-/// queues the job again and says why it then runs on this machine. The lock
-/// file stays as it is and nothing reaches the node. The job is a wrapper's
-/// that never reads the lock file: here it runs as it would without a node.
-#[test]
-fn a_handed_job_on_an_out_of_date_lock_file_is_queued_here_again_and_runs() {
-    let t = tempfile::tempdir().unwrap();
-    let root = t.path().canonicalize().unwrap();
-    let (url, rev) = forge(&root);
-    let repo = app_ahead_of_its_lock(&root, &url, &rev);
-    let lock = repo.join("Cargo.lock");
-    let before = std::fs::read(&lock).unwrap();
+/// This machine's daemon (`hub`, state in `hd`) with one node, `node-a`,
+/// that takes its queued jobs: a daemon of the test's own.
+struct Handing {
+    hub: node_view::Web,
+    _node: node_view::Web,
+    hd: PathBuf,
+}
+
+/// A [`Handing`] under `root`, once the node answered a poll. The node
+/// answers the daemon's poll. Any other call is logged in `<root>/ssh.log`
+/// and fails: none is expected.
+fn handing(root: &Path) -> Handing {
     let (nd, hd) = (root.join("node"), root.join("hub"));
     std::fs::create_dir_all(&nd).unwrap();
     std::fs::create_dir_all(&hd).unwrap();
     let node = node_view::serve(&nd, "off");
-    // The node answers the daemon's poll. Any other call is logged and
-    // fails: none is expected.
     let ssh = root.join("node-ssh");
     script(
         &ssh,
@@ -416,32 +429,135 @@ fn a_handed_job_on_an_out_of_date_lock_file_is_queued_here_again_and_runs() {
         })
     };
     assert!(node_view::until(ready), "the node did not answer a poll");
+    Handing {
+        hub,
+        _node: node,
+        hd,
+    }
+}
+
+impl Handing {
+    /// `slot ARGS…` in `repo` by a caller of this machine's daemon that
+    /// names no node and holds no route.
+    fn caller(&self, root: &Path, repo: &Path, args: &[&str]) -> Command {
+        let mut c = Command::new(SLOT);
+        c.args(args)
+            // The caller's home: the tree is not under its `.cache`, wherever
+            // the tests' own directory lies, so the daemon may hand the job on.
+            .env("HOME", root.join("home"))
+            .env("RUSTUP_HOME", rustup_home())
+            .env("CARGO_HOME", root.join("cargo-here"))
+            .env("SLOT_SOCKET", self.hd.join("sock"))
+            .env("XDG_CONFIG_HOME", self.hd.join("config"))
+            .env("SLOT_CLUSTER_FILE", "off")
+            .env("SLOT_REMOTE_SAME_PATH_ROOT", root)
+            .env("SLOT_SYNC_STALL", "2s")
+            .env("SLOT_SYNC_LIMIT", "30s")
+            .env("SLOT_NODE_WAIT", "0")
+            .env_remove("CARGO_NET_OFFLINE")
+            .env_remove("SLOT_JOB")
+            .env_remove("SLOT_HOST")
+            .env_remove("SLOT_NODE")
+            .env_remove("SLOT_PLACED")
+            .env_remove("SLOT_LOCAL_REASON")
+            .env_remove("SLOT_SPILLED")
+            .env_remove("SLOT_PHASES_FILE")
+            .env_remove("SLOT_REMOTE_FALLBACK")
+            .current_dir(repo)
+            .stdin(std::process::Stdio::null());
+        c
+    }
+
+    /// The records of the jobs this machine's daemon ended.
+    fn jobs(&self) -> String {
+        std::fs::read_to_string(self.hd.join("state/jobs.jsonl")).unwrap_or_default()
+    }
+}
+
+/// A warm-up this machine's daemon handed to a node builds nowhere when a
+/// lock file is out of date. A warm-up exists to warm the node's cache; on
+/// this machine it would only add load, so it does not come back to this
+/// machine's queue as a caller's job does. Its client on the node ends with
+/// the line of the lock file and exit 2, the daemon ends the job with that
+/// exit on the node's name, and the command ran on neither machine. The
+/// lock file stays as it is.
+#[test]
+fn a_handed_warm_up_on_an_out_of_date_lock_file_builds_nowhere() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (url, rev) = forge(&root);
+    let repo = app_ahead_of_its_lock(&root, &url, &rev);
+    let lock = repo.join("Cargo.lock");
+    let before = std::fs::read(&lock).unwrap();
+    let h = handing(&root);
+    // A daemon warms only a repository that built on its machine lately:
+    // one job that stays there by `--here`.
+    let out = h
+        .caller(&root, &repo, &["--here", "sh", "-c", "echo built >&2"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+
+    let word = "warmed-nowhere";
+    let built = root.join(word);
+    let command = format!("echo built > {}", built.display());
+    let out = h
+        .caller(&root, &repo, &["run", "--warm", "--", "sh", "-c", &command])
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert!(said.contains("queued at low"), "{said}");
+    let ended = || h.jobs().lines().any(|l| l.contains(word));
+    assert!(
+        node_view::until(ended),
+        "no record of the warm-up: {}",
+        h.jobs()
+    );
+    let jobs = h.jobs();
+    let line = jobs.lines().find(|l| l.contains(word)).unwrap();
+    let record: serde_json::Value = serde_json::from_str(line).unwrap();
+    assert_eq!(record["exit"], 2, "{record}");
+    assert_eq!(record["node"], "node-a", "{record}");
+    assert_ne!(record["local_reason"], "sent back by a node", "{record}");
+    assert!(!built.exists(), "the warm-up built: {record}");
+    let output = node_view::get(&h.hub.http, &format!("/api/jobs/{}/output", record["id"]))
+        .unwrap_or_default();
+    assert!(
+        output.contains("is out of date against its manifest")
+            && output.contains("the job did not run"),
+        "the job's output holds the line of the lock file: {output}"
+    );
+    assert!(!output.contains("queued here again"), "{output}");
+    assert_eq!(std::fs::read(&lock).unwrap(), before, "{record}");
+    assert_eq!(changed(&repo), "", "{record}");
+    assert_eq!(sent(&root), "", "a call reached the node: {record}");
+}
+
+/// A job whose caller named no node, handed to a node by this machine's
+/// daemon, comes back for an out-of-date lock file and runs here. The job's
+/// own client ends with the exit of a remote start that failed; the daemon
+/// queues the job again and says why it then runs on this machine. The lock
+/// file stays as it is and nothing reaches the node. The job is a wrapper's
+/// that never reads the lock file: here it runs as it would without a node.
+#[test]
+fn a_handed_job_on_an_out_of_date_lock_file_is_queued_here_again_and_runs() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (url, rev) = forge(&root);
+    let repo = app_ahead_of_its_lock(&root, &url, &rev);
+    let lock = repo.join("Cargo.lock");
+    let before = std::fs::read(&lock).unwrap();
+    let h = handing(&root);
+    let hd = &h.hd;
     let word = "ran-here";
-    let out = Command::new(SLOT)
-        .args(["sh", "-c", &format!("echo {word} >&2")])
-        // The caller's home: the tree is not under its `.cache`, wherever
-        // the tests' own directory lies, so the daemon may hand the job on.
-        .env("HOME", root.join("home"))
-        .env("RUSTUP_HOME", rustup_home())
-        .env("CARGO_HOME", root.join("cargo-here"))
-        .env("SLOT_SOCKET", hd.join("sock"))
-        .env("XDG_CONFIG_HOME", hd.join("config"))
-        .env("SLOT_CLUSTER_FILE", "off")
-        .env("SLOT_REMOTE_SAME_PATH_ROOT", &root)
-        .env("SLOT_SYNC_STALL", "2s")
-        .env("SLOT_SYNC_LIMIT", "30s")
-        .env("SLOT_NODE_WAIT", "0")
-        .env_remove("CARGO_NET_OFFLINE")
-        .env_remove("SLOT_JOB")
-        .env_remove("SLOT_HOST")
-        .env_remove("SLOT_NODE")
-        .env_remove("SLOT_PLACED")
-        .env_remove("SLOT_LOCAL_REASON")
-        .env_remove("SLOT_SPILLED")
-        .env_remove("SLOT_PHASES_FILE")
-        .env_remove("SLOT_REMOTE_FALLBACK")
-        .current_dir(&repo)
-        .stdin(std::process::Stdio::null())
+    let out = h
+        .caller(&root, &repo, &["sh", "-c", &format!("echo {word} >&2")])
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);

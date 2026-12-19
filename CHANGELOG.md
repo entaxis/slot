@@ -29,8 +29,11 @@
   case runs: a job whose caller named no node and that this machine's daemon handed to a node.
   Its start there prints the line, ending `; the tree is not synced to <node>`, and the daemon
   queues the job here again (`slot: node <node> did not run job <id> (exit 3); queued here
-  again`), where it runs as it would without a node. No variable or option brings the old
-  behaviour back. Only lock files with a git dependency are read by this step, as before.
+  again`), where it runs as it would without a node. A warm-up the daemon handed to a node does
+  not come back: it exists to warm the node's cache, and on this machine it would only add load.
+  It ends with the line of the lock file and exit 2 in its record, and builds nowhere. No
+  variable or option brings the old behaviour back. Only lock files with a git dependency are
+  read by this step, as before.
 
   The step reads every such lock file the sync sends, in the job's tree and in each root the
   job names, whether the job's command reads the file or not. One that is out of date therefore
