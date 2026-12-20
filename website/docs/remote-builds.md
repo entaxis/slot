@@ -127,8 +127,12 @@ current directory.
    Over a persistent ssh
    connection a rerun only sends the changed files. The client prints one line per sync, for
    example
-   `slot: synced to buildbox in 0.4 s, 81234 bytes sent, at 1a2b3c4 + 3 changed files`:
-   the commit checked out and the number of files `git status --porcelain` lists. Two calls
+   `slot: synced to buildbox in 0.4 s, 81234 bytes sent, at 1a2b3c4 + 3 changed files, mirror ~/.local/state/slot/ws/0f3c9a1b2d4e5f60`:
+   the commit checked out, the number of files `git status --porcelain` lists, and where the
+   tree went on the server, which is the mode the job runs in there: `mirror <dir>` under the
+   server's workspace root (`~/…`: relative to the home of the server's account), or `same
+   path` ([Mirror at the same path](#mirror-at-the-same-path)). The job's own output does not
+   tell the two apart: the server writes the client's path for the mirror's there. Two calls
    from one worktree sync one after the other; the second waits for the first.
    Symlinks stay links. A link whose target lies outside the tree is sent as the link, never as
    the file it points to, so it dangles on the server unless the target exists there too; the
@@ -1130,6 +1134,13 @@ A node of the host configuration file runs every job this way: the daemon sets t
 for a job it hands to the node, and `slot nodes route` exports it with the node's route
 ([Placement over several nodes](#placement-over-several-nodes)). Such a node needs the roots.
 
+The client's `slot: synced to …` line ends with the mode of every remote job: `same path`, or
+`mirror <dir>` with the directory under the server's workspace root. A client whose
+environment has no `SLOT_REMOTE_SAME_PATH=1` (a caller that set `SLOT_HOST` by hand), and one
+whose tree lies outside `SLOT_REMOTE_SAME_PATH_ROOT`, sends a mirror job without an error: the
+job runs in `<ws-root>/<id>` and gets `CARGO_TARGET_DIR=<cache>/target/<id>`, so its build is
+not in the tree's own `target`. That line is where it shows.
+
 A tree outside those roots is refused: `slot shell` refuses the sync, so the job runs on this
 machine's daemon, and a daemon without the root ends the job with exit 2 and `not below a
 --same-path-root`. `<ws-root>/<id>` becomes a link to the tree, so the next worktree of the same
@@ -1238,8 +1249,8 @@ tree: the fetch of those dependencies runs with `--locked` there, and a lock fil
 is out of date ends the job ([A lock file that is out of
 date](#a-lock-file-that-is-out-of-date)). A root another job runs in keeps what that job wrote on the
 server, as the job's own tree does, and with the return sync on, what the job changes in any root
-comes back. Each root prints its own `slot: synced to …` line, ending in `(root <path>)` for every
-root after the first. A root that lies in another root is synced once, with that one, under its
+comes back. Each root prints its own `slot: synced to …` line, ending in `same path (root <path>)`
+for every root after the first. A root that lies in another root is synced once, with that one, under its
 rules: not by its own sync, its git directory or the git dependencies of its lock files. The
 client says so when it syncs the job: `slot: root <path> is not synced on its own: it lies in
 root <path>, …`. A root inside the job's tree that git ignores reaches the node only with
@@ -1293,7 +1304,7 @@ worktree of that branch, for this job only:
 
 ```console
 $ slot --root-from ../cir=../worktrees/cir/topic task check
-slot: synced to buildbox in 0.6 s, … (root /srv/u/cir, files of /srv/u/worktrees/cir/topic)
+slot: synced to buildbox in 0.6 s, …, same path (root /srv/u/cir, files of /srv/u/worktrees/cir/topic)
 ```
 
 `--root-from PATH=DIR` repeats, one per root; both paths are relative to the working directory.

@@ -23,12 +23,21 @@
   with `spill_sync_ignored` on in the host configuration file (the default) and no
   `SLOT_SYNC_IGNORED` in the caller's environment. With the key off, or with a value of the
   caller's own (`0` keeps ignored files here), the route does not name the variable.
-- Changed: with that, every node of the host configuration file needs `--same-path-root` on
-  its `slot serve` and `slot shell` for a job of its route, as it did for a job the daemon hands
-  to it. A node without the roots refuses the sync of such a job: the job does not run (exit 3),
-  or runs on this machine's daemon under `SLOT_REMOTE_FALLBACK=local`. `spill_sync_ignored` now
-  decides for a job of a caller that took the route too; a host that wants its route jobs to
-  leave ignored files here sets it to `false`, or the caller sets `SLOT_SYNC_IGNORED=0`.
+- Changed: with the two fixes above, every node of the host configuration file needs
+  `--same-path-root` on its `slot serve` and `slot shell` for a job of its route, as it did for
+  a job the daemon hands to it. A node without the roots refuses the sync of such a job: the job
+  does not run (exit 3), or runs on this machine's daemon under `SLOT_REMOTE_FALLBACK=local`.
+  `spill_sync_ignored` now decides for a job of a caller that took the route too; a host that
+  wants its route jobs to leave ignored files here sets it to `false`, or the caller sets
+  `SLOT_SYNC_IGNORED=0`.
+- Changed: the client's `slot: synced to …` line ends with where the tree went on the server,
+  which is the mode its job runs in there: `, same path`, or `, mirror <dir>` with the directory
+  under the server's workspace root (`~/…` for a root relative to the home of the server's
+  account). For a root after the first the words come before `(root <path>)`. A client whose
+  environment has no `SLOT_REMOTE_SAME_PATH=1`, and one whose tree lies outside
+  `SLOT_REMOTE_SAME_PATH_ROOT`, sends a mirror job without an error; nothing its caller saw said
+  so, and the job's own `pwd` reads the same in both modes. A reader of the line that expects it
+  to end with `changed files` or `(root …)` takes the new words into account.
 
 ## 0.65.2 — 2026-12-19
 

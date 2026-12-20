@@ -8,7 +8,10 @@
 //!
 //! rsync compares files by content (`--checksum`), never by size and time
 //! alone, and the sync line names the commit and the count of changed files
-//! it sent, so a job is not run on content the caller did not have.
+//! it sent, so a job is not run on content the caller did not have. The line
+//! ends with where the tree went on the server ([`Place`]): its own path, or
+//! a mirror under the workspace root, where its job builds into the
+//! server's cache.
 //!
 //! The mirror keeps the server's modification times (`--no-times`): a file
 //! whose content changed gets the time rsync wrote it, one whose content did
@@ -121,6 +124,22 @@ impl Remote<'_> {
         }
     }
 
+    /// Where the sync of mirror `id` puts its tree, as the job's caller is
+    /// told ([`Synced::line`]): at its own path, or in the directory
+    /// [`Remote::dest`] names under the workspace root, written `~/…` when
+    /// that root is relative, which is to the home of the server's account.
+    pub fn place(&self, id: &str) -> Place {
+        if self.same_path {
+            return Place::SamePath;
+        }
+        let dir = format!("{}/{id}", self.ws_root);
+        if Path::new(self.ws_root).is_absolute() {
+            Place::Mirror(dir)
+        } else {
+            Place::Mirror(format!("~/{dir}"))
+        }
+    }
+
     /// How rsync names sibling mirror `id` for `--copy-dest`: relative to
     /// the destination, `../<id>`; for a same-path mirror, whose parent is
     /// not the workspace root, `<ws-root>/<id>` made absolute with this
@@ -136,6 +155,31 @@ impl Remote<'_> {
             Path::new(&std::env::var_os("HOME")?).join(ws)
         };
         Some(format!("{}/{id}", ws.display()))
+    }
+}
+
+/// Where a sync put a tree on the server, which is the mode its job runs in
+/// there. The two differ in more than the directory: a job of a mirror gets
+/// a target directory in the server's cache (`CARGO_TARGET_DIR`), a job at
+/// its tree's own path builds into the tree. Nothing the job prints tells
+/// them apart, since the server writes the client's path for the mirror's
+/// in a job's output; the client's `synced to` line does ([`Synced::line`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// At the tree's own absolute path (`SLOT_REMOTE_SAME_PATH`).
+    SamePath,
+    /// In this directory under the server's workspace root: the client set
+    /// no same-path mode, or the tree lies outside its same-path root.
+    Mirror(String),
+}
+
+impl Place {
+    /// The words of the `synced to` line: `same path`, or `mirror <dir>`.
+    fn words(&self) -> String {
+        match self {
+            Self::SamePath => "same path".to_string(),
+            Self::Mirror(dir) => format!("mirror {dir}"),
+        }
     }
 }
 
@@ -1158,6 +1202,8 @@ pub struct Synced {
     /// With the manifest of the last sync ([`manifest`]): the files that
     /// went by content, of the files listed. `None`: every file did.
     pub by_content: Option<(usize, usize)>,
+    /// Where the tree went on the server.
+    pub place: Place,
 }
 
 /// What the checkout held when it was synced, as git sees it.
@@ -1225,7 +1271,10 @@ impl Sources {
 }
 
 impl Synced {
-    /// The line the job's caller sees on stderr.
+    /// The line the job's caller sees on stderr. It ends with where the
+    /// tree went, `same path` or `mirror <dir>` ([`Place`]): up to 0.65.2
+    /// it named the host only, and a job that ran in a mirror although its
+    /// caller expected the tree's own path showed that nowhere.
     pub fn line(&self, host: &str) -> String {
         let bytes = self.bytes.map_or_else(
             || "bytes sent not counted (the server's slot is older)".to_string(),
@@ -1256,9 +1305,10 @@ impl Synced {
             None => String::new(),
         };
         format!(
-            "slot: synced to {host} in {:.1} s, {bytes}{sib}{waited}{links}{read}, {}",
+            "slot: synced to {host} in {:.1} s, {bytes}{sib}{waited}{links}{read}, {}, {}",
             self.elapsed.as_secs_f64(),
-            self.sources.words()
+            self.sources.words(),
+            self.place.words()
         )
     }
 }
@@ -2108,6 +2158,7 @@ pub fn sync_from(
         outside_links,
         sent,
         by_content,
+        place: r.place(id),
     })
 }
 
@@ -2358,11 +2409,12 @@ mod tests {
             outside_links: 0,
             sent: crate::return_sync::Sent::default(),
             by_content: None,
+            place: Place::SamePath,
         };
         assert_eq!(
             s.line("node"),
             "slot: synced to node in 1.2 s, 4096 bytes sent, 2 sibling mirrors as base, \
-             at 1a2b3c4 + 3 changed files"
+             at 1a2b3c4 + 3 changed files, same path"
         );
         let after = Synced {
             waited: Duration::from_millis(3400),
@@ -2370,7 +2422,7 @@ mod tests {
         };
         assert!(
             after.line("node").ends_with(
-                ", after 3.4 s waiting for another sync of this worktree, at 1a2b3c4 + 3 changed files"
+                ", after 3.4 s waiting for another sync of this worktree, at 1a2b3c4 + 3 changed files, same path"
             ),
             "{}",
             after.line("node")
@@ -2385,7 +2437,7 @@ mod tests {
         assert!(
             fresh
                 .line("node")
-                .ends_with(", at no commit + 1 changed file"),
+                .ends_with(", at no commit + 1 changed file, same path"),
             "{}",
             fresh.line("node")
         );
@@ -2395,7 +2447,7 @@ mod tests {
         };
         assert!(
             nogit.line("node").ends_with(
-                ", sources not named, git unavailable (git: No such file or directory (os error 2))"
+                ", sources not named, git unavailable (git: No such file or directory (os error 2)), same path"
             ),
             "{}",
             nogit.line("node")
@@ -2420,6 +2472,64 @@ mod tests {
             old.line("node").contains("not counted"),
             "{}",
             old.line("node")
+        );
+    }
+
+    /// The line ends with where the tree went. A client that set no
+    /// same-path mode, or whose tree lies outside its same-path root, syncs
+    /// to a mirror under the server's workspace root, and its job runs
+    /// there with a target directory in the server's cache; the line names
+    /// that directory, `~/…` for a root relative to the home of the
+    /// server's account (the default) and as it is for an absolute one.
+    #[test]
+    fn the_line_ends_with_the_mode_and_the_directory_on_the_server() {
+        let remote = |ws_root: &'static str, same_path| Remote {
+            host: "node",
+            ssh: &[],
+            ws_root,
+            remote_slot: "slot",
+            same_path,
+        };
+        let id = "0123456789abcdef";
+        let own = remote(crate::paths::DEFAULT_REMOTE_WSROOT, true).place(id);
+        assert_eq!(own, Place::SamePath);
+        let home = remote(crate::paths::DEFAULT_REMOTE_WSROOT, false).place(id);
+        assert_eq!(
+            home,
+            Place::Mirror("~/.local/state/slot/ws/0123456789abcdef".into())
+        );
+        let absolute = remote("/srv/slot/ws", false).place(id);
+        assert_eq!(
+            absolute,
+            Place::Mirror("/srv/slot/ws/0123456789abcdef".into())
+        );
+        let synced = |place| Synced {
+            bytes: Some(0),
+            elapsed: Duration::from_millis(500),
+            siblings: 0,
+            waited: Duration::ZERO,
+            sources: Sources::Git {
+                head: Some("1a2b3c4".into()),
+                changed: 0,
+            },
+            outside_links: 0,
+            sent: crate::return_sync::Sent::default(),
+            by_content: None,
+            place,
+        };
+        assert_eq!(
+            synced(own).line("node"),
+            "slot: synced to node in 0.5 s, 0 bytes sent, at 1a2b3c4 + 0 changed files, same path"
+        );
+        assert_eq!(
+            synced(home).line("node"),
+            "slot: synced to node in 0.5 s, 0 bytes sent, at 1a2b3c4 + 0 changed files, \
+             mirror ~/.local/state/slot/ws/0123456789abcdef"
+        );
+        assert_eq!(
+            synced(absolute).line("node"),
+            "slot: synced to node in 0.5 s, 0 bytes sent, at 1a2b3c4 + 0 changed files, \
+             mirror /srv/slot/ws/0123456789abcdef"
         );
     }
 

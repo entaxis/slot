@@ -467,6 +467,71 @@ fn a_same_path_job_runs_at_the_clients_absolute_path() {
     assert!(err.contains("1 sibling mirror as base"), "{err}");
 }
 
+/// The client's `slot: synced to …` line of `out`.
+fn sync_line(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .find(|l| l.starts_with("slot: synced to node in "))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The client's `synced to` line ends with where the tree went on the node,
+/// which is the mode its job runs in there: `same path` for a tree at its
+/// own absolute path, `mirror <dir>` for one under the node's workspace
+/// root. A client without `SLOT_REMOTE_SAME_PATH=1`, and one whose tree lies
+/// outside its same-path root, sends a mirror job; up to 0.65.2 nothing the
+/// caller saw said so. The job's own output cannot: the node writes the
+/// client's path for the mirror's there, so `pwd` reads the same in both
+/// modes, while a mirror job builds into the node's cache and not into its
+/// tree's `target`.
+#[test]
+fn the_sync_line_names_the_mode_and_the_directory_on_the_node() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (a, b) = repository(&root);
+    let (d, ssh) = same_path_node(&root);
+
+    // No mode in the client's environment: a mirror job.
+    let out = remote_call(&d, &ssh, &a, &["true"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let mirrors: Vec<PathBuf> = std::fs::read_dir(d.dir.path().join("state/ws"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join("f00.bin").is_file())
+        .collect();
+    let [mirror] = mirrors.as_slice() else {
+        panic!("one mirror of the tree: {mirrors:?}\n{err}");
+    };
+    let named = format!(", mirror {}", mirror.display());
+    assert!(sync_line(&out).ends_with(&named), "{named}: {err}");
+
+    // The mode asked for, the tree outside the client's same-path root: a
+    // mirror job too.
+    let elsewhere = root.join("elsewhere");
+    let out = remote_call_env(
+        &d,
+        &ssh,
+        &a,
+        &["true"],
+        &[
+            SAME_PATH[0],
+            ("SLOT_REMOTE_SAME_PATH_ROOT", elsewhere.to_str().unwrap()),
+        ],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(sync_line(&out).ends_with(&named), "{named}: {err}");
+
+    // Same-path mode: the tree's own path.
+    let out = remote_call_env(&d, &ssh, &b, &["true"], SAME_PATH);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(sync_line(&out).ends_with(", same path"), "{err}");
+}
+
 /// A same-path tree outside the server's `--same-path-root`: `slot shell`
 /// refuses the sync, and the daemon refuses the job.
 #[test]

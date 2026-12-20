@@ -470,10 +470,11 @@ return sync is off. The tests `a_second_sync_of_an_unchanged_tree_reads_no_file_
 `two_syncs_of_one_tree_at_once_read_it_once` count the bytes rsync reads on both sides.
 
 Each sync also prints `slot: synced to <host> in <s> s, <n> bytes sent[, <k> sibling mirrors as
-base], at <commit> + <n> changed files`, the bytes from rsync's `--stats`, the commit from `git
+base], at <commit> + <n> changed files, <place>`, the bytes from rsync's `--stats`, the commit from `git
 rev-parse --short HEAD`, the changed files as the lines of `git status --porcelain` (tracked
 changes and untracked files git does not ignore). Without git the line says that the sources
-are not named. And a sync is bounded: rsync's read and written bytes
+are not named. `<place>` is `same path` or `mirror <dir>`: where the tree went on the server,
+and so the mode its job runs in, which the job's own output does not show. And a sync is bounded: rsync's read and written bytes
 (`/proc/<pid>/io`) are sampled every 100 ms; no change for `SLOT_SYNC_STALL` (60 s) or a run past
 `SLOT_SYNC_LIMIT` (5 min) kills rsync and its ssh, and the job goes to the local daemon as for a
 failed sync. A killed rsync never leads to `slot proxy` on the host. Two clients of one worktree on one
