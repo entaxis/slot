@@ -54,8 +54,10 @@ pub const TICK: Duration = Duration::from_secs(1);
 pub const HANDED_MS: i64 = 15_000;
 
 /// Remote mode with the same paths on the node as here: a handed job runs
-/// in the directory it was submitted from, git tree or not.
-pub const SAME_PATH_ENV: &str = "SLOT_REMOTE_SAME_PATH";
+/// in the directory it was submitted from, git tree or not. The variable of
+/// the mode every job of a node runs in ([`crate::hostconfig::NODE_MODE`]),
+/// which `slot nodes route` exports too.
+pub const SAME_PATH_ENV: &str = crate::hostconfig::NODE_MODE.0;
 
 /// A node a job goes to, as its client reaches it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,7 +244,7 @@ pub fn child_env(env: &[String], t: &Target, sync_ignored: bool) -> Vec<String> 
         format!("SLOT_HOST={}", t.host),
         format!("SLOT_SSH={}", t.ssh.join(" ")),
         format!("SLOT_REMOTE={}", t.slot_path),
-        format!("{SAME_PATH_ENV}=1"),
+        format!("{SAME_PATH_ENV}={}", crate::hostconfig::NODE_MODE.1),
         format!("{SPILLED_ENV}=1"),
     ]);
     out

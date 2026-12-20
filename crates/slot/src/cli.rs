@@ -1030,11 +1030,13 @@ pub enum NodesCmd {
     List(NodeListArgs),
     /// Print the node a job in DIR goes to, as shell assignments of
     /// `SLOT_NODE` (the entry's name), `SLOT_HOST`, `SLOT_SSH`,
-    /// `SLOT_REMOTE`, `SLOT_NODE_END` (the node's deadline, Unix seconds;
-    /// empty without one, so an earlier value is cleared), `SLOT_PLACED`
-    /// (the node's name when the route placed the job, empty for a pinned
-    /// node), `SLOT_PLACED_WHY` (why the daemon placed it there) and an
-    /// `export` line of these seven, for `eval "$(slot nodes route)"`.
+    /// `SLOT_REMOTE`, `SLOT_REMOTE_SAME_PATH` (`1`: the node runs the job
+    /// at the path its tree has here, as it runs a job the daemon hands to
+    /// it), `SLOT_NODE_END` (the node's deadline, Unix seconds; empty
+    /// without one, so an earlier value is cleared), `SLOT_PLACED` (the
+    /// node's name when the route placed the job, empty for a pinned node),
+    /// `SLOT_PLACED_WHY` (why the daemon placed it there) and an `export`
+    /// line of these eight, for `eval "$(slot nodes route)"`.
     /// Before the `export` line, `SLOT_NODE_VERSION` names the slot version
     /// the node's daemon runs, its own build as it answered the daemon here
     /// at its last poll (`--http`, 2 s at most), not the binary installed on

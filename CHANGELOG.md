@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Fixed: a job of a shell that had evaluated the node's route (`eval "$(slot nodes route)"`)
+  did not run on the node as other jobs of the same tree did. The route named the node's host,
+  ssh command and `slot` and not the mode a node's jobs run in, so the client sent a mirror job:
+  the tree went to the node's `<ws-root>/<id>`, the job got `CARGO_TARGET_DIR=<cache>/target/<id>`
+  and built there, and a script that ran `target/debug/<binary>` after the build found no
+  binary, or the one an earlier job of the tree had left. Its sync also took the tree's `.git`
+  entry away where `<ws-root>/<id>` was the link of a same-path tree. No line said so, and the
+  job's `pwd` printed the tree's own path, since the node writes the client's path for the
+  mirror's in a job's output. A wrapper in front of `slot` that passes a call on when its caller
+  exported `SLOT_HOST` (`contrib/slot-wrapper`) did not add the mode either. `slot nodes route`
+  now prints `SLOT_REMOTE_SAME_PATH=1` and exports it, from the one definition the daemon uses
+  for a job it hands to a node (`hostconfig::NODE_MODE`): a job reaches a node at its tree's own
+  path whichever of the two sent it.
+- Changed: with that, every node of the host configuration file needs `--same-path-root` on
+  its `slot serve` and `slot shell` for a job of its route, as it did for a job the daemon hands
+  to it. A node without the roots refuses the sync of such a job: the job does not run (exit 3),
+  or runs on this machine's daemon under `SLOT_REMOTE_FALLBACK=local`. The route does not name
+  what a sync sends: `SLOT_SYNC_IGNORED` and `SLOT_ENV` stay the caller's or its wrapper's.
+
 ## 0.65.2 — 2026-12-19
 
 - Fixed: before a remote job, the client's fetch of the job's git dependencies rewrote tracked

@@ -746,10 +746,10 @@ fn shell(d: &Daemon, root: &Path, cwd: &Path, cluster: &Path, text: &str) -> Out
 /// with that name runs on its node. The other machine gets no call.
 #[test]
 fn the_command_of_the_refusal_line_reads_the_route_of_the_named_node() {
-    let d = Daemon::start();
     let t = tempfile::tempdir().unwrap();
     let root = t.path().canonicalize().unwrap();
-    let ssh = forced_ssh(&root, &d, "");
+    // A node of the registry: the job of a route keeps its path there.
+    let (d, ssh) = same_path_node(&root);
     let tree = checkout(&root, "tree", None);
     let other = root.join("other-ssh");
     let other_log = root.join("other-ssh.log");
@@ -820,6 +820,55 @@ fn the_command_of_the_refusal_line_reads_the_route_of_the_named_node() {
         std::fs::read_to_string(&other_log).unwrap_or_default(),
         "",
         "the other machine got a call"
+    );
+}
+
+/// A job of a shell that took the route (`eval "$(slot nodes route)"`, the
+/// line of a wrapper in front of `slot`) reaches the node as a job this
+/// machine's daemon hands to it does: in same-path mode. It runs in its
+/// tree's own directory there and gets no target directory of the node's
+/// cache, so a build lands in the tree's `target`, where a script that runs
+/// `target/debug/<binary>` after it finds the binary. Up to 0.65.2 the
+/// route named the node's host, ssh command and `slot` and not the mode: the
+/// job was mirrored under the node's workspace root and got
+/// `CARGO_TARGET_DIR` in the node's cache. Its `pwd` printed the tree's own
+/// path all the same, since the node writes the client's path for the
+/// mirror's in a job's output; the test prints the directory with `:` for
+/// `/`, which that step leaves alone.
+#[test]
+fn a_job_of_a_shell_that_took_the_route_runs_at_its_trees_own_path() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (d, ssh) = same_path_node(&root);
+    let tree = checkout(&root, "tree", None);
+    let cluster = root.join("cluster.toml");
+    std::fs::write(
+        &cluster,
+        format!(
+            "default_node = \"{NODE}\"\n\
+             [remote.{NODE}]\nssh = \"{} node\"\nslot_path = \"{SLOT}\"\n",
+            ssh.display()
+        ),
+    )
+    .unwrap();
+    let out = shell(
+        &d,
+        &root,
+        &tree,
+        &cluster,
+        "eval \"$(slot nodes route)\"\n\
+         exec slot sh -c 'pwd -P | tr / :; echo \"target=${CARGO_TARGET_DIR-none}\"'",
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("slot: synced to node"), "{err}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "{}\ntarget=none\n",
+            tree.to_string_lossy().replace('/', ":")
+        ),
+        "the job's directory and its target directory on the node: {err}"
     );
 }
 

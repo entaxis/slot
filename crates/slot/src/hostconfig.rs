@@ -411,10 +411,28 @@ pub const PLACED_ENV: &str = "SLOT_PLACED";
 /// as its `placement`. Empty when the file's route or the caller chose it.
 pub const PLACED_WHY_ENV: &str = "SLOT_PLACED_WHY";
 
+/// The mode a job runs in on a node of the registry, as the variable and
+/// the value its client reads: at the path its tree has on this machine
+/// (`SLOT_REMOTE_SAME_PATH=1`), so a path into the tree holds on both
+/// machines and a build lands in the tree's own target directory. It is one
+/// definition for both ways to a node: the daemon sets it for the client of
+/// a job it hands over ([`crate::server::spill::child_env`]), and `slot
+/// nodes route` exports it ([`assignments`]).
+///
+/// Up to 0.65.2 the route named the node's host, ssh command and `slot`
+/// and not the mode. The job of a caller that took the route itself (`eval
+/// "$(slot nodes route)"`) was then mirrored under the node's workspace
+/// root and got a target directory in the node's cache, while the same job
+/// through the daemon ran at its own path, and no line of either said which
+/// it was: the node writes the client's path for the mirror's in a job's
+/// output.
+pub const NODE_MODE: (&str, &str) = ("SLOT_REMOTE_SAME_PATH", "1");
+
 /// What a client needs to send a job to `node`, as shell assignments for
 /// `eval`: `SLOT_NODE` (the entry's name), `SLOT_HOST` (the last word of
 /// its ssh line), `SLOT_SSH` (the words before it), `SLOT_REMOTE` (`slot`
-/// on the node), `SLOT_NODE_END` (its deadline, Unix seconds; empty without
+/// on the node), `SLOT_REMOTE_SAME_PATH` (`1`, the mode of a node's jobs:
+/// [`NODE_MODE`]), `SLOT_NODE_END` (its deadline, Unix seconds; empty without
 /// one, so a value of an earlier `eval` is cleared), `SLOT_PLACED` (the
 /// node's name when the route placed the job, empty when the caller pinned
 /// it), `SLOT_PLACED_WHY` (why the daemon placed it there, empty without
@@ -462,6 +480,8 @@ pub fn assignments_why(
     let _ = writeln!(out, "SLOT_HOST={}", sh_quote(host));
     let _ = writeln!(out, "SLOT_SSH={}", sh_quote(&ssh.join(" ")));
     let _ = writeln!(out, "SLOT_REMOTE={}", sh_quote(remote));
+    let (mode, on) = NODE_MODE;
+    let _ = writeln!(out, "{mode}={on}");
     let _ = writeln!(out, "SLOT_NODE_END={end}");
     let placed = if placed {
         sh_quote(name)
@@ -481,7 +501,11 @@ pub fn assignments_why(
         sh_quote(version)
     };
     let _ = writeln!(out, "{NODE_VERSION_ENV}={version}");
-    out += "export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_NODE_END SLOT_PLACED SLOT_PLACED_WHY\n";
+    let _ = writeln!(
+        out,
+        "export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE {mode} SLOT_NODE_END SLOT_PLACED \
+         SLOT_PLACED_WHY"
+    );
     Ok(out)
 }
 
@@ -873,14 +897,16 @@ repositories = ["repo-b", "repo-c"]
         assert_eq!(
             assignments(route(&reg, Some("repo-b")).unwrap(), true).unwrap(),
             "SLOT_NODE=build-2\nSLOT_HOST=build-2.example\nSLOT_SSH=ssh\nSLOT_REMOTE=/opt/slot/bin/slot\n\
+             SLOT_REMOTE_SAME_PATH=1\n\
              SLOT_NODE_END=1893499200\nSLOT_PLACED=build-2\nSLOT_PLACED_WHY=\nSLOT_NODE_VERSION=\n\
-             export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_NODE_END SLOT_PLACED SLOT_PLACED_WHY\n"
+             export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_REMOTE_SAME_PATH SLOT_NODE_END SLOT_PLACED SLOT_PLACED_WHY\n"
         );
         assert_eq!(
             assignments(route(&reg, Some("repo-a")).unwrap(), false).unwrap(),
             "SLOT_NODE=build-1\nSLOT_HOST=build-1.example\nSLOT_SSH='ssh -o BatchMode=yes'\nSLOT_REMOTE=slot\n\
+             SLOT_REMOTE_SAME_PATH=1\n\
              SLOT_NODE_END=\nSLOT_PLACED=\nSLOT_PLACED_WHY=\nSLOT_NODE_VERSION=\n\
-             export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_NODE_END SLOT_PLACED SLOT_PLACED_WHY\n",
+             export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_REMOTE_SAME_PATH SLOT_NODE_END SLOT_PLACED SLOT_PLACED_WHY\n",
             "a pinned node is not marked placed, and an earlier mark is cleared"
         );
 
@@ -1070,6 +1096,57 @@ repositories = ["repo-b", "repo-c"]
         let bare = ROUTED.replace("default_node = \"build-1\"\n", "");
         assert!(route_in(&bare, &other).unwrap_err().contains("`other`"));
         assert!(route_in("", &other).is_err());
+    }
+
+    /// The value the assignments `route` give `key`, without its shell
+    /// quotes, when their `export` line names `key`.
+    fn exported<'a>(route: &'a str, key: &str) -> Option<&'a str> {
+        let named = route
+            .lines()
+            .filter_map(|l| l.strip_prefix("export "))
+            .any(|names| names.split(' ').any(|n| n == key));
+        let value = route
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))?;
+        named.then(|| value.trim_matches('\''))
+    }
+
+    /// A job reaches a node of the registry in one mode, whoever sends it.
+    /// The daemon builds the environment of the client of a job it hands to
+    /// the node ([`crate::server::spill::child_env`]); a caller that takes
+    /// the route itself (`eval "$(slot nodes route)"`) gets its client's
+    /// environment from these assignments. Both name the node's host, its
+    /// ssh command, its `slot` and same-path mode. Without the mode the
+    /// route's job is mirrored under the node's workspace root and gets a
+    /// target directory in the node's cache, so its build is not in its
+    /// tree's own `target`.
+    #[test]
+    fn the_route_exports_what_the_hand_off_sets_for_the_node() {
+        let reg = parse_registry(ROUTED).unwrap();
+        for node in &reg.nodes {
+            let target = crate::server::spill::Target::of(node).unwrap();
+            let handed = crate::server::spill::child_env(&[], &target, false);
+            for placed in [true, false] {
+                let route = assignments(node, placed).unwrap();
+                for key in [
+                    "SLOT_HOST",
+                    "SLOT_SSH",
+                    "SLOT_REMOTE",
+                    "SLOT_REMOTE_SAME_PATH",
+                ] {
+                    let set = handed
+                        .iter()
+                        .find_map(|e| e.strip_prefix(key)?.strip_prefix('='));
+                    assert!(set.is_some(), "the hand-off sets {key}: {handed:?}");
+                    assert_eq!(
+                        exported(&route, key),
+                        set,
+                        "{key} of {}, placed {placed}:\n{route}",
+                        node.name
+                    );
+                }
+            }
+        }
     }
 
     #[test]
