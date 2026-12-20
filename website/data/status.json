@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
-  "asOf": "2026-12-19",
-  "source": "CHANGELOG.md 0.1.0 to 0.65.2 and docs/design.md sections 10 to 26",
+  "asOf": "2026-12-20",
+  "source": "CHANGELOG.md 0.1.0 to 0.65.3 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -224,7 +224,7 @@
       "area": "Remote",
       "label": "Same-path mirrors and products back",
       "status": "shipped",
-      "detail": "A tree under the home syncs to its own path on the node, like a CI runner's checkout; a remote cargo build brings its products back into the local target directory (0.34.0).",
+      "detail": "A tree under the home syncs to its own path on the node, like a CI runner's checkout; a remote cargo build brings its products back into the local target directory (0.34.0); the client's synced line ends with where the tree went on the server, same path or mirror with the directory there (0.65.3).",
       "href": "/docs/remote-builds"
     },
     {
@@ -371,7 +371,7 @@
       "area": "Remote",
       "label": "One registry of build nodes",
       "status": "shipped",
-      "detail": "cluster.toml lists every build node and the repositories each takes; slot nodes route names a job's node, status, the web view and slot usage show every node's jobs, and a node added to or removed from the file is picked up without a restart (0.41.0). A repository may be listed under several nodes: the route places each job on the one with the most free share, and a queued job moves to a node with room before it starts (0.53.0); a tree stays on the node that holds its newest build unless its wait there costs more than a cold build (0.54.0); slot status and slot nodes route name the slot each node's daemon runs, from the daemon's own answer (0.64.0); a job whose caller named its node with SLOT_NODE runs on that node or nowhere, and only when the route it holds is that node's in the file, and a job that starts on this machine for a recorded reason prints the reason in one line first (0.65.2).",
+      "detail": "cluster.toml lists every build node and the repositories each takes; slot nodes route names a job's node, status, the web view and slot usage show every node's jobs, and a node added to or removed from the file is picked up without a restart (0.41.0). A repository may be listed under several nodes: the route places each job on the one with the most free share, and a queued job moves to a node with room before it starts (0.53.0); a tree stays on the node that holds its newest build unless its wait there costs more than a cold build (0.54.0); slot status and slot nodes route name the slot each node's daemon runs, from the daemon's own answer (0.64.0); a job whose caller named its node with SLOT_NODE runs on that node or nowhere, and only when the route it holds is that node's in the file, and a job that starts on this machine for a recorded reason prints the reason in one line first (0.65.2); slot nodes route exports the same-path mode and the ignored-files setting the daemon sets for a job it hands to a node, so a job of a shell that took the route runs at its tree's own path there (0.65.3).",
       "href": "/docs/remote-builds#one-registry-of-build-nodes"
     },
     {

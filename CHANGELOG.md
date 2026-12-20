@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.65.3 — 2026-12-20
+
 - Fixed: a job of a shell that had evaluated the node's route (`eval "$(slot nodes route)"`)
   did not run on the node as other jobs of the same tree did. The route named the node's host,
   ssh command and `slot` and not the mode a node's jobs run in, so the client sent a mirror job:
