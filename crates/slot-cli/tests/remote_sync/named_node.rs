@@ -732,6 +732,9 @@ fn shell(d: &Daemon, root: &Path, cwd: &Path, cluster: &Path, text: &str) -> Out
         "SLOT_SSH",
         "SLOT_REMOTE",
         "SLOT_NODE_END",
+        // What a sync sends is the route's or the test's shell's, not the
+        // one of the caller of the tests.
+        "SLOT_SYNC_IGNORED",
     ] {
         c.env_remove(k);
     }
@@ -869,6 +872,96 @@ fn a_job_of_a_shell_that_took_the_route_runs_at_its_trees_own_path() {
             tree.to_string_lossy().replace('/', ":")
         ),
         "the job's directory and its target directory on the node: {err}"
+    );
+}
+
+/// A job of a shell that took the route sends what a job the daemon hands
+/// to the node sends. The host's `spill_sync_ignored` decides for both: on
+/// (the default), a file git ignores reaches the node unless the caller's
+/// own `SLOT_SYNC_IGNORED=0` keeps it here; off, only a caller's own
+/// `SLOT_SYNC_IGNORED=1` sends it. Up to 0.65.2 the route named no sync
+/// mode, and such a job read on the node what an earlier job's sync had
+/// left of an ignored file (a generated input), or found none.
+///
+/// The stand-in node is this machine, where a tree at its own path is the
+/// tree itself. Each tree here lies outside the client's same-path root, so
+/// it goes to a mirror under the node's workspace root, which holds only
+/// what the sync sent.
+#[test]
+fn a_job_of_a_shell_that_took_the_route_sends_what_a_handed_job_sends() {
+    let d = Daemon::start();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let ssh = forced_ssh(&root, &d, "");
+    let registry = |name: &str, key: &str| {
+        let file = root.join(name);
+        std::fs::write(
+            &file,
+            format!(
+                "{key}default_node = \"{NODE}\"\n\
+                 [remote.{NODE}]\nssh = \"{} node\"\nslot_path = \"{SLOT}\"\n",
+                ssh.display()
+            ),
+        )
+        .unwrap();
+        file
+    };
+    let on = registry("on.toml", "");
+    let off = registry("off.toml", "spill_sync_ignored = false\n");
+    let outside = format!(
+        "SLOT_REMOTE_SAME_PATH_ROOT={}; export SLOT_REMOTE_SAME_PATH_ROOT\n",
+        root.join("elsewhere").display()
+    );
+    // What a job of a new tree with a file git ignores reads of that file
+    // on the node, in a shell that ran `before` and then took the route.
+    let read = |name: &str, cluster: &Path, before: &str| {
+        let tree = checkout(&root, name, None);
+        std::fs::write(tree.join(".gitignore"), "generated.txt\n").unwrap();
+        git(&tree, &["add", ".gitignore"]);
+        git(&tree, &["commit", "-qm", "ignore"]);
+        std::fs::write(tree.join("generated.txt"), "from here\n").unwrap();
+        let out = shell(
+            &d,
+            &root,
+            &tree,
+            cluster,
+            &format!(
+                "{outside}{before}eval \"$(slot nodes route)\"\n\
+                 exec slot sh -c 'cat generated.txt 2>/dev/null || echo \"not sent\"'"
+            ),
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{name}: {err}");
+        assert!(err.contains("slot: synced to node"), "{name}: {err}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert_eq!(
+        read("default", &on, ""),
+        "from here\n",
+        "the host's default: a route job sends what git ignores, as a handed job does"
+    );
+    assert_eq!(
+        read(
+            "zero",
+            &on,
+            "SLOT_SYNC_IGNORED=0; export SLOT_SYNC_IGNORED\n"
+        ),
+        "not sent\n",
+        "the caller's own 0 stays"
+    );
+    assert_eq!(
+        read("off", &off, ""),
+        "not sent\n",
+        "spill_sync_ignored = false: the route exports no sync mode"
+    );
+    assert_eq!(
+        read(
+            "asked",
+            &off,
+            "SLOT_SYNC_IGNORED=1; export SLOT_SYNC_IGNORED\n"
+        ),
+        "from here\n",
+        "the caller's own 1 stays"
     );
 }
 

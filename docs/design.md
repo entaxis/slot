@@ -93,7 +93,8 @@ A single static binary on `PATH` (Go; see §10).
   nested repository's `.git` is still sent (#239).
   `SLOT_SYNC_IGNORED=1` sends what git ignores too. A
   node job gets the second: the node wrapper `contrib/slot-wrapper` sets `SLOT_SYNC_IGNORED=1` (a
-  caller's `0` wins), and a job the daemon hands to a node gets it too (`spill_sync_ignored`).
+  caller's `0` wins), and a job the daemon hands to a node gets it too (`spill_sync_ignored`),
+  as does a job of a shell that evaluated `slot nodes route`, which exports it by the same key.
   The node builds what this host builds, generated inputs and local configuration included: a
   node job without them once read a git-ignored generated input from before its rebuild. A
   nested checkout git ignores is then sent with its `.git` and without its cargo build

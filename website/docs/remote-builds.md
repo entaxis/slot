@@ -1564,11 +1564,12 @@ so it has none. A node with a hold file beside the cluster file (`node-hold`, or
   SLOT_SSH='ssh -o BatchMode=yes'
   SLOT_REMOTE=slot
   SLOT_REMOTE_SAME_PATH=1
+  SLOT_SYNC_IGNORED=1
   SLOT_NODE_END=
   SLOT_PLACED=build-2
   SLOT_PLACED_WHY='holds the newest build of its tree'
   SLOT_NODE_VERSION=0.63.0
-  export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_REMOTE_SAME_PATH SLOT_NODE_END SLOT_PLACED SLOT_PLACED_WHY
+  export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE SLOT_REMOTE_SAME_PATH SLOT_SYNC_IGNORED SLOT_NODE_END SLOT_PLACED SLOT_PLACED_WHY
   ```
 
   `SLOT_NODE` is the entry's name, `SLOT_HOST` the last word of its `ssh` line, `SLOT_SSH` the
@@ -1583,6 +1584,16 @@ so it has none. A node with a hold file beside the cluster file (`node-hold`, or
   and its `pwd` printed the tree's own path all the same, since the node writes the client's
   path for the mirror's in a job's output.
 
+  `SLOT_SYNC_IGNORED=1` is printed and exported when `spill_sync_ignored` of the file is on
+  (the default) and the caller's environment has no `SLOT_SYNC_IGNORED`: the job's sync then
+  sends what git ignores too. With the key off, or with a value of the caller's own (`0`
+  keeps ignored files here), the route does not name the variable and the caller's value
+  stays. From `SLOT_HOST` to `SLOT_SYNC_IGNORED` the route exports what the daemon sets for a
+  job it hands to the node, from one list: a job of a shell that evaluated the route runs
+  where a handed job runs and sends what a handed job sends. A value an earlier `eval`
+  exported counts as the caller's own from then on: it stays when the key is turned off
+  later, until the shell unsets it.
+
   `SLOT_PLACED` is the node's name when the route placed the job, so its client
   may move it; it is empty when the caller's own `SLOT_NODE` pinned the node. `SLOT_PLACED_WHY`
   is the daemon's reason for the node, shown on the job's row; empty when the file's route or
@@ -1594,11 +1605,11 @@ so it has none. A node with a hold file beside the cluster file (`node-hold`, or
   one line naming the file and exits 3. A wrapper in front of `slot` sources it and names no
   node of its own: `eval "$(slot nodes route)" && exec slot "$@"`.
 
-  The route names the node and the mode its jobs run in, not what a sync sends: a caller that
-  wants what git ignores on the node sets `SLOT_SYNC_IGNORED=1` itself, and names the variables
-  its job needs there in `SLOT_ENV`. `contrib/slot-wrapper` does both for the jobs it sends. It
-  passes a call on as it is when its caller exported `SLOT_HOST`, so a shell that evaluated the
-  route sets the two itself.
+  The route does not name the variables a job takes to the node: a caller names them in
+  `SLOT_ENV`, as for any remote job. `contrib/slot-wrapper` adds its own for the jobs it sends,
+  and holds a job while its node is held or its toolchains differ. It passes a call on as it is
+  when its caller exported `SLOT_HOST`, so the jobs of a shell that evaluated the route get
+  none of that.
 - `slot nodes add <name> --ssh <cmd> [--slot-path <path>] [--deadline <rfc3339>]
   [--price-per-hour-cents <n>] [--spill true|false] [--repository <name>]… [--default]` writes
   the entry at the end of the file. A repository listed under another node moves to the new
@@ -1772,8 +1783,9 @@ spill = true
   job that needs a device the node advertises still goes to it (a bench node).
 - `spill_after_s` (default 0): seconds a job waits in the local queue first.
 - `spill_sync_ignored` (default `true`): a handed job whose caller set no `SLOT_SYNC_IGNORED`
-  gets `SLOT_SYNC_IGNORED=1`, so its sync sends what git ignores, as a job that
-  `contrib/slot-wrapper` sends does (`slot nodes route` does not export the variable). Without
+  gets `SLOT_SYNC_IGNORED=1`, so its sync sends what git ignores. `slot nodes route` exports
+  the variable by the same key and the same rule, so a job of a shell that evaluated the route
+  sends what a handed job sends. Without
   it, a node would read an ignored file (a generated input) from an earlier sync of
   its mirror. A caller's `SLOT_SYNC_IGNORED=0` leaves out what git ignores, as git reads it. The job's record
   names the mode in `sync_ignored`.

@@ -84,9 +84,9 @@ pub struct RemoteNodeTable {
 pub struct SpillConf {
     /// Seconds a job waits in the local queue before it may go to a node.
     pub after_s: u64,
-    /// A handed job whose caller set no `SLOT_SYNC_IGNORED` syncs what git
-    /// ignores too, as a job of the node route does; `spill_sync_ignored`,
-    /// true when absent.
+    /// A job whose caller set no `SLOT_SYNC_IGNORED` syncs what git ignores
+    /// too, when the daemon hands it to a node and when its caller took the
+    /// node's route ([`node_env`]); `spill_sync_ignored`, true when absent.
     pub sync_ignored: bool,
 }
 
@@ -120,7 +120,8 @@ pub struct ClusterFile {
     /// remote node; 0 when absent.
     #[serde(default)]
     pub spill_after_s: Option<u64>,
-    /// Whether a job this machine hands to a node syncs what git ignores
+    /// Whether a job this machine hands to a node, and a job of a caller
+    /// that took a node's route (`slot nodes route`), syncs what git ignores
     /// when its caller set no `SLOT_SYNC_IGNORED`; true when absent.
     #[serde(default)]
     pub spill_sync_ignored: Option<bool>,
@@ -415,9 +416,8 @@ pub const PLACED_WHY_ENV: &str = "SLOT_PLACED_WHY";
 /// the value its client reads: at the path its tree has on this machine
 /// (`SLOT_REMOTE_SAME_PATH=1`), so a path into the tree holds on both
 /// machines and a build lands in the tree's own target directory. It is one
-/// definition for both ways to a node: the daemon sets it for the client of
-/// a job it hands over ([`crate::server::spill::child_env`]), and `slot
-/// nodes route` exports it ([`assignments`]).
+/// definition for both ways to a node ([`node_env`]): the daemon sets it for
+/// the client of a job it hands over, and `slot nodes route` exports it.
 ///
 /// Up to 0.65.2 the route named the node's host, ssh command and `slot`
 /// and not the mode. The job of a caller that took the route itself (`eval
@@ -428,20 +428,60 @@ pub const PLACED_WHY_ENV: &str = "SLOT_PLACED_WHY";
 /// output.
 pub const NODE_MODE: (&str, &str) = ("SLOT_REMOTE_SAME_PATH", "1");
 
+/// What the client of a job reads to send the job to a node of the registry
+/// and to run it there as every job of a node runs, as variables with their
+/// values, in the order `slot nodes route` prints them: `SLOT_HOST` (`host`,
+/// the last word of the node's ssh line), `SLOT_SSH` (`ssh`, the words
+/// before it), `SLOT_REMOTE` (`remote`, `slot` on the node), the mode
+/// ([`NODE_MODE`]) and, when the host's `spill_sync_ignored` is on
+/// (`sync_ignored`) and the job's caller set no `SLOT_SYNC_IGNORED` of its
+/// own (`callers`, the value in its environment), `SLOT_SYNC_IGNORED=1`:
+/// the job's sync then sends what git ignores too.
+///
+/// It is the one list for both ways to a node. The daemon adds it to the
+/// environment of the client of a job it hands over
+/// ([`crate::server::spill::child_env`]), and `slot nodes route` prints and
+/// exports it ([`assignments_why`]). So the job of a caller that took the
+/// route (`eval "$(slot nodes route)"`) runs where a handed job runs and
+/// sends what one sends, and a variable added here reaches both.
+///
+/// Up to 0.65.2 each way had its own list. The route's had no sync mode:
+/// the job of a shell that had evaluated it read on the node what an
+/// earlier sync had left of a file git ignores, or found none, while the
+/// same job through the daemon read the file as it was here.
+pub fn node_env(
+    host: &str,
+    ssh: &[String],
+    remote: &str,
+    sync_ignored: bool,
+    callers: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let mut env = vec![
+        ("SLOT_HOST", host.to_string()),
+        ("SLOT_SSH", ssh.join(" ")),
+        ("SLOT_REMOTE", remote.to_string()),
+        (NODE_MODE.0, NODE_MODE.1.to_string()),
+    ];
+    if sync_ignored && callers.is_none() {
+        env.push((crate::sync::SYNC_IGNORED_ENV, "1".to_string()));
+    }
+    env
+}
+
 /// What a client needs to send a job to `node`, as shell assignments for
-/// `eval`: `SLOT_NODE` (the entry's name), `SLOT_HOST` (the last word of
-/// its ssh line), `SLOT_SSH` (the words before it), `SLOT_REMOTE` (`slot`
-/// on the node), `SLOT_REMOTE_SAME_PATH` (`1`, the mode of a node's jobs:
-/// [`NODE_MODE`]), `SLOT_NODE_END` (its deadline, Unix seconds; empty without
-/// one, so a value of an earlier `eval` is cleared), `SLOT_PLACED` (the
-/// node's name when the route placed the job, empty when the caller pinned
-/// it), `SLOT_PLACED_WHY` (why the daemon placed it there, empty without
-/// one), `SLOT_NODE_VERSION` (empty here; see [`assignments_why`]), then an
-/// `export` line of all but `SLOT_NODE_VERSION`. Refused for an ssh line
-/// without a word before the host, or with a word a client could not split
-/// again.
+/// `eval`: `SLOT_NODE` (the entry's name), the node's settings of a job's
+/// client ([`node_env`]: `SLOT_HOST`, the last word of its ssh line,
+/// `SLOT_SSH`, the words before it, `SLOT_REMOTE`, `slot` on the node, and
+/// `SLOT_REMOTE_SAME_PATH=1`; no sync mode here, see [`assignments_why`]),
+/// `SLOT_NODE_END` (its deadline, Unix seconds; empty without one, so a
+/// value of an earlier `eval` is cleared), `SLOT_PLACED` (the node's name
+/// when the route placed the job, empty when the caller pinned it),
+/// `SLOT_PLACED_WHY` (why the daemon placed it there, empty without one),
+/// `SLOT_NODE_VERSION` (empty here), then an `export` line of all but
+/// `SLOT_NODE_VERSION`. Refused for an ssh line without a word before the
+/// host, or with a word a client could not split again.
 pub fn assignments(node: &RemoteNode, placed: bool) -> Result<String, String> {
-    assignments_why(node, placed, "", "")
+    assignments_why(node, placed, "", "", false, None)
 }
 
 /// Set by `slot nodes route`: the slot version the node's daemon runs, its
@@ -449,13 +489,19 @@ pub fn assignments(node: &RemoteNode, placed: bool) -> Result<String, String> {
 /// Not exported: it says what the node runs and is no setting of a job.
 pub const NODE_VERSION_ENV: &str = "SLOT_NODE_VERSION";
 
-/// [`assignments`] with `why` as `SLOT_PLACED_WHY` and `version` as
-/// [`NODE_VERSION_ENV`].
+/// [`assignments`] with `why` as `SLOT_PLACED_WHY`, `version` as
+/// [`NODE_VERSION_ENV`] and the host's sync mode: with `sync_ignored` (its
+/// `spill_sync_ignored`) and no `SLOT_SYNC_IGNORED` of the caller's own
+/// (`callers`), `SLOT_SYNC_IGNORED=1` is assigned and exported after the
+/// mode, as the daemon sets it for a job it hands to the node; else the
+/// variable is not named, and a caller's own value stays.
 pub fn assignments_why(
     node: &RemoteNode,
     placed: bool,
     why: &str,
     version: &str,
+    sync_ignored: bool,
+    callers: Option<&str>,
 ) -> Result<String, String> {
     use std::fmt::Write as _;
     let name = &node.name;
@@ -477,11 +523,10 @@ pub fn assignments_why(
     };
     let mut out = String::new();
     let _ = writeln!(out, "SLOT_NODE={}", sh_quote(name));
-    let _ = writeln!(out, "SLOT_HOST={}", sh_quote(host));
-    let _ = writeln!(out, "SLOT_SSH={}", sh_quote(&ssh.join(" ")));
-    let _ = writeln!(out, "SLOT_REMOTE={}", sh_quote(remote));
-    let (mode, on) = NODE_MODE;
-    let _ = writeln!(out, "{mode}={on}");
+    let env = node_env(host, ssh, remote, sync_ignored, callers);
+    for (key, value) in &env {
+        let _ = writeln!(out, "{key}={}", sh_quote(value));
+    }
     let _ = writeln!(out, "SLOT_NODE_END={end}");
     let placed = if placed {
         sh_quote(name)
@@ -501,10 +546,11 @@ pub fn assignments_why(
         sh_quote(version)
     };
     let _ = writeln!(out, "{NODE_VERSION_ENV}={version}");
+    let names: Vec<&str> = env.iter().map(|(key, _)| *key).collect();
     let _ = writeln!(
         out,
-        "export SLOT_NODE SLOT_HOST SLOT_SSH SLOT_REMOTE {mode} SLOT_NODE_END SLOT_PLACED \
-         SLOT_PLACED_WHY"
+        "export SLOT_NODE {} SLOT_NODE_END SLOT_PLACED SLOT_PLACED_WHY",
+        names.join(" ")
     );
     Ok(out)
 }
@@ -513,7 +559,7 @@ pub fn assignments_why(
 /// a job in `dir` goes to. The repository is the one `slot status` names:
 /// the directory of the checkout's common git directory.
 pub fn route_in(text: &str, dir: &Path) -> Result<String, String> {
-    route_with(text, dir, None, |_| None, |_| String::new())
+    route_with(text, dir, None, None, |_| None, |_| String::new())
 }
 
 /// `slot nodes route`: the assignments of the node a job in `dir` goes to.
@@ -522,22 +568,27 @@ pub fn route_in(text: &str, dir: &Path) -> Result<String, String> {
 /// `place` names for the job's repository and tree (the daemon's
 /// placement, by the nodes' last answers and records), with its reason,
 /// when the file has it; else the file's route. `version` names the slot
-/// version the chosen node's daemon runs ([`NODE_VERSION_ENV`]).
+/// version the chosen node's daemon runs ([`NODE_VERSION_ENV`]). The sync
+/// mode is the file's `spill_sync_ignored` unless the caller has a
+/// `SLOT_SYNC_IGNORED` of its own (`callers`), as for a job the daemon
+/// hands to the node ([`node_env`]).
 pub fn route_with(
     text: &str,
     dir: &Path,
     pin: Option<&str>,
+    callers: Option<&str>,
     place: impl FnOnce(crate::proto::PlaceAsk) -> Option<crate::proto::Placed>,
     version: impl FnOnce(&str) -> String,
 ) -> Result<String, String> {
     let reg = parse_registry(text)?;
+    let ignored = reg.spill.sync_ignored;
     if let Some(name) = pin {
         let node = reg
             .nodes
             .iter()
             .find(|n| n.name == name)
             .ok_or_else(|| format!("SLOT_NODE `{name}` has no [remote.{name}] entry"))?;
-        return assignments_why(node, false, "", &version(&node.name));
+        return assignments_why(node, false, "", &version(&node.name), ignored, callers);
     }
     let (repo, checkout) = crate::client::git_tree(dir);
     let ask = crate::proto::PlaceAsk {
@@ -552,7 +603,7 @@ pub fn route_with(
         Some((node, why)) => (node, why),
         None => (route(&reg, repo.as_deref())?, String::new()),
     };
-    assignments_why(node, true, &why, &version(&node.name))
+    assignments_why(node, true, &why, &version(&node.name), ignored, callers)
 }
 
 /// The node a caller pinned: its `SLOT_NODE` when that is not the node an
@@ -978,6 +1029,7 @@ repositories = ["repo-b", "repo-c"]
             ROUTED,
             dir,
             None,
+            None,
             |ask| {
                 assert_eq!(ask.repo, None, "not a checkout");
                 assert_eq!(ask.cwd, dir.to_string_lossy(), "its tree is the directory");
@@ -1000,7 +1052,7 @@ repositories = ["repo-b", "repo-c"]
             !placed.contains(" SLOT_NODE_VERSION"),
             "not exported: {placed}"
         );
-        let unknown = route_with(ROUTED, dir, None, |_| Some(to("build-9")), runs).unwrap();
+        let unknown = route_with(ROUTED, dir, None, None, |_| Some(to("build-9")), runs).unwrap();
         assert!(unknown.starts_with("SLOT_NODE=build-1\n"), "{unknown}");
         assert!(unknown.contains("\nSLOT_PLACED=build-1\n"), "{unknown}");
         assert!(unknown.contains("\nSLOT_PLACED_WHY=\n"), "{unknown}");
@@ -1012,6 +1064,7 @@ repositories = ["repo-b", "repo-c"]
             ROUTED,
             dir,
             Some("build-2"),
+            None,
             |_| panic!("a pinned job is not placed"),
             runs,
         )
@@ -1022,7 +1075,7 @@ repositories = ["repo-b", "repo-c"]
             pinned.contains("\nSLOT_NODE_VERSION=0.63.0+g31e76f1\n"),
             "{pinned}"
         );
-        assert!(route_with(ROUTED, dir, Some("build-9"), |_| None, runs).is_err());
+        assert!(route_with(ROUTED, dir, Some("build-9"), None, |_| None, runs).is_err());
 
         assert_eq!(pinned_node(Some("build-2"), None), Some("build-2".into()));
         assert_eq!(
@@ -1098,51 +1151,89 @@ repositories = ["repo-b", "repo-c"]
         assert!(route_in("", &other).is_err());
     }
 
-    /// The value the assignments `route` give `key`, without its shell
-    /// quotes, when their `export` line names `key`.
-    fn exported<'a>(route: &'a str, key: &str) -> Option<&'a str> {
-        let named = route
+    /// The variables the assignments `route` export, each with its value
+    /// without its shell quotes.
+    fn exports(route: &str) -> BTreeMap<String, String> {
+        let names: Vec<&str> = route
             .lines()
             .filter_map(|l| l.strip_prefix("export "))
-            .any(|names| names.split(' ').any(|n| n == key));
-        let value = route
+            .flat_map(|names| names.split(' '))
+            .collect();
+        route
             .lines()
-            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))?;
-        named.then(|| value.trim_matches('\''))
+            .filter_map(|l| l.split_once('='))
+            .filter(|(k, _)| names.contains(k))
+            .map(|(k, v)| (k.to_string(), v.trim_matches('\'').to_string()))
+            .collect()
     }
 
-    /// A job reaches a node of the registry in one mode, whoever sends it.
-    /// The daemon builds the environment of the client of a job it hands to
-    /// the node ([`crate::server::spill::child_env`]); a caller that takes
-    /// the route itself (`eval "$(slot nodes route)"`) gets its client's
-    /// environment from these assignments. Both name the node's host, its
-    /// ssh command, its `slot` and same-path mode. Without the mode the
-    /// route's job is mirrored under the node's workspace root and gets a
-    /// target directory in the node's cache, so its build is not in its
-    /// tree's own `target`.
+    /// A job of a shell that took the route (`eval "$(slot nodes route)"`)
+    /// and a job the daemon hands to the node have one environment for the
+    /// node: what the route exports is what the hand-off adds to its
+    /// client's ([`crate::server::spill::child_env`]), no variable more and
+    /// none less, for every node, whatever the host's `spill_sync_ignored`
+    /// says and whether or not the caller has a `SLOT_SYNC_IGNORED` of its
+    /// own. So the two run in one mode and send the same files: at the
+    /// tree's own path (without the mode the route's job is mirrored under
+    /// the node's workspace root and builds into the node's cache), and
+    /// with what git ignores exactly when the host's key is on and the
+    /// caller set nothing. Not compared: what the route says about itself
+    /// (the node's name and deadline, the daemon's placement) and the mark
+    /// of a daemon's client.
     #[test]
-    fn the_route_exports_what_the_hand_off_sets_for_the_node() {
-        let reg = parse_registry(ROUTED).unwrap();
-        for node in &reg.nodes {
-            let target = crate::server::spill::Target::of(node).unwrap();
-            let handed = crate::server::spill::child_env(&[], &target, false);
-            for placed in [true, false] {
-                let route = assignments(node, placed).unwrap();
-                for key in [
-                    "SLOT_HOST",
-                    "SLOT_SSH",
-                    "SLOT_REMOTE",
-                    "SLOT_REMOTE_SAME_PATH",
-                ] {
-                    let set = handed
+    fn the_route_exports_the_environment_the_hand_off_sets() {
+        let t = tempfile::tempdir().unwrap();
+        let own = ["SLOT_NODE", "SLOT_NODE_END", PLACED_ENV, PLACED_WHY_ENV];
+        for key in [
+            "",
+            "spill_sync_ignored = true\n",
+            "spill_sync_ignored = false\n",
+        ] {
+            let text = format!("{key}{ROUTED}");
+            let reg = parse_registry(&text).unwrap();
+            // Each node as a caller pinned it, and the one the file routes
+            // a directory outside git to.
+            let routes = reg
+                .nodes
+                .iter()
+                .map(|n| (Some(n.name.as_str()), n))
+                .chain([(None, route(&reg, None).unwrap())]);
+            for (pin, node) in routes {
+                let target = crate::server::spill::Target::of(node).unwrap();
+                for callers in [None, Some("0"), Some("1")] {
+                    let caller: Vec<String> = callers
                         .iter()
-                        .find_map(|e| e.strip_prefix(key)?.strip_prefix('='));
-                    assert!(set.is_some(), "the hand-off sets {key}: {handed:?}");
+                        .map(|v| format!("SLOT_SYNC_IGNORED={v}"))
+                        .collect();
+                    let handed: BTreeMap<String, String> =
+                        crate::server::spill::child_env(&caller, &target, reg.spill.sync_ignored)
+                            .iter()
+                            .filter(|e| !caller.contains(e))
+                            .filter_map(|e| e.split_once('='))
+                            .filter(|(k, _)| *k != crate::server::spill::SPILLED_ENV)
+                            .map(|(k, v)| (k.to_string(), v.to_string()))
+                            .collect();
+                    let route =
+                        route_with(&text, t.path(), pin, callers, |_| None, |_| String::new())
+                            .unwrap();
+                    let mut routed = exports(&route);
+                    routed.retain(|k, _| !own.contains(&k.as_str()));
+                    let case = format!(
+                        "{} (pinned: {}) with `{}` and the caller's own {callers:?}:\n{route}",
+                        node.name,
+                        pin.is_some(),
+                        key.trim()
+                    );
+                    assert_eq!(routed, handed, "{case}");
                     assert_eq!(
-                        exported(&route, key),
-                        set,
-                        "{key} of {}, placed {placed}:\n{route}",
-                        node.name
+                        routed.get("SLOT_REMOTE_SAME_PATH").map(String::as_str),
+                        Some("1"),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        routed.get("SLOT_SYNC_IGNORED").map(String::as_str),
+                        (reg.spill.sync_ignored && callers.is_none()).then_some("1"),
+                        "{case}"
                     );
                 }
             }

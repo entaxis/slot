@@ -497,11 +497,16 @@ fn nodes(cmd: &slot::cli::NodesCmd) -> Result<i32> {
                     .map(|r| r.slot_version)
                     .unwrap_or_default()
             };
+            // The caller's own sync mode stays: the route names the host's
+            // only for a caller that set none, as the daemon does for a job
+            // it hands to a node.
+            let callers = var(slot::sync::SYNC_IGNORED_ENV);
             let routed = read(&path).map_err(|e| format!("{e:#}")).and_then(|text| {
                 hostconfig::route_with(
                     &text,
                     &dir,
                     pin.as_deref(),
+                    callers.as_deref(),
                     |ask| slot::client::ask_place(&a.socket, ask),
                     version,
                 )

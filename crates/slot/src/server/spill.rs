@@ -215,38 +215,32 @@ fn under_home_cache(req: &Request) -> bool {
     format!("{}/", req.cwd).starts_with(&cache) || req.argv.iter().any(|a| a.contains(&cache))
 }
 
-/// The spilled job's environment: the job's, with the node's `SLOT_HOST`,
-/// `SLOT_SSH` and `SLOT_REMOTE`, same-path mode and [`SPILLED_ENV`]. A job
-/// whose caller set no `SLOT_SYNC_IGNORED` gets `SLOT_SYNC_IGNORED=1` when
+/// The spilled job's environment: the job's, with the node's settings of a
+/// job's client ([`crate::hostconfig::node_env`], the list `slot nodes
+/// route` exports too) and [`SPILLED_ENV`]. The settings are the node's
+/// `SLOT_HOST`, `SLOT_SSH` and `SLOT_REMOTE`, same-path mode and, for a job
+/// whose caller set no `SLOT_SYNC_IGNORED`, `SLOT_SYNC_IGNORED=1` when
 /// `sync_ignored` (the host's `spill_sync_ignored`): the node then reads
-/// what git ignores here as a job of the node route does, not what an
-/// earlier sync left in its mirror.
+/// what git ignores as it is here, not what an earlier sync left in its
+/// mirror.
 pub fn child_env(env: &[String], t: &Target, sync_ignored: bool) -> Vec<String> {
-    let drop = [
-        "SLOT_HOST",
-        "SLOT_SSH",
-        "SLOT_REMOTE",
-        SAME_PATH_ENV,
-        super::JOB_ENV,
-    ];
+    let node = crate::hostconfig::node_env(
+        &t.host,
+        &t.ssh,
+        &t.slot_path,
+        sync_ignored,
+        get(env, crate::sync::SYNC_IGNORED_ENV),
+    );
     let mut out: Vec<String> = env
         .iter()
         .filter(|e| {
             let k = e.split_once('=').map_or(e.as_str(), |(k, _)| k);
-            !drop.contains(&k) && k != SPILLED_ENV
+            k != super::JOB_ENV && k != SPILLED_ENV && !node.iter().any(|(set, _)| *set == k)
         })
         .cloned()
         .collect();
-    if sync_ignored && get(env, crate::sync::SYNC_IGNORED_ENV).is_none() {
-        out.push(format!("{}=1", crate::sync::SYNC_IGNORED_ENV));
-    }
-    out.extend([
-        format!("SLOT_HOST={}", t.host),
-        format!("SLOT_SSH={}", t.ssh.join(" ")),
-        format!("SLOT_REMOTE={}", t.slot_path),
-        format!("{SAME_PATH_ENV}={}", crate::hostconfig::NODE_MODE.1),
-        format!("{SPILLED_ENV}=1"),
-    ]);
+    out.extend(node.iter().map(|(k, v)| format!("{k}={v}")));
+    out.push(format!("{SPILLED_ENV}=1"));
     out
 }
 

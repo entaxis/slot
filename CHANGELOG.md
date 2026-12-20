@@ -15,11 +15,20 @@
   now prints `SLOT_REMOTE_SAME_PATH=1` and exports it, from the one definition the daemon uses
   for a job it hands to a node (`hostconfig::NODE_MODE`): a job reaches a node at its tree's own
   path whichever of the two sent it.
+- Fixed: such a job also sent no file git ignores, while the same job through the daemon or
+  through `contrib/slot-wrapper` did: it read on the node what an earlier job's sync had left of
+  an ignored file (a generated input), or found none. The settings of a job's client for a node
+  are now one list (`hostconfig::node_env`) for the route and for the daemon's hand-off, so
+  `slot nodes route` prints and exports `SLOT_SYNC_IGNORED=1` exactly when the hand-off sets it:
+  with `spill_sync_ignored` on in the host configuration file (the default) and no
+  `SLOT_SYNC_IGNORED` in the caller's environment. With the key off, or with a value of the
+  caller's own (`0` keeps ignored files here), the route does not name the variable.
 - Changed: with that, every node of the host configuration file needs `--same-path-root` on
   its `slot serve` and `slot shell` for a job of its route, as it did for a job the daemon hands
   to it. A node without the roots refuses the sync of such a job: the job does not run (exit 3),
-  or runs on this machine's daemon under `SLOT_REMOTE_FALLBACK=local`. The route does not name
-  what a sync sends: `SLOT_SYNC_IGNORED` and `SLOT_ENV` stay the caller's or its wrapper's.
+  or runs on this machine's daemon under `SLOT_REMOTE_FALLBACK=local`. `spill_sync_ignored` now
+  decides for a job of a caller that took the route too; a host that wants its route jobs to
+  leave ignored files here sets it to `false`, or the caller sets `SLOT_SYNC_IGNORED=0`.
 
 ## 0.65.2 — 2026-12-19
 

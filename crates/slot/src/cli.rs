@@ -1031,12 +1031,18 @@ pub enum NodesCmd {
     /// Print the node a job in DIR goes to, as shell assignments of
     /// `SLOT_NODE` (the entry's name), `SLOT_HOST`, `SLOT_SSH`,
     /// `SLOT_REMOTE`, `SLOT_REMOTE_SAME_PATH` (`1`: the node runs the job
-    /// at the path its tree has here, as it runs a job the daemon hands to
-    /// it), `SLOT_NODE_END` (the node's deadline, Unix seconds; empty
-    /// without one, so an earlier value is cleared), `SLOT_PLACED` (the
-    /// node's name when the route placed the job, empty for a pinned node),
+    /// at the path its tree has here), `SLOT_SYNC_IGNORED` (`1`: the job's
+    /// sync sends what git ignores too; only when `spill_sync_ignored` of
+    /// the host configuration file is on and the caller's environment has
+    /// no `SLOT_SYNC_IGNORED`, else the variable is not printed),
+    /// `SLOT_NODE_END` (the node's deadline, Unix seconds; empty without
+    /// one, so an earlier value is cleared), `SLOT_PLACED` (the node's name
+    /// when the route placed the job, empty for a pinned node),
     /// `SLOT_PLACED_WHY` (why the daemon placed it there) and an `export`
-    /// line of these eight, for `eval "$(slot nodes route)"`.
+    /// line of these, for `eval "$(slot nodes route)"`. From `SLOT_HOST` to
+    /// `SLOT_SYNC_IGNORED` they are what the daemon sets for a job it hands
+    /// to the node: a job of a shell that evaluated the route runs where a
+    /// handed job runs and sends what one sends.
     /// Before the `export` line, `SLOT_NODE_VERSION` names the slot version
     /// the node's daemon runs, its own build as it answered the daemon here
     /// at its last poll (`--http`, 2 s at most), not the binary installed on
