@@ -96,6 +96,22 @@ Test: `sh .github/scripts/pr-scope.test.sh`, also run by `cargo test`.
   fails only there is rerun once and named in the report, and the test is not loosened.
 - A test registry of a named node writes `slot_path`: the client holds `SLOT_HOST`, `SLOT_SSH` and
   `SLOT_REMOTE` against the entry.
+- A job reaches a node with one environment, whoever sends it. `hostconfig::node_env` is the one
+  list of what a job's client reads for a node (host, ssh command, `slot`, same-path mode, and
+  `SLOT_SYNC_IGNORED=1` under the host's `spill_sync_ignored`). The daemon's hand-off
+  (`spill::child_env`) and `slot nodes route` both take it, and
+  `the_route_exports_the_environment_the_hand_off_sets` holds them equal: add a variable there
+  and nowhere else.
+- The client's `slot: synced to …` line ends with the job's mode, `same path` or `mirror <dir>`.
+  A mirror job on a node of the registry builds into the node's cache, not into its tree's
+  `target`; it comes from a caller that set `SLOT_HOST` without the route or from a tree outside
+  `SLOT_REMOTE_SAME_PATH_ROOT`. Up to 0.65.2 a shell that had evaluated the route sent every
+  later job that way, without ignored files and without `.git`.
+- A shell that starts jobs holds no route from a release up to 0.65.2: read `slot nodes route` in
+  a subshell and name the node on the one command (`SLOT_NODE=<name> slot …`).
+- A change under `spec/domains/` changes the specification's digest: put the digest
+  `ess specify http validate` names into `spec/http.yaml` in the same commit, or `task check`
+  fails at `ui-spec-check`.
 
 ## UX gates and rounds
 
