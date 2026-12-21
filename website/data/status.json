@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
   "asOf": "2026-12-20",
-  "source": "CHANGELOG.md 0.1.0 to 0.65.3 and docs/design.md sections 10 to 26",
+  "source": "CHANGELOG.md 0.1.0 to 0.65.4 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -224,7 +224,7 @@
       "area": "Remote",
       "label": "Same-path mirrors and products back",
       "status": "shipped",
-      "detail": "A tree under the home syncs to its own path on the node, like a CI runner's checkout; a remote cargo build brings its products back into the local target directory (0.34.0); the client's synced line ends with where the tree went on the server, same path or mirror with the directory there (0.65.3).",
+      "detail": "A tree under the home syncs to its own path on the node, like a CI runner's checkout; a remote cargo build brings its products back into the local target directory (0.34.0); the client's synced line ends with where the tree went on the server, same path or mirror with the directory there (0.65.3). Nested Cargo workspaces can use parent directories inside the same worktree for their build output (0.65.4).",
       "href": "/docs/remote-builds"
     },
     {

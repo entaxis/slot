@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.65.4 — 2026-12-21
+
 - Fixed a refused same-path build when Cargo metadata retains parent components in a
   nested workspace's target directory. For example, a workspace in `tools/example`
   can now build into `../../target/example`. Resolution stays in the worktree and
