@@ -536,6 +536,19 @@ mod tests {
         let explicit = target_dir(&argv, &cwd, &top, Some(relative)).unwrap();
         assert_eq!(explicit.dir, cwd.join(relative));
         assert!(!plain(&explicit.dir));
+
+        // A link in the part Cargo would traverse cannot be erased by
+        // the next parent step. Leave the refusal visible to the server.
+        std::os::unix::fs::symlink(top.join("tools"), cwd.join("link")).unwrap();
+        let crossing = "link/../target/example";
+        std::fs::write(
+            cwd.join(".cargo/config.toml"),
+            format!("[build]\ntarget-dir = \"{crossing}\"\n"),
+        )
+        .unwrap();
+        let refused = target_dir(&argv, &cwd, &top, None).unwrap();
+        assert_eq!(refused.dir, cwd.join(crossing));
+        assert!(!plain(&refused.dir));
     }
 
     #[test]
