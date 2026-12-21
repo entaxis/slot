@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Fixed a refused same-path build when Cargo metadata retains parent components in a
+  nested workspace's target directory. For example, a workspace in `tools/example`
+  can now build into `../../target/example`. Resolution stays in the worktree and
+  refuses symlink crossings. The server still checks its configured roots. An explicit
+  `CARGO_TARGET_DIR` still requires a path without parent components.
+
 ## 0.65.3 — 2026-12-20
 
 - Fixed: a job of a shell that had evaluated the node's route (`eval "$(slot nodes route)"`)

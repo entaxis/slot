@@ -224,6 +224,45 @@ fn target_of(json: &[u8]) -> Option<Target> {
     Some(Target { dir, default })
 }
 
+/// Cargo metadata can retain parent components from a nested workspace's
+/// build.target-dir. Only reduce them along actual directories in this
+/// worktree. A new output suffix may be absent, but no parent step may
+/// cancel a missing directory, traverse a link, or leave the tree.
+///
+/// On refusal the caller keeps the original path. Its parent components
+/// continue to fail the server's plain-path check.
+fn nested_target(dir: &Path, top: &Path) -> Option<PathBuf> {
+    let relative = dir.strip_prefix(top).ok()?;
+    if !relative.components().any(|c| c == Component::ParentDir)
+        || !plain(top)
+        || top.canonicalize().ok()? != top
+    {
+        return None;
+    }
+    let mut resolved = top.to_path_buf();
+    let mut missing = false;
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => {
+                resolved.push(name);
+                if !missing {
+                    match std::fs::symlink_metadata(&resolved) {
+                        Ok(m) if m.is_dir() => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing = true,
+                        _ => return None,
+                    }
+                }
+            }
+            Component::ParentDir if !missing && resolved != top => {
+                resolved.pop();
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (resolved != top).then_some(resolved)
+}
+
 /// The target directory a same-path job builds into, the client's own:
 /// `CARGO_TARGET_DIR` (`env_target`, relative to `cwd`); for a cargo
 /// command the one `cargo metadata` names for its manifest
@@ -267,12 +306,15 @@ pub fn target_dir(
         .env_remove("CARGO_TARGET_DIR")
         .stdin(Stdio::null())
         .stderr(Stdio::null());
-    if let Some(t) = c
+    if let Some(mut t) = c
         .output()
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| target_of(&o.stdout))
     {
+        if let Some(dir) = nested_target(&t.dir, top) {
+            t.dir = dir;
+        }
         return Some(t);
     }
     // A guess: a cargo configuration, also one in the tree, may name
@@ -458,6 +500,97 @@ mod tests {
             git_dirs_of("/srv/u/../x\n/srv/u/r/.git\n"),
             Vec::<PathBuf>::new()
         );
+    }
+
+    /// A nested Cargo workspace can put its products under the outer
+    /// tree's shared target directory. Exercise Cargo's configuration
+    /// discovery, including the case where the output does not exist yet.
+    #[test]
+    fn nested_metadata_target_stays_inside_the_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let top = temp.path().canonicalize().unwrap();
+        let cwd = top.join("tools/example");
+        std::fs::create_dir_all(cwd.join(".cargo")).unwrap();
+        std::fs::create_dir_all(cwd.join("src")).unwrap();
+        std::fs::write(cwd.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            cwd.join("Cargo.toml"),
+            "[package]\nname = \"example\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        let argv = v(&[env!("CARGO"), "build", "--release"]);
+        let relative = "../../target/example";
+        std::fs::write(
+            cwd.join(".cargo/config.toml"),
+            format!("[build]\ntarget-dir = \"{relative}\"\n"),
+        )
+        .unwrap();
+        let target = target_dir(&argv, &cwd, &top, None).unwrap();
+        assert_eq!(target.dir, top.join("target/example"));
+        assert!(!target.default);
+        assert!(plain(&target.dir));
+        assert!(
+            !target.dir.exists(),
+            "resolution must create no directories"
+        );
+        let explicit = target_dir(&argv, &cwd, &top, Some(relative)).unwrap();
+        assert_eq!(explicit.dir, cwd.join(relative));
+        assert!(!plain(&explicit.dir));
+    }
+
+    #[test]
+    fn metadata_never_cancels_an_escape_link_or_missing_component() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let top = base.join("repo");
+        let cwd = top.join("nested");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir(top.join("target")).unwrap();
+        std::fs::write(top.join("file"), b"").unwrap();
+        symlink(top.join("target"), top.join("inside")).unwrap();
+        symlink(&base, top.join("outside")).unwrap();
+        symlink(top.join("absent"), top.join("dangling")).unwrap();
+        for path in [
+            "nested/../target",
+            "nested/../target/new",
+            "nested/../target/../target/new",
+        ] {
+            let got = nested_target(&top.join(path), &top).unwrap();
+            assert!(plain(&got), "{path}");
+            assert_eq!(
+                got,
+                top.join(if path.ends_with("new") {
+                    "target/new"
+                } else {
+                    "target"
+                })
+            );
+        }
+        for path in [
+            "nested/../..",
+            "nested/../../repo/target",
+            "nested/..",
+            "inside/../target",
+            "outside/../target",
+            "dangling/../target",
+            "nested/../inside/product",
+            "nested/../outside",
+            "nested/../dangling",
+            "file/../target",
+            "missing/../target",
+            "nested/../file",
+        ] {
+            let original = top.join(path);
+            assert_eq!(nested_target(&original, &top), None, "{path}");
+            assert!(!plain(&original), "{path} must still fail the server check");
+        }
+        assert_eq!(
+            nested_target(&base.join("sibling/../repo/target"), &top),
+            None
+        );
+        assert_eq!(nested_target(Path::new("nested/../target"), &top), None);
     }
 
     #[test]

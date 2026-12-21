@@ -1160,7 +1160,13 @@ The job then runs as on a CI runner, with everything at the workstation's paths:
   node ([Git state of the job](#git-state-of-the-job)).
 - The target directory: `CARGO_TARGET_DIR` when it is set here, else the one `cargo metadata`
   names for the command's manifest (`--manifest-path driver/Cargo.toml` builds into
-  `driver/target`). The paths cargo prints, and `CARGO_BIN_EXE_*` in tests, are valid on both
+  `driver/target`). A nested workspace can set `build.target-dir = "../../target/example"`
+  in `tools/example/.cargo/config.toml`. If Cargo metadata retains the parent components,
+  slot resolves them within the client's worktree. Every directory traversed before a
+  parent step must exist. The path cannot cross a symlink, leave the tree even temporarily,
+  or finish at its root. The output directory itself may be new. An explicit
+  `CARGO_TARGET_DIR` with parent components still fails the server's path check.
+  The paths cargo prints, and `CARGO_BIN_EXE_*` in tests, are valid on both
   machines, and a build's products come back to the same paths. It must lie below a
   `--same-path-root` too. When it is the directory cargo resolves by itself (`target` beside
   the workspace's root manifest), the job gets no `CARGO_TARGET_DIR`: the variable is part of a
