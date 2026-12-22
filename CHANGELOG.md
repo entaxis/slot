@@ -6,7 +6,8 @@
   commands failed. A tree that holds the git directory or the target directory of another
   workspace on the node now stays while that workspace does, and counts as used when it was.
   `slot nodes forget` refuses the checkout and names the job.
-- A node also keeps the other roots of a queued or running job.
+- A node also keeps the other roots of a queued or running job and the tree with the link it
+  names a root by. A job's record on the node names those paths in `root_paths`.
 - Fixed a job lost by `systemctl --user reload slot`: a request that arrived while the daemon
   handed over was queued in the image that ended, and its client waited for good. The next
   image now queues it.

@@ -401,7 +401,7 @@ fn forget_path(home: &Path, path: &str, roots: &Roots<'_>) -> Result<PathBuf, St
 
 /// What a queued or running job of the node daemon works in: its id and
 /// its directories (its working directory, the other roots of its
-/// workspace and its target directory).
+/// workspace, the paths it names them by and its target directory).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Busy {
     /// Job id on this node.
@@ -428,7 +428,7 @@ pub fn busy_of(state: &str) -> Result<Vec<Busy>, String> {
         })
         .map(|j| {
             let id = j.get("id").and_then(serde_json::Value::as_i64).unwrap_or(0);
-            let dirs = ["cwd", "extra_trees", "node_target_dir"]
+            let dirs = ["cwd", "extra_trees", "root_paths", "node_target_dir"]
                 .iter()
                 .filter_map(|k| j.get(k))
                 .flat_map(|v| v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice))
@@ -1783,7 +1783,7 @@ mod tests {
     #[test]
     fn the_jobs_a_state_answer_names_are_its_own_queued_and_running_ones() {
         let state = r#"{"active":[
-            {"id":3,"cwd":"/w/a","extra_trees":["/w/specs"],
+            {"id":3,"cwd":"/w/a","extra_trees":["/w/specs"],"root_paths":["/w/x/specs"],
              "node_target_dir":"/w/b/target"},
             {"id":4,"cwd":"/x","from_node":true},
             {"id":5,"cwd":""}
@@ -1793,7 +1793,7 @@ mod tests {
             [
                 Busy {
                     id: 3,
-                    dirs: ["/w/a", "/w/specs", "/w/b/target"]
+                    dirs: ["/w/a", "/w/specs", "/w/x/specs", "/w/b/target"]
                         .map(PathBuf::from)
                         .to_vec(),
                 },

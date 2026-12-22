@@ -4630,7 +4630,7 @@ fn a_node_over_its_workspace_budget_deletes_the_least_recently_used_idle_workspa
 }
 
 /// Eviction keeps every tree a queued job needs: its own, its other roots,
-/// and the one it builds into.
+/// the one with the link it names a root by, and the one it builds into.
 #[test]
 fn the_trees_a_queued_job_needs_are_kept() {
     let f = start_cfg(1, |c| {
@@ -4650,10 +4650,11 @@ fn the_trees_a_queued_job_needs_are_kept() {
         "true",
     );
     req.extra_trees = vec![tree("b1").to_string_lossy().into_owned()];
+    req.root_paths = vec![tree("c1").join("link").to_string_lossy().into_owned()];
     let (c, _) = submit(&f, req);
     let mut kept: Vec<String> = f.server.busy_workspaces().into_iter().collect();
     kept.sort();
-    assert_eq!(kept, ["a1", "b1", "d1"]);
+    assert_eq!(kept, ["a1", "b1", "c1", "d1"]);
     std::fs::write(f.root.join("go"), "").unwrap();
     assert_eq!(collect(h).code, 0);
     assert_eq!(collect(c).code, 0);

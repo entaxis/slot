@@ -2467,16 +2467,9 @@ impl Server {
                 from_node: false,
                 sync_ms: req.workspace.as_ref().and(req.sync_ms),
                 sync_bytes: req.workspace.as_ref().and(req.sync_bytes),
-                extra_trees: if req.workspace.is_some() {
-                    req.extra_trees.clone()
-                } else {
-                    Vec::new()
-                },
-                root_from: if req.workspace.is_some() {
-                    req.root_from.clone()
-                } else {
-                    Vec::new()
-                },
+                extra_trees: of_workspace(&req, &req.extra_trees),
+                root_paths: of_workspace(&req, &req.root_paths),
+                root_from: of_workspace(&req, &req.root_from),
                 back_ms: None,
                 compile_ms: None,
                 test_ms: None,
@@ -3314,15 +3307,15 @@ impl Server {
     }
 
     /// Workspace ids a queued or running job uses: whose tree holds its
-    /// working directory, another root of its workspace or its target
-    /// directory.
+    /// working directory, another root of its workspace, the link it names
+    /// that root by or its target directory.
     fn busy_workspaces(&self) -> HashSet<String> {
         let ws_root = &self.cfg.ws_root;
         let mut used: Vec<PathBuf> = Vec::new();
         for l in self.inner.lock().expect("server lock").active.values() {
             if l.job.remote {
-                let trees = l.job.extra_trees.iter().chain([&l.job.cwd]);
-                used.extend(trees.map(PathBuf::from));
+                let roots = l.job.extra_trees.iter().chain(&l.job.root_paths);
+                used.extend(roots.chain([&l.job.cwd]).map(PathBuf::from));
                 used.extend(l.env_target.clone());
             }
         }
@@ -6521,6 +6514,11 @@ fn job_file_limit(
         });
     }
     (job != own).then_some(job)
+}
+
+/// What a request says of its workspace's roots; nothing for a local job.
+fn of_workspace<T: Clone>(req: &Request, roots: &[T]) -> Vec<T> {
+    req.workspace.iter().flat_map(|_| roots.to_vec()).collect()
 }
 
 /// Why a synced workspace was deleted, in words.

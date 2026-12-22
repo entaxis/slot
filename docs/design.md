@@ -993,9 +993,9 @@ Found against the real server, missed by the ssh stand-in:
 7. **A deleted mirror under a queued job.** Removing a workspace mirror by hand while a job for it
    was queued left the job without a working directory. Eviction of server target directories skips every workspace
    with a queued or running job for this reason. A same-path job needs more trees than its own:
-   its other roots, the one it builds into, and for a linked worktree the checkout with
-   the git directory. Eviction deleted such a checkout, idle itself, under a queued job, whose git
-   commands then failed. It now reads the git directory
+   its other roots, the tree with the link it names one by, the one it builds into, and for a
+   linked worktree the checkout with the git directory. Eviction deleted such a checkout, idle
+   itself, under a queued job, whose git commands then failed. It now reads the git directory
    from the `.git` file the sync leaves in each tree, without running git: a tree that holds what
    another workspace needs is as old as the later used of the two and stays while the other does
    (`cache::OnNode`), and `slot nodes forget` refuses it while a job uses the worktree. No record

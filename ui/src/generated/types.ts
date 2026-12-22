@@ -336,6 +336,14 @@ sync_bytes?: number,
  */
 extra_trees?: Array<string>, 
 /**
+ * A job a node runs: each root of `extra_trees`, in its order, by the
+ * path the job names it by, through any symbolic link there: the tree
+ * that holds the link stays on the node while the job is there.
+ * Absent when every root is named by its own path, and from an older
+ * client or daemon.
+ */
+root_paths?: Array<string>, 
+/**
  * A remote job: each root of `extra_trees` that got, for this job,
  * the files of another directory (`--root-from PATH=DIR`), with that
  * directory. Absent when no root was replaced, and from an older
