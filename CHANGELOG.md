@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.66.0 — 2026-12-22
+
 - Fixed a node that deleted a checkout while a job used a linked worktree of it: the job's git
   commands failed. A tree that holds the git directory or the target directory of another
   workspace on the node now stays while that workspace does, and counts as used when it was.

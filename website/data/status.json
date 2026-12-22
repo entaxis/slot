@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
-  "asOf": "2026-12-20",
-  "source": "CHANGELOG.md 0.1.0 to 0.65.4 and docs/design.md sections 10 to 26",
+  "asOf": "2026-12-22",
+  "source": "CHANGELOG.md 0.1.0 to 0.66.0 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -91,7 +91,7 @@
       "area": "Pool",
       "label": "Upgrade a busy daemon",
       "status": "shipped",
-      "detail": "systemctl --user reload slot re-executes at once and hands every running and queued job to the new binary (0.11.0), and the jobs a client sent to a build node itself, which the daemon only shows (0.64.0).",
+      "detail": "systemctl --user reload slot re-executes at once and hands every running and queued job to the new binary (0.11.0), and the jobs a client sent to a build node itself, which the daemon only shows (0.64.0); a request that arrives while the daemon hands over is queued by the next image, where its client waited for good (0.66.0).",
       "href": "/docs/getting-started#upgrade"
     },
     {
@@ -168,7 +168,7 @@
       "area": "Observation",
       "label": "Job log",
       "status": "shipped",
-      "detail": "One JSON line per finished job: command, toolchain, slots held, queue wait, run time, CPU seconds, peak memory, exit code.",
+      "detail": "One JSON line per finished job: command, toolchain, slots held, queue wait, run time, CPU seconds, peak memory, exit code; slot history show <id> prints the lines of a finished job (0.66.0).",
       "href": "/docs/how-it-works#job-log"
     },
     {
@@ -189,7 +189,7 @@
       "area": "Remote",
       "label": "Remote build server",
       "status": "shipped",
-      "detail": "SLOT_HOST syncs the repository with rsync and runs the build through slot proxy over ssh; target directories stay on the server.",
+      "detail": "SLOT_HOST syncs the repository with rsync and runs the build through slot proxy over ssh; target directories stay on the server; a cargo build directory of any name is left out of the sync (0.66.0); a job sent to a build server prints one line with its id there, also into a file (0.66.0).",
       "href": "/docs/remote-builds"
     },
     {
@@ -224,7 +224,7 @@
       "area": "Remote",
       "label": "Same-path mirrors and products back",
       "status": "shipped",
-      "detail": "A tree under the home syncs to its own path on the node, like a CI runner's checkout; a remote cargo build brings its products back into the local target directory (0.34.0); the client's synced line ends with where the tree went on the server, same path or mirror with the directory there (0.65.3). Nested Cargo workspaces can use parent directories inside the same worktree for their build output (0.65.4).",
+      "detail": "A tree under the home syncs to its own path on the node, like a CI runner's checkout; a remote cargo build brings its products back into the local target directory (0.34.0); the client's synced line ends with where the tree went on the server, same path or mirror with the directory there (0.65.3). Nested Cargo workspaces can use parent directories inside the same worktree for their build output (0.65.4); a build server refuses a mirror sync of a tree it holds at its own path (0.66.0).",
       "href": "/docs/remote-builds"
     },
     {
@@ -301,7 +301,7 @@
       "area": "Remote",
       "label": "Warm the node after a merge",
       "status": "shipped",
-      "detail": "slot warm in a checkout of main builds the repository on the node at the lowest priority, so the next worktree starts from a warm target (0.36.0).",
+      "detail": "slot warm in a checkout of main builds the repository on the node at the lowest priority, so the next worktree starts from a warm target (0.36.0); a warm-up writes no lock file (0.66.0).",
       "href": "/docs/remote-builds#warm-the-node-after-a-merge"
     },
     {
@@ -378,7 +378,7 @@
       "area": "Remote",
       "label": "Workspace roots go with a job",
       "status": "shipped",
-      "detail": "A job names more roots than its repository with slot --root or .slot.toml roots (trees before 0.48.0); a remote job syncs each to its own path on the node by the same sync and rules as its own tree (0.41.0, 0.48.0); a root named through a symbolic link is also at that path on the node, and slot nodes forget removes a stale link (0.56.0); a root brings the roots its own .slot.toml names, and those bring theirs, while the job stays the job of the tree it was started in (0.61.0); slot --root-from PATH=DIR gives the root at PATH the files of DIR for one job on a same-path node, and keeps any other job from syncing other files to PATH meanwhile (0.63.0); such a job waits in the queue for the path, in its turn, instead of failing (0.64.0).",
+      "detail": "A job names more roots than its repository with slot --root or .slot.toml roots (trees before 0.48.0); a remote job syncs each to its own path on the node by the same sync and rules as its own tree (0.41.0, 0.48.0); a root named through a symbolic link is also at that path on the node, and slot nodes forget removes a stale link (0.56.0); a root brings the roots its own .slot.toml names, and those bring theirs, while the job stays the job of the tree it was started in (0.61.0); slot --root-from PATH=DIR gives the root at PATH the files of DIR for one job on a same-path node, and keeps any other job from syncing other files to PATH meanwhile (0.63.0); such a job waits in the queue for the path, in its turn, instead of failing (0.64.0); a node keeps a checkout while a worktree of it is on the node, and the other roots of a queued or running job (0.66.0).",
       "href": "/docs/remote-builds#workspace-roots"
     },
     {
@@ -406,7 +406,7 @@
       "area": "Remote",
       "label": "Only allowed remotes reach a node",
       "status": "shipped",
-      "detail": "With remote-allow-origins a tree reaches a node only when one of its remotes is on the list; slot nodes forget removes a tree that reached a node (0.42.0). A repository with no remote is allowed by its path, a line path:/abs/repo for it and its linked worktrees (0.57.0).",
+      "detail": "With remote-allow-origins a tree reaches a node only when one of its remotes is on the list; slot nodes forget removes a tree that reached a node (0.42.0). A repository with no remote is allowed by its path, a line path:/abs/repo for it and its linked worktrees (0.57.0); slot nodes forget writes what it removed, and the address it came from, to the node's journal, and refuses a checkout a job's worktree needs (0.66.0).",
       "href": "/docs/remote-builds#only-trees-with-an-allowed-remote"
     },
     {
