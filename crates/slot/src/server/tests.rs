@@ -3321,6 +3321,49 @@ fn lost_tokens_come_back_while_another_process_holds_the_pool_open() {
     assert_eq!(events[0]["tokens"], 3, "{events:?}");
 }
 
+/// A job the daemon ends at its time limit while a child of it holds slots
+/// it took from the pool, as cargo does for its compilers: the SIGTERM ends
+/// the child before it gives them back. The watch writes back exactly
+/// those, and the slot of the job that still runs stays with it.
+#[test]
+fn slots_a_child_of_a_job_ended_at_its_time_limit_held_come_back() {
+    let f = start_cfg(6, |c| c.token_watch = WATCH);
+    let (_a, a) = holding_job(&f, 1);
+    set_run_limit(&f, Some(3), None);
+    let took = f.root.join("took");
+    // Each `sleep 600` stays until the daemon ends the job; the child has
+    // two, as a build driver that took a slot for each compiler has.
+    let child = format!(
+        "exec 3<>\"{}\"; sleep 600 3>&- & sleep 600 3>&- & \
+         dd bs=1 count=2 <&3 >/dev/null 2>&1; : > \"{}\"; wait",
+        f.server.pool().path().display(),
+        took.display()
+    );
+    let mut req = sh(&f.root, "sh -c \"$1\" & wait");
+    req.argv.extend(["sh".to_string(), child]);
+    let (c, id) = submit(&f, req);
+    wait_for_jobs(&f, "the job's child to take 2 slots", || took.exists());
+    assert_eq!(state_of(&f, id), JobState::Running);
+    assert_eq!(
+        f.server.pool().free(),
+        2,
+        "6 slots: 1 with each job, 2 with the child"
+    );
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let r = collect(c);
+    assert_eq!(r.code, 124, "{r:?}");
+    assert!(last_logged(&f).timed_out);
+    wait_for_watch(&f, "the child's slots to come back", || {
+        f.server.pool().free() == 5
+    });
+    // More passes would write back what the watch still took for lost.
+    after_passes(&f, 4);
+    assert_eq!(f.server.pool().free(), 5, "6 slots: 1 with the other job");
+    assert_eq!(restored(&f), 2, "the child held 2");
+    assert_eq!(f.server.removed.load(Ordering::Relaxed), 0);
+    assert_eq!(state_of(&f, a), JobState::Running);
+}
+
 #[test]
 fn slots_that_live_processes_hold_are_not_written_back() {
     let f = start_cfg(6, |c| c.token_watch = WATCH);
