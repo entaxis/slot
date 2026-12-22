@@ -73,7 +73,8 @@ What the shim sends through slot:
 
 `slot cargo clean` and `slot go clean`, written with `slot` in front, also run here and are no
 job: they delete this machine's build output, and on a build node they would clean the node's
-copy and leave the local `target/`.
+copy and leave the local `target/`. `slot sh -c 'cargo clean'` is a job: sent to a node, it cleans
+the tree's build directory there.
 
 Everything else runs directly: `go run`, `go mod`, `ignite check`, `ignite run`. A
 command inside a slot job (`SLOT_JOB` set) runs directly, so `slot task check` does not queue its

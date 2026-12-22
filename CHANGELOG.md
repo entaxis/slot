@@ -14,6 +14,7 @@
 - `slot history show <id>` prints the log lines of a finished job.
 - The README and the pages on remote builds say what a node job sends.
 - The remote builds page says that a target directory in a job's output is rewritten.
+- The agent integration page names the command that cleans a build directory on a node.
 
 ## 0.65.4 — 2026-12-21
 
