@@ -2166,7 +2166,7 @@ the products read from the target directory itself: `slot: artifacts not fetched
 with exit status: 23`).
 
 The rest of this section is the measurement and proposal of 2026-11-26. The view below was made by a probe inside its own jobs
-(`contrib/cache-key-probe.sh both`), on one build node: Amazon Linux 2023, kernel 6.18,
+(`contrib/cache-key-probe.sh both`, last in the tree at f911f37), on one build node: Amazon Linux 2023, kernel 6.18,
 bubblewrap 0.12.0, `unshare` of util-linux 2.37.4, sccache 0.18.0, rustc 1.100.0,
 `user.max_user_namespaces` 252898, the daemon without `--sandbox`, same-path mirrors. A statement
 marked *unverified* was neither measured nor read in a source.

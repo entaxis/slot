@@ -15,6 +15,7 @@
 - The README and the pages on remote builds say what a node job sends.
 - The remote builds page says that a target directory in a job's output is rewritten.
 - The agent integration page names the command that cleans a build directory on a node.
+- Removed `contrib/cache-key-probe.sh`, which nothing ran.
 
 ## 0.65.4 — 2026-12-21
 
