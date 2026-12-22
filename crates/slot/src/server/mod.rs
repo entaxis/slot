@@ -3313,26 +3313,28 @@ impl Server {
         Some(e)
     }
 
-    /// Workspace ids with a queued or running job.
+    /// Workspace ids a queued or running job uses: whose tree holds its
+    /// working directory, another root of its workspace or its target
+    /// directory.
     fn busy_workspaces(&self) -> HashSet<String> {
-        let g = self.inner.lock().expect("server lock");
-        g.active
-            .values()
-            .filter(|l| l.job.remote)
-            .filter_map(|l| {
-                Path::new(&l.job.cwd)
-                    .strip_prefix(&self.cfg.ws_root)
-                    .ok()
-                    .and_then(|r| r.components().next())
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .or_else(|| {
-                        if self.cfg.same_path_roots.is_empty() {
-                            return None;
-                        }
-                        crate::mirror::linked_id(&self.cfg.ws_root, Path::new(&l.job.cwd))
-                    })
-            })
-            .collect()
+        let ws_root = &self.cfg.ws_root;
+        let mut used: Vec<PathBuf> = Vec::new();
+        for l in self.inner.lock().expect("server lock").active.values() {
+            if l.job.remote {
+                let trees = l.job.extra_trees.iter().chain([&l.job.cwd]);
+                used.extend(trees.map(PathBuf::from));
+                used.extend(l.env_target.clone());
+            }
+        }
+        let mirrors = used
+            .iter()
+            .filter_map(|p| p.strip_prefix(ws_root).ok()?.iter().next())
+            .map(|id| id.to_string_lossy().into_owned());
+        let linked = crate::mirror::links(ws_root)
+            .into_iter()
+            .filter(|(_, tree)| used.iter().any(|p| p.starts_with(tree)))
+            .map(|(id, _)| id);
+        mirrors.chain(linked).collect()
     }
 
     /// The target directories and source mirrors of synced workspaces.

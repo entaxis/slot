@@ -400,8 +400,8 @@ fn forget_path(home: &Path, path: &str, roots: &Roots<'_>) -> Result<PathBuf, St
 }
 
 /// What a queued or running job of the node daemon works in: its id and
-/// its directories (its working directory and the other roots of its
-/// workspace).
+/// its directories (its working directory, the other roots of its
+/// workspace and its target directory).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Busy {
     /// Job id on this node.
@@ -411,7 +411,7 @@ pub struct Busy {
 }
 
 /// The queued and running jobs of `/api/state` (`state`), this daemon's
-/// own: their working directories and the other roots of their workspaces.
+/// own, with their directories.
 pub fn busy_of(state: &str) -> Result<Vec<Busy>, String> {
     let v: serde_json::Value =
         serde_json::from_str(state).map_err(|e| format!("/api/state: {e}"))?;
@@ -428,16 +428,11 @@ pub fn busy_of(state: &str) -> Result<Vec<Busy>, String> {
         })
         .map(|j| {
             let id = j.get("id").and_then(serde_json::Value::as_i64).unwrap_or(0);
-            let cwd = j.get("cwd").and_then(serde_json::Value::as_str);
-            let extra = j
-                .get("extra_trees")
-                .and_then(serde_json::Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(serde_json::Value::as_str);
-            let dirs = cwd
-                .into_iter()
-                .chain(extra)
+            let dirs = ["cwd", "extra_trees", "node_target_dir"]
+                .iter()
+                .filter_map(|k| j.get(k))
+                .flat_map(|v| v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice))
+                .filter_map(serde_json::Value::as_str)
                 .filter(|d| !d.is_empty())
                 .map(PathBuf::from)
                 .collect();
@@ -449,15 +444,17 @@ pub fn busy_of(state: &str) -> Result<Vec<Busy>, String> {
 /// Removes the tree at `path` (checked by the `forget` step's plan) unless
 /// a job of `busy` uses it: a directory of the job, the tree of the
 /// workspace mirror it works in, or the same-path tree the workspace root
-/// links to for it, is `path`, lies under it or holds it. For a mirror its
-/// records in the workspace root `ws` go too; for a same-path tree, every
-/// link of the workspace root to it or below it. Returns one line for each
-/// thing removed, the tree's with the bytes freed. A link at `path` is
+/// links to for it, or the git directory that tree uses, is `path`, lies
+/// under it or holds it. For a mirror its records in the workspace root `ws`
+/// go too; for a same-path tree, every link of the workspace root to it or
+/// below it. Returns one line for each thing removed, the tree's with the
+/// bytes freed. A link at `path` is
 /// removed alone, never what it points to, unless a job of `busy` has a
 /// directory there (issue #234).
 pub fn forget(path: &Path, ws: &Path, busy: &[Busy]) -> Result<Vec<String>, String> {
     let path = crate::never_sync::lexical(path);
     let ws = &crate::never_sync::lexical(ws);
+    let links = crate::mirror::links(ws);
     for job in busy {
         for d in &job.dirs {
             let d = crate::never_sync::lexical(d);
@@ -469,21 +466,30 @@ pub fn forget(path: &Path, ws: &Path, busy: &[Busy]) -> Result<Vec<String>, Stri
             {
                 trees.push(ws.join(first));
             }
-            if let Some(id) = crate::mirror::linked_id(ws, &d)
-                && let Ok(to) = std::fs::read_link(ws.join(id))
-            {
-                trees.push(crate::never_sync::lexical(&to));
-            }
+            trees.extend(
+                links
+                    .iter()
+                    .map(|(_, to)| crate::never_sync::lexical(to))
+                    .filter(|to| d.starts_with(to)),
+            );
             // A directory above the path (a local job in the account's
             // home) does not hold it; a synced tree above it does.
-            if d.starts_with(&path)
-                || trees
-                    .iter()
-                    .any(|t| t.starts_with(&path) || path.starts_with(t))
-            {
+            let used = |p: &PathBuf| p.starts_with(&path) || path.starts_with(p);
+            if d.starts_with(&path) || trees.iter().any(used) {
                 return Err(format!(
                     "{} is used by job {}; nothing removed",
                     path.display(),
+                    job.id
+                ));
+            }
+            let mut git = trees
+                .iter()
+                .flat_map(|t| crate::same_path::linked_git_dirs(t));
+            if let Some(g) = git.find(used) {
+                return Err(format!(
+                    "{} is used: {} is the git directory of job {}; nothing removed",
+                    path.display(),
+                    g.display(),
                     job.id
                 ));
             }
@@ -531,17 +537,12 @@ pub fn forget(path: &Path, ws: &Path, busy: &[Busy]) -> Result<Vec<String>, Stri
         }
         return Ok(lines);
     }
-    for e in std::fs::read_dir(ws).into_iter().flatten().flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let Ok(to) = std::fs::read_link(e.path()) else {
-            continue;
-        };
-        if crate::mirror::valid_id(&name)
-            && crate::never_sync::lexical(&to).starts_with(&path)
-            && std::fs::remove_file(e.path()).is_ok()
+    for (id, to) in links {
+        let link = ws.join(&id);
+        if crate::never_sync::lexical(&to).starts_with(&path) && std::fs::remove_file(&link).is_ok()
         {
-            forget_id(&name);
-            lines.push(format!("removed {} (its link)", e.path().display()));
+            forget_id(&id);
+            lines.push(format!("removed {} (its link)", link.display()));
         }
     }
     Ok(lines)
@@ -1757,10 +1758,33 @@ mod tests {
         assert!(forget(&tree, &ws, &[]).is_err(), "nothing there");
     }
 
+    /// The checkout that holds the git directory of a job's worktree is
+    /// refused, by any path that holds the directory or lies in it.
+    #[test]
+    fn forget_refuses_the_git_directory_of_a_jobs_worktree() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let (ws, main, wt) = (root.join("ws"), root.join("w/main"), root.join("t/wt"));
+        let git = main.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(git.join("commondir"), "../..\n").unwrap();
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", git.display())).unwrap();
+        crate::mirror::link(&ws, "00aa", &wt).unwrap();
+        crate::mirror::link(&ws, "00bb", &main).unwrap();
+        let busy = [job(5, &[&wt.join("src")])];
+        for path in [&root.join("w"), &main, &main.join(".git"), &git] {
+            let e = forget(path, &ws, &busy).unwrap_err();
+            assert!(e.contains("the git directory of job 5"), "{e}");
+        }
+        assert!(forget(&main, &ws, &[]).is_ok() && !main.exists());
+    }
+
     #[test]
     fn the_jobs_a_state_answer_names_are_its_own_queued_and_running_ones() {
         let state = r#"{"active":[
-            {"id":3,"cwd":"/w/a","extra_trees":["/w/specs"]},
+            {"id":3,"cwd":"/w/a","extra_trees":["/w/specs"],
+             "node_target_dir":"/w/b/target"},
             {"id":4,"cwd":"/x","from_node":true},
             {"id":5,"cwd":""}
         ],"done":[{"id":1,"cwd":"/w/old"}]}"#;
@@ -1769,7 +1793,9 @@ mod tests {
             [
                 Busy {
                     id: 3,
-                    dirs: vec![PathBuf::from("/w/a"), PathBuf::from("/w/specs")],
+                    dirs: ["/w/a", "/w/specs", "/w/b/target"]
+                        .map(PathBuf::from)
+                        .to_vec(),
                 },
                 Busy {
                     id: 5,

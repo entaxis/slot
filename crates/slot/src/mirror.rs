@@ -17,7 +17,7 @@
 //! clone and worktree of one repository shares it; without an `origin` it is
 //! a digest of this machine's name and the common git directory.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
@@ -164,14 +164,19 @@ pub fn link(ws_root: &Path, id: &str, tree: &Path) -> Result<(), String> {
     std::os::unix::fs::symlink(tree, &at).map_err(|e| format!("{}: {e}", at.display()))
 }
 
-/// The workspace id whose same-path link (`link`) names a tree that holds
-/// `path`.
-pub fn linked_id(ws_root: &Path, path: &Path) -> Option<String> {
-    std::fs::read_dir(ws_root).ok()?.flatten().find_map(|e| {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let to = std::fs::read_link(e.path()).ok()?;
-        (valid_id(&name) && path.starts_with(&to)).then_some(name)
-    })
+/// Every same-path link ([`link`]) of the workspace root: the workspace id
+/// and the tree it names.
+pub fn links(ws_root: &Path) -> Vec<(String, PathBuf)> {
+    std::fs::read_dir(ws_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let to = std::fs::read_link(e.path()).ok()?;
+            valid_id(&name).then_some((name, to))
+        })
+        .collect()
 }
 
 /// Forgets the key of mirror `id`, when the mirror is deleted.
@@ -311,8 +316,8 @@ mod tests {
         link(&ws, "a1", &tree).unwrap();
         link(&ws, "a1", &tree).unwrap();
         assert_eq!(std::fs::read_link(ws.join("a1")).unwrap(), tree);
-        assert_eq!(linked_id(&ws, &tree.join("sub")).as_deref(), Some("a1"));
-        assert_eq!(linked_id(&ws, &t.path().join("trees/b")), None);
+        std::fs::create_dir_all(ws.join(KEYS_DIR)).unwrap();
+        assert_eq!(links(&ws), [("a1".to_string(), tree.clone())]);
         let moved = t.path().join("trees/b");
         link(&ws, "a1", &moved).unwrap();
         assert_eq!(std::fs::read_link(ws.join("a1")).unwrap(), moved);

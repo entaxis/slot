@@ -21,7 +21,8 @@
 //! - **Eviction.** Before a remote job, target directories and their source
 //!   mirrors are deleted, least recently used first, while the cache is over
 //!   `--cache-budget` or the filesystem has less than `--min-free-disk` free.
-//!   A workspace with a queued or running job is never deleted.
+//!   A workspace with a queued or running job is never deleted, nor is a
+//!   tree that holds the git directory of a worktree still on the node.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,8 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
+
+use crate::same_path::linked_git_dirs;
 
 /// `--cache-idle`: `off` or `0` (no idle age, 0), or a duration in the
 /// forms of the command line (`90s`, `30m`, `24h`), seconds.
@@ -125,7 +128,8 @@ pub struct Evicted {
     pub tree: Option<PathBuf>,
     /// Its recorded size, bytes.
     pub bytes: u64,
-    /// When a job or a sync last used it, ms since the epoch.
+    /// When a job or a sync last used it or a workspace that needs its
+    /// tree, ms since the epoch.
     pub last_used_ms: i64,
     /// Why it was chosen.
     pub why: Why,
@@ -140,6 +144,37 @@ pub struct Entry {
     pub id: String,
     /// Its record.
     pub meta: Meta,
+}
+
+/// One workspace of a pass of [`Cache::evict`].
+struct OnNode {
+    entry: Entry,
+    tree: Option<PathBuf>,
+    target: Option<PathBuf>,
+    /// What has to stay on the node with it: its tree, the git directories
+    /// a linked worktree uses outside it, its target directory.
+    needs: Vec<PathBuf>,
+    /// When a job or a sync last used it, ms since the epoch.
+    last: i64,
+}
+
+impl OnNode {
+    /// Whether its tree holds something `other` needs.
+    fn holds(&self, other: &Self) -> bool {
+        let tree = self.tree.as_deref();
+        other.needs.iter().any(|n| within(Some(n), tree))
+    }
+
+    /// When it or a workspace of `all` that needs its tree was last used.
+    fn age(&self, all: &[Self]) -> i64 {
+        let held = all.iter().filter(|o| self.holds(o)).map(|o| o.last);
+        held.fold(self.last, i64::max)
+    }
+}
+
+/// Whether `p` is `dir` or lies in it, both known.
+fn within(p: Option<&Path>, dir: Option<&Path>) -> bool {
+    p.zip(dir).is_some_and(|(p, dir)| p.starts_with(dir))
 }
 
 impl Cache {
@@ -397,12 +432,33 @@ impl Cache {
         (e.len(), e.iter().map(|e| e.meta.bytes).sum())
     }
 
+    /// Every workspace as it is on the node now.
+    fn on_node(&self) -> Vec<OnNode> {
+        self.entries()
+            .into_iter()
+            .map(|e| {
+                let tree = self.tree(&e.id);
+                let target = self.target_of(&e.id, &e.meta);
+                let git = tree.iter().flat_map(|t| linked_git_dirs(t));
+                OnNode {
+                    last: self.last_used(&e.id, &e.meta),
+                    needs: git.chain(tree.clone()).chain(target.clone()).collect(),
+                    tree,
+                    target,
+                    entry: e,
+                }
+            })
+            .collect()
+    }
+
     /// Deletes workspaces, source mirror and target directory, least
     /// recently used first: each one idle past `limits.idle_before_ms`, and
     /// more while the recorded total is over `limits.budget` or the
-    /// filesystem has less than `limits.min_free` free. Never one in `keep`
-    /// (a queued or running job's), one whose tree holds or lies in the
-    /// tree of one in `keep`, or one whose tree or target directory
+    /// filesystem has less than `limits.min_free` free. One whose tree holds
+    /// what another one needs (its git directory, its tree, its target
+    /// directory) is not older than that one, and stays while it is there.
+    /// Never one in `keep` (a queued or running job's), one whose tree lies
+    /// in the tree of one in `keep`, or one whose tree or target directory
     /// `in_use` names (a process works in it). A target directory another
     /// workspace's record also names stays. Returns what it deleted, and
     /// what it failed to delete: such a workspace keeps its record, marked
@@ -425,23 +481,14 @@ impl Cache {
         mut in_use: impl FnMut(&Path) -> bool,
         mut free: impl FnMut() -> Option<u64>,
     ) -> Vec<Evicted> {
-        let mut entries: Vec<(Entry, i64)> = self
-            .entries()
-            .into_iter()
-            .map(|e| {
-                let last = self.last_used(&e.id, &e.meta);
-                (e, last)
-            })
-            .collect();
-        entries.sort_by_key(|(_, last)| *last);
-        let kept_trees: Vec<PathBuf> = keep.iter().filter_map(|id| self.tree(id)).collect();
-        let mut targets: Vec<(String, Option<PathBuf>)> = entries
-            .iter()
-            .map(|(e, _)| (e.id.clone(), self.target_of(&e.id, &e.meta)))
-            .collect();
-        let mut total: u64 = entries.iter().map(|(e, _)| e.meta.bytes).sum();
+        let all = self.on_node();
+        let mut plan: Vec<(&OnNode, i64)> = all.iter().map(|w| (w, w.age(&all))).collect();
+        // Of one age, what needs a tree goes before that tree.
+        plan.sort_by_key(|(w, last)| (*last, *last > w.last));
+        let mut total: u64 = all.iter().map(|w| w.entry.meta.bytes).sum();
         let mut gone = Vec::new();
-        for (e, last) in entries {
+        for (w, last) in plan {
+            let (e, tree, target) = (&w.entry, &w.tree, &w.target);
             let why = if limits.idle_before_ms > 0 && last < limits.idle_before_ms {
                 Why::Idle
             } else if limits.budget > 0 && total > limits.budget {
@@ -452,34 +499,36 @@ impl Cache {
                 // Sorted by last use: no later one is idle either.
                 break;
             };
-            // A job or a sync that came since the plan keeps it.
-            if keep.contains(&e.id) || self.last_used(&e.id, &self.meta(&e.id)) > last {
+            if keep.contains(&e.id) || tree.iter().chain(target).any(|p| in_use(p)) {
                 continue;
             }
-            let tree = self.tree(&e.id);
-            let target = self.target_of(&e.id, &e.meta);
-            if tree.as_ref().is_some_and(|t| {
-                kept_trees
-                    .iter()
-                    .any(|k| k.starts_with(t) || t.starts_with(k))
-            }) || tree.iter().chain(target.iter()).any(|p| in_use(p))
+            // Read again: a job or a sync that came since the plan keeps it,
+            // and so does a workspace still there that needs its tree. Of
+            // two that need each other only a queued or running job's does.
+            let now = self.on_node();
+            let used = now
+                .iter()
+                .find(|o| o.entry.id == e.id)
+                .is_none_or(|o| o.age(&now) > last);
+            let others = || now.iter().filter(|o| o.entry.id != e.id);
+            if used
+                || others().any(|o| {
+                    let busy = keep.contains(&o.entry.id);
+                    w.holds(o) && (busy || !o.holds(w))
+                        || busy && within(tree.as_deref(), o.tree.as_deref())
+                })
             {
                 continue;
             }
             // A same-path target directory that another workspace also
             // builds into stays.
-            let shared = target.as_ref().is_some_and(|t| {
-                targets.iter().any(|(id, other)| {
-                    *id != e.id
-                        && other
-                            .as_ref()
-                            .is_some_and(|o| o.starts_with(t) || t.starts_with(o))
-                })
+            let (t, shared) = (target.as_deref(), |o: &OnNode| {
+                let o = o.target.as_deref();
+                within(o, target.as_deref()) || within(target.as_deref(), o)
             });
-            let failed = self.remove(&e.id, tree.as_deref(), target.as_deref(), shared);
+            let failed = self.remove(&e.id, tree.as_deref(), t, others().any(shared));
             if failed.is_none() {
                 total = total.saturating_sub(e.meta.bytes);
-                targets.retain(|(id, _)| *id != e.id);
             } else {
                 let mut m = self.meta(&e.id);
                 m.last_used_ms = crate::server::now_ms();
@@ -487,8 +536,8 @@ impl Cache {
                 self.record_size(&e.id);
             }
             gone.push(Evicted {
-                id: e.id,
-                tree,
+                id: e.id.clone(),
+                tree: tree.clone(),
                 bytes: e.meta.bytes,
                 last_used_ms: last,
                 why,
@@ -893,9 +942,11 @@ mod tests {
             &c,
             "d",
             &home.join("w/c/sub"),
-            &home.join("w/c/sub/target"),
+            &home.join("w/e/target/d"),
             3,
         );
+        // `e` holds the target directory of the busy `d`.
+        same_path(&c, "e", &home.join("w/e"), &home.join("w/e/target"), 2);
         let keep: HashSet<String> = ["d".to_string()].into();
         let idle = Limits {
             idle_before_ms: 4,
@@ -906,6 +957,92 @@ mod tests {
         assert!(!home.join("w/a").exists());
         assert!(shared.join("debug/blob").exists(), "b builds into it too");
         assert!(home.join("w/c/sub/src").exists(), "d's tree is in c's");
+        assert!(home.join("w/e/target/d/debug").exists(), "d builds in e's");
+    }
+
+    /// The checkout `a`, last used at 1, the tree `b`, at 2, and the linked
+    /// worktree `c` of `a`, at 3, with the directory that holds them.
+    fn checkout_and_worktree() -> (tempfile::TempDir, Cache, PathBuf) {
+        let (d, c) = cache();
+        let c = c.with_roots(&[d.path().to_path_buf()]);
+        let w = d.path().join("w");
+        for (id, used) in [("a", 1), ("b", 2), ("c", 3)] {
+            same_path(&c, id, &w.join(id), &w.join(id).join("target"), used);
+        }
+        linked_worktree(&w, "c");
+        (d, c, w)
+    }
+
+    /// The git files a sync leaves for the linked worktree `wt` of `a`.
+    fn linked_worktree(w: &Path, wt: &str) {
+        let git = w.join("a/.git/worktrees").join(wt);
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(git.join("commondir"), "../..\n").unwrap();
+        std::fs::create_dir_all(w.join(wt)).unwrap();
+        std::fs::write(
+            w.join(wt).join(".git"),
+            format!("gitdir: {}\n", git.display()),
+        )
+        .unwrap();
+    }
+
+    fn gone_ids(gone: &[Evicted]) -> Vec<&str> {
+        gone.iter().map(|e| e.id.as_str()).collect()
+    }
+
+    /// The checkout whose git directory a queued or running job's worktree
+    /// uses stays, whatever the pass deletes for.
+    #[test]
+    fn a_checkout_stays_while_a_job_uses_a_worktree_of_it() {
+        let idle = Limits {
+            idle_before_ms: 9,
+            ..Limits::default()
+        };
+        let floor = Limits {
+            min_free: 1,
+            ..Limits::default()
+        };
+        let deleted = [budget(1), idle, floor].map(|limits| {
+            let (_d, c, _) = checkout_and_worktree();
+            let keep: HashSet<String> = ["c".to_string()].into();
+            ids(&c.evict_with(limits, &keep, |_| false, || Some(0)))
+                .iter()
+                .map(|(id, _, why)| format!("{id} {why:?}"))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(deleted, [["b Budget"], ["b Idle"], ["b Disk"]]);
+    }
+
+    /// A checkout is as old as the youngest worktree of it on the node: a
+    /// worktree goes before it, and while one stays it stays.
+    #[test]
+    fn a_checkout_is_not_older_than_a_worktree_of_it() {
+        let none = HashSet::new();
+        let (_d, c, w) = checkout_and_worktree();
+        let idle = Limits {
+            idle_before_ms: 3,
+            ..Limits::default()
+        };
+        let gone = c.evict_with(idle, &none, |_| false, || None);
+        assert_eq!(gone_ids(&gone), ["b"], "c was used at 3, so a was");
+        // A process works in c.
+        let gone = c.evict_with(budget(1), &none, |p| p == w.join("c"), || None);
+        assert_eq!(gone, Vec::new());
+        // The first sync of the worktree d lands while the pass runs.
+        let sync = |p: &Path| {
+            if p == w.join("c") {
+                linked_worktree(&w, "d");
+                crate::mirror::siblings(&c.ws_root, "d", "00000000000000aa").unwrap();
+                crate::mirror::link(&c.ws_root, "d", &w.join("d")).unwrap();
+            }
+            false
+        };
+        let gone = c.evict_with(budget(1), &none, sync, || None);
+        assert_eq!(gone_ids(&gone), ["c"]);
+        assert!(w.join("a/.git/worktrees/d").exists());
+        std::fs::remove_file(w.join("d/.git")).unwrap();
+        let gone = c.evict_with(budget(1), &none, |_| false, || None);
+        assert_eq!(gone_ids(&gone), ["a"], "no worktree of it is left");
     }
 
     #[test]

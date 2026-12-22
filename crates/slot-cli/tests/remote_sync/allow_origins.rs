@@ -323,8 +323,9 @@ fn mirrors(ws: &Path) -> Vec<PathBuf> {
 /// `slot nodes forget` removes a mirror and a same-path tree (with the
 /// workspace root's link to it), printing what it removed and the bytes;
 /// it refuses `..`, a link above the path, a root, a path outside the
-/// roots and a tree a running job uses, and removes nothing then; a path
-/// that is itself a link loses the link only.
+/// roots, a tree a running job uses and the checkout that holds the git
+/// directory of one, and removes nothing then; a path that is itself a link
+/// loses the link only.
 #[test]
 fn slot_nodes_forget_removes_a_tree_and_refuses_the_rest() {
     let t = tempfile::tempdir().unwrap();
@@ -332,25 +333,42 @@ fn slot_nodes_forget_removes_a_tree_and_refuses_the_rest() {
     let http = free_port();
     let (d, ssh) = web_node(&root, &http);
     let ws = d.dir.path().join("state/ws");
-    let (a, _) = repository(&root);
+    let (a, b) = repository(&root);
+
+    // A job in `dir` that runs until its `stop` file is written.
+    let run = |dir: &Path, name: &str, env: &[(&str, &str)]| {
+        let started = root.join(format!("started-{name}"));
+        let stop = root.join(format!("stop-{name}"));
+        let body = format!(
+            "touch {}; while [ ! -e {} ]; do sleep 0.1; done",
+            started.display(),
+            stop.display()
+        );
+        let job = remote_command(&d, &ssh, dir, &["sh", "-c", &body], env)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(
+            super::super::wait_for(|| started.exists()),
+            "job did not start"
+        );
+        (job, stop)
+    };
+
+    // The checkout `a` holds the git directory of its worktree `b`, whose
+    // same-path job runs.
+    let (mut job, stop) = run(&b, "b", SAME_PATH);
+    let out = forget(&root, &ssh, &a);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("the git directory of job"), "{err}");
+    assert!(a.join(".git/worktrees").is_dir(), "removed under a job");
+    std::fs::write(&stop, "").unwrap();
+    assert!(job.wait().unwrap().success());
 
     // A running job's mirror is refused.
-    let started = root.join("started");
-    let stop = root.join("stop");
-    let body = format!(
-        "touch {}; while [ ! -e {} ]; do sleep 0.1; done",
-        started.display(),
-        stop.display()
-    );
-    let mut job = remote_command(&d, &ssh, &a, &["sh", "-c", &body], &[])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    assert!(
-        super::super::wait_for(|| started.exists()),
-        "job did not start"
-    );
+    let (mut job, stop) = run(&a, "a", &[]);
     let mirror = mirrors(&ws).pop().expect("a mirror");
     let out = forget(&root, &ssh, &mirror);
     let err = String::from_utf8_lossy(&out.stderr);

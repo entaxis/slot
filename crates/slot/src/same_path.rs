@@ -6,6 +6,8 @@
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::never_sync::lexical;
+
 /// How one extra path is synced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -140,6 +142,23 @@ pub fn git_dirs(dir: &Path) -> Vec<PathBuf> {
         .filter(|o| o.status.success())
         .map(|o| git_dirs_of(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default()
+}
+
+/// The git directories outside its own `.git` that the checkout at `top`
+/// uses, the common one first: read from the `.git` file or link a sync
+/// leaves there, so git is not run. Empty for a main checkout.
+pub fn linked_git_dirs(top: &Path) -> Vec<PathBuf> {
+    let at = top.join(".git");
+    let named = std::fs::read_link(&at).ok().or_else(|| {
+        let text = std::fs::read_to_string(&at).ok()?;
+        Some(text.strip_prefix("gitdir:")?.trim().into())
+    });
+    let Some(git) = named.map(|g| lexical(&top.join(g))) else {
+        return Vec::new();
+    };
+    let common = std::fs::read_to_string(git.join("commondir"))
+        .map_or_else(|_| git.clone(), |c| lexical(&git.join(c.trim())));
+    vec![common, git]
 }
 
 /// Whether the working directory `cwd` lies under a path the sync of `top`
@@ -492,6 +511,13 @@ mod tests {
         assert_eq!(git_dirs(&wt), vec![main.join(".git")]);
         assert_eq!(git_dirs(&main), vec![main.join(".git")]);
         assert!(git_dirs(&root).is_empty(), "no checkout");
+        let own = main.join(".git/worktrees/wt");
+        assert_eq!(linked_git_dirs(&wt), [main.join(".git"), own]);
+        assert_eq!(linked_git_dirs(&main), Vec::<PathBuf>::new());
+        let linked = root.join("linked");
+        std::fs::create_dir(&linked).unwrap();
+        std::os::unix::fs::symlink("../main/.git", linked.join(".git")).unwrap();
+        assert_eq!(linked_git_dirs(&linked)[0], main.join(".git"));
         assert_eq!(
             git_dirs_of("/srv/g/wt\n/srv/u/r/.git\n"),
             vec![PathBuf::from("/srv/u/r/.git"), PathBuf::from("/srv/g/wt")]

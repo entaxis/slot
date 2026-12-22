@@ -4629,6 +4629,36 @@ fn a_node_over_its_workspace_budget_deletes_the_least_recently_used_idle_workspa
     assert_eq!(collect(c).code, 0);
 }
 
+/// Eviction keeps every tree a queued job needs: its own, its other roots,
+/// and the one it builds into.
+#[test]
+fn the_trees_a_queued_job_needs_are_kept() {
+    let f = start_cfg(1, |c| {
+        c.same_path_roots = vec![c.ws_root.with_file_name("home")];
+    });
+    let tree = node_trees(&f);
+    for id in ["d1", "e1"] {
+        std::fs::create_dir_all(tree(id)).unwrap();
+        crate::mirror::link(&f.root.join("ws"), id, &tree(id)).unwrap();
+    }
+    let h = holder(&f);
+    let mut req = node_build(
+        &f,
+        "a1",
+        &tree("a1"),
+        Some(&tree("d1").join("target")),
+        "true",
+    );
+    req.extra_trees = vec![tree("b1").to_string_lossy().into_owned()];
+    let (c, _) = submit(&f, req);
+    let mut kept: Vec<String> = f.server.busy_workspaces().into_iter().collect();
+    kept.sort();
+    assert_eq!(kept, ["a1", "b1", "d1"]);
+    std::fs::write(f.root.join("go"), "").unwrap();
+    assert_eq!(collect(h).code, 0);
+    assert_eq!(collect(c).code, 0);
+}
+
 /// A workspace no job used for longer than the idle age is deleted, its
 /// source mirror and its target directory, without any job starting; one
 /// used within it is kept.

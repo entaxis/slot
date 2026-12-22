@@ -144,9 +144,9 @@ same on both machines; it assumes the server's account has the same home. The re
 there only below such a DIR, and `slot shell --same-path-root DIR` admits the sync, fetches and
 `slot __siblings <ws-root> <id> <key> <tree>` below it. The sibling step makes `<ws-root>/<id>` a
 symbolic link to the tree, so sibling seeding by id and the busy set of eviction keep working;
-the sync names a sibling as the absolute `--copy-dest=<ws-root>/<id>`. Eviction removes the link,
-not the tree. The sandbox binds the tree writable at its path (`--sandbox-fixed-paths` is not
-combined with it).
+the sync names a sibling as the absolute `--copy-dest=<ws-root>/<id>`. Eviction removes the
+tree and the link (§ 16). The sandbox binds the tree writable at its path (`--sandbox-fixed-paths`
+is not combined with it).
 
 A same-path job runs as on a CI runner (`same_path.rs`). The tree sync keeps a linked worktree's
 `.git` file (`--exclude=/.git/`); the git directories (`--git-common-dir`, and `--git-dir` when
@@ -992,7 +992,14 @@ Found against the real server, missed by the ssh stand-in:
    server.
 7. **A deleted mirror under a queued job.** Removing a workspace mirror by hand while a job for it
    was queued left the job without a working directory. Eviction of server target directories skips every workspace
-   with a queued or running job for this reason.
+   with a queued or running job for this reason. A same-path job needs more trees than its own:
+   its other roots, the one it builds into, and for a linked worktree the checkout with
+   the git directory. Eviction deleted such a checkout, idle itself, under a queued job, whose git
+   commands then failed. It now reads the git directory
+   from the `.git` file the sync leaves in each tree, without running git: a tree that holds what
+   another workspace needs is as old as the later used of the two and stays while the other does
+   (`cache::OnNode`), and `slot nodes forget` refuses it while a job uses the worktree. No record
+   names the git directory, so the rule holds for the trees and records of an older slot too.
 
 Seeding and eviction (`server/cache.rs`), measured on the same guest with the cache root on an
 8 GB xfs filesystem (reflinks), `--cache-budget 5`, three git worktrees of ess at one commit:

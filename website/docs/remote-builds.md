@@ -437,8 +437,9 @@ It refuses, with exit 126 and `slot shell: refused: …`, a path with `..`, a ro
 other path, and a path with a symbolic link below its root. A same-path path that is itself a link
 (a stale one, left by a root named through a link) loses the link only, never what it points to,
 unless a job uses that directory. It refuses with exit 1 a tree a queued or running job of its
-daemon uses (the job's working directory or a root of its workspace in it, or the synced tree that
-holds them), and any tree while its daemon does not answer on
+daemon uses (the job's working directory, a root of its workspace or its target directory in it, or
+the synced tree that holds them), the checkout that holds the git directory of such a job's linked
+worktree, and any tree while its daemon does not answer on
 `--http`, since it cannot tell which trees are in use. The target directory a mirror built into
 stays; the cache removes it as it removes any other.
 
@@ -583,9 +584,12 @@ next to a record `<workspace-id>.json` of its repository, last use and size.
   take more than `--cache-budget` GB, or while the disk has less than `--min-free-disk` free. A
   same-path workspace counts and goes with its tree at the client's path. A worktree with a
   queued or running job, one a process works in, and a target directory another workspace
-  builds into are never deleted. The journal, and the stderr of a job whose start deleted any,
-  name every deleted workspace; `slot status` has a line `workspaces: …` with their number, size
-  and what the last pass deleted. `--cache-budget 0` and `--cache-idle off` (the defaults) leave
+  builds into are never deleted. A tree that holds what another workspace needs (the git
+  directory of its linked worktree, its target directory, a root of its queued or running job)
+  stays while that workspace does and counts as used when it was. The journal, and the stderr of a
+  job whose start deleted any, name every deleted workspace with the reason and when it was last
+  used; `slot status` has a line `workspaces: …` with their number, size and what the last pass
+  deleted. `--cache-budget 0` and `--cache-idle off` (the defaults) leave
   only the disk floor; the build node's provisioning sets 300 GB and `24h`.
 
 ## One path for every tree of a repository
