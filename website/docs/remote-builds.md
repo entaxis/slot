@@ -81,8 +81,9 @@ current directory.
 2. **Sync.** rsync copies the repository to `<host>:<SLOT_WSROOT>/<id>/` with `--delete` and
    excludes for `.git` (a `.git` the mirror holds is deleted; the job gets the
    [git state](#git-state-of-the-job) in variables), the toolchain's output directories (`/target`) and cargo's build
-   directories: `<dir>/target` beside every `Cargo.toml`, and any directory named `target` that
-   holds `CACHEDIR.TAG` or `.rustc_info.json`. By default what git ignores stays on the
+   directories: `<dir>/target` beside every `Cargo.toml`, any directory named `target` that
+   holds `CACHEDIR.TAG` or `.rustc_info.json`, and any other directory whose `CACHEDIR.TAG`
+   cargo wrote (`--target-dir build/tools`). By default what git ignores stays on the
    workstation too (`.env`, a local settings file, a nested checkout). The list is git's own
    (`git ls-files --others --ignored --exclude-standard --directory`): a `!` line of a
    `.gitignore` re-includes what git re-includes (below `.run/*` a `!.run/revisions/` does,

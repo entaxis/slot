@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A sync leaves out a cargo build directory of any name (`--target-dir build/tools`), known by
+  the `CACHEDIR.TAG` cargo wrote. Its binaries and fingerprints reached the server before.
+
 ## 0.65.4 — 2026-12-21
 
 - Fixed a refused same-path build when Cargo metadata retains parent components in a

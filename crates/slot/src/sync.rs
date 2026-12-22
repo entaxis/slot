@@ -36,8 +36,9 @@
 //! `SLOT_SYNC_IGNORED=1` what git ignores is sent too (generated files,
 //! `node_modules`). In both modes
 //! cargo's build directories stay here: `<dir>/target` beside each
-//! `Cargo.toml` and any `target` holding `CACHEDIR.TAG` or
-//! `.rustc_info.json` ([`build_dirs`]). While another remote job of the
+//! `Cargo.toml`, any `target` holding `CACHEDIR.TAG` or
+//! `.rustc_info.json` and any other directory whose `CACHEDIR.TAG` cargo
+//! wrote ([`build_dirs`]). While another remote job of the
 //! same tree runs on this machine (the tree-job registry, [`TreeJob`]), a
 //! sync deletes on the server only what the previous sync sent and is gone
 //! here. An upload holds one of this machine's upload slots and is capped
@@ -741,11 +742,12 @@ fn literal_pattern(rel: &str) -> String {
 /// cargo's build directories in the tree at `top`, relative to it, sorted:
 /// `<dir>/target` beside every `Cargo.toml` (also one that is a symbolic
 /// link to a file), whether it exists or not (a `--delete` then keeps the
-/// server's build output there), and every directory named `target` that
-/// holds `CACHEDIR.TAG` or `.rustc_info.json`. `.git` and `node_modules`
-/// are not walked, nor a build directory; a directory named `target` that
-/// is none is walked like any other. Symbolic links to directories are not
-/// followed.
+/// server's build output there), every directory named `target` that holds
+/// `CACHEDIR.TAG` or `.rustc_info.json`, and every directory of any other
+/// name that cargo marked as its own ([`cargo_marked`]: a `--target-dir
+/// build/x`). `.git` and `node_modules` are not walked, nor a build
+/// directory; a directory named `target` that is none is walked like any
+/// other. Symbolic links to directories are not followed.
 pub fn build_dir_paths(top: &Path) -> Vec<std::path::PathBuf> {
     let mut out = std::collections::BTreeSet::new();
     let mut stack = vec![top.to_path_buf()];
@@ -776,11 +778,31 @@ pub fn build_dir_paths(top: &Path) -> Vec<std::path::PathBuf> {
                         stack.push(p);
                     }
                 }
-                _ => stack.push(e.path()),
+                _ => {
+                    let p = e.path();
+                    if cargo_marked(&p) {
+                        out.insert(rel.join(&name));
+                    } else {
+                        stack.push(p);
+                    }
+                }
             }
         }
     }
     out.into_iter().collect()
+}
+
+/// Whether cargo made `dir` as a target or build directory: its
+/// `CACHEDIR.TAG` carries the tag's signature and names cargo, as every
+/// cargo writes it (`# This file is a cache directory tag created by
+/// cargo.`), or the directory holds `.rustc_info.json` too. The signature
+/// alone is not enough for a directory of any name: other tools write it
+/// into directories a job reads (a Python virtual environment).
+fn cargo_marked(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("CACHEDIR.TAG")).is_ok_and(|tag| {
+        tag.starts_with(crate::evict::CACHEDIR_SIGNATURE)
+            && (tag.contains("created by cargo") || dir.join(".rustc_info.json").is_file())
+    })
 }
 
 /// [`build_dir_paths`] as rsync patterns anchored at `top`, without a
@@ -2762,6 +2784,20 @@ mod tests {
         write(&top.join("tools/target/CACHEDIR.TAG"), "Signature\n");
         write(&top.join("tools/target/z"), "build\n");
         write(&top.join("info/target/.rustc_info.json"), "{}\n");
+        // One of another name, made here with `--target-dir build/writers`:
+        // its mark is the one cargo writes.
+        write(
+            &top.join("build/writers/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n\
+             # This file is a cache directory tag created by cargo.\n",
+        );
+        write(&top.join("build/writers/debug/deps/libx.rlib"), "build\n");
+        // A tag another tool wrote marks no build output of cargo's.
+        write(
+            &top.join("venv/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        );
+        write(&top.join("venv/bin/tool"), "tool\n");
         // A directory named target that cargo did not make: inputs.
         write(&top.join("fixtures/target/input"), "fixture\n");
         // node_modules is not walked: its Cargo.toml excludes nothing.
@@ -2777,12 +2813,29 @@ mod tests {
             "fixtures/target/input",
             "node_modules/pkg/target/w",
             "sub/Cargo.toml",
+            "venv/bin/tool",
         ] {
             assert!(m.join(f).is_file(), "{f} did not reach the node");
         }
-        for d in ["target", "sub/target", "tools/target", "info/target"] {
+        for d in [
+            "target",
+            "sub/target",
+            "tools/target",
+            "info/target",
+            "build/writers",
+        ] {
             assert!(!m.join(d).exists(), "{d} reached the node");
         }
+        // The node's own build in that directory outlives the next sync.
+        write(&m.join("build/writers/debug/deps/libx.rlib"), "node's\n");
+        let again = sync_to_node(&root, &top, None, &ignored);
+        assert_eq!(
+            std::fs::read_to_string(again.join("build/writers/debug/deps/libx.rlib"))
+                .ok()
+                .as_deref(),
+            Some("node's\n"),
+            "the sync touched the node's build output"
+        );
     }
 
     #[test]
