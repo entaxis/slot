@@ -121,6 +121,9 @@ fn main() -> ExitCode {
         Cmd::Usage(args) => usage(&args),
         Cmd::Cache(slot::cli::CacheCmd::Refused(args)) => cache_refused(&args),
         Cmd::Nodes(cmd) => nodes(&cmd),
+        Cmd::History(slot::cli::HistoryCmd::Show { id, state_dir }) => {
+            Ok(history_show(id, &state_dir))
+        }
         Cmd::History(slot::cli::HistoryCmd::Reset(args)) => history_reset(&args),
         Cmd::Hook(slot::cli::HookCmd::ClaudePreToolUse) => return slot::hook::run(),
         Cmd::External(argv) => {
@@ -577,6 +580,28 @@ fn nodes(cmd: &slot::cli::NodesCmd) -> Result<i32> {
             Ok(st.code().unwrap_or(1))
         }
     }
+}
+
+/// `slot history show <id>`: the lines of a job in this host's logs.
+fn history_show(id: i64, state_dir: &std::path::Path) -> i32 {
+    use std::io::BufRead as _;
+    let start = format!("{{\"id\":{id},");
+    let mut code = 1;
+    for log in ["jobs.jsonl", "node-jobs.jsonl"] {
+        let Ok(file) = std::fs::File::open(state_dir.join(log)) else {
+            continue;
+        };
+        for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+            if line.starts_with(&start) {
+                println!("{line}");
+                code = 0;
+            }
+        }
+    }
+    if code != 0 {
+        eprintln!("slot: no log in {} holds job {id}", state_dir.display());
+    }
+    code
 }
 
 /// `slot history reset`: drops the peak memory samples of a command of a

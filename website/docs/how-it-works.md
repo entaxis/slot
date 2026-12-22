@@ -827,6 +827,9 @@ is `GET /api/usage?from=<ms>&to=<ms>&by=project` and the **Share of the pool** t
 The jobs the build nodes of the host configuration file ran count too: when a poll shows that a
 node's job ended, the daemon appends it once to `<state-dir>/node-jobs.jsonl`, with `node` set
 to the node's name and the id the node gave it ([Remote builds](remote-builds.md#one-registry-of-build-nodes)).
+`slot history show <id>` prints the lines of a job from both logs, after the job left the
+daemon's list; a job sent to a node names its id there at its start
+(`slot: job 465 of build-1 runs there`).
 A job this daemon handed to a node counts once, by this host's record of it: the node's row of
 it (same node, command and directory, started there while it ran here) is left out.
 

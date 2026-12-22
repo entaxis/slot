@@ -431,6 +431,17 @@ The run history memory admission expects a job's peak from: drop the samples of 
 slot history [OPTIONS] <COMMAND>
 ```
 
+#### `slot history show`
+
+Print the log lines of finished job ID, as JSON: of the jobs this host's daemon ran, then of those the build nodes gave that id. Exits 1 when no log holds it
+
+```text
+slot history show [OPTIONS] <ID>
+```
+
+- `<ID>`: The job's id
+- `--state-dir`: The daemon's state directory
+
 #### `slot history reset`
 
 Drop the peak memory samples of one command of a repository, or of every command of it, so its jobs are no longer held for memory its earlier runs took.

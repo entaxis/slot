@@ -11,6 +11,7 @@
   through the link to that tree, wrote into it and removed its `.git`.
 - A job sent to a build server prints one line with its id there, also when its output goes to
   a file.
+- `slot history show <id>` prints the log lines of a finished job.
 
 ## 0.65.4 — 2026-12-21
 

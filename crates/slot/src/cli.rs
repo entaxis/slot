@@ -1084,6 +1084,16 @@ pub enum NodesCmd {
 /// `slot history` subcommands.
 #[derive(Debug, Clone, Subcommand)]
 pub enum HistoryCmd {
+    /// Print the log lines of finished job ID, as JSON: of the jobs this
+    /// host's daemon ran, then of those the build nodes gave that id.
+    /// Exits 1 when no log holds it.
+    Show {
+        /// The job's id.
+        id: i64,
+        /// The daemon's state directory.
+        #[arg(long, default_value_os_t = paths::default_state_dir())]
+        state_dir: PathBuf,
+    },
     /// Drop the peak memory samples of one command of a repository, or of
     /// every command of it, so its jobs are no longer held for memory its
     /// earlier runs took.

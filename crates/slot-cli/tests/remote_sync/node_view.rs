@@ -157,6 +157,17 @@ fn an_endpoint_shows_a_nodes_counts_and_the_output_of_its_job() {
     assert!(out.contains("hello-from-node"), "{out}");
     assert!(out.contains("event: end"), "{out}");
     assert!(get(&hub.http, "/api/jobs/1/output?node=node-b").is_none());
+
+    // The record of a finished job is read by its id from the logs.
+    for (id, holds, code) in [("1", "hello-from-node", 0), ("2", "", 1)] {
+        let show = Command::new(SLOT)
+            .args(["history", "show", id, "--state-dir"])
+            .arg(hd.join("state"))
+            .output()
+            .unwrap();
+        assert_eq!(show.status.code(), Some(code), "{show:?}");
+        assert!(String::from_utf8_lossy(&show.stdout).contains(holds));
+    }
 }
 
 /// `slot status` and `slot nodes route` name the slot version a node's
