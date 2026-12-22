@@ -696,6 +696,18 @@ fn rsync(args: &[String], home: &Path, roots: &Roots<'_>) -> Result<Vec<String>,
                 }
             ));
         }
+        // `<ws>/<id>` of a tree that is here at its own path is a link to
+        // that tree: a mirror sync would write into it and take its `.git`.
+        if let Ok(rest) = p.strip_prefix(&ws)
+            && let Some(id) = rest.components().next()
+            && !sender
+            && ws.join(id).is_symlink()
+        {
+            return Err(format!(
+                "rsync path `{path}`: the tree is on this host at its own path, and a mirror sync \
+                 would write into it: run the job at its own path (`SLOT_REMOTE_SAME_PATH=1`)"
+            ));
+        }
         // A path admitted only as a same-path tree (issue #234): a link on
         // it below the root would take a sync, `--delete` included, into
         // the link's target, and a fetch out of the roots.
@@ -1647,6 +1659,13 @@ mod tests {
             matches!(got, Ok(Plan::Rsync(_))),
             "a link below the root: {got:?}"
         );
+        // The link a same-path sync left at the tree's mirror path.
+        crate::mirror::link(roots.ws, "0123abcd", &w).unwrap();
+        for (id, refused) in [("0123abcd", true), ("0123abce", false)] {
+            let got = p(&sync(&roots.ws.join(id)));
+            let named = got.as_ref().is_err_and(|e| e.contains("at its own path"));
+            assert_eq!(named, refused, "{id}: {got:?}");
+        }
         let narrow = [home.join("trees")];
         let narrow_roots = Roots {
             same_path: &narrow,

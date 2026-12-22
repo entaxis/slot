@@ -7,6 +7,8 @@
 - A warm-up writes no lock file: `cargo test --no-run` gets `--locked`, and the fetch before
   the sync leaves an out-of-date lock file as it is and ends the warm-up. A `warm` command in
   `.slot.toml` runs as written.
+- The build server refuses a mirror sync of a tree it holds at its own path. The sync went
+  through the link to that tree, wrote into it and removed its `.git`.
 
 ## 0.65.4 — 2026-12-21
 
