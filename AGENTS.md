@@ -1,5 +1,9 @@
 # AGENTS.md — slot
 
+Read the rules of the organization to the end before you work: `docs/rules/agent-rules.md` of the
+private repository `entaxis/org`, checked out beside this one as `../org`. They bind every session and
+every sub-agent here, and a brief to a sub-agent starts with `docs/rules/wave-brief.md` of the same place.
+
 Shared build slots for every build on a machine: `slot serve` owns one GNU-make jobserver FIFO
 (one token per slot) and queues every job on it; `slot <command…>` runs a command through it and
 streams the output back. Remote mode syncs the repository to a build server over ssh. The daemon
