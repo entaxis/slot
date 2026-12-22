@@ -123,7 +123,8 @@ impl Daemon {
         })
     }
 
-    /// Open sockets of the daemon: the listener and one per client.
+    /// Open sockets of the daemon: the listener, and two per client (its
+    /// connection and the duplicate a handover passes on).
     fn sockets(&self) -> usize {
         let pid = self.child.id();
         std::fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, |d| {
@@ -552,6 +553,40 @@ fn a_second_reload_right_after_a_handover_keeps_every_queued_job() {
     let ids: BTreeSet<i64> = d.logged("echo q").iter().map(|(id, _)| *id).collect();
     assert_eq!(ids.len(), 28, "{ids:?}");
     assert_eq!(ids.last().copied(), ids.first().map(|f| f + 27), "{ids:?}");
+}
+
+/// Requests that arrived before the reload and reach the job table after
+/// the handover took it: `SLOT_TEST_ARRIVE_DELAY_MS` holds each for longer
+/// than the handover takes, so on every run its job is in no table when the
+/// image changes. The next image queues both and their clients end with
+/// their jobs' exit codes. Before, the job was queued in the image that
+/// ended and its client waited for good.
+#[test]
+fn a_request_that_finds_the_job_table_taken_runs_in_the_next_image() {
+    let d = Daemon::start(2, &[("SLOT_TEST_ARRIVE_DELAY_MS", "60000")]);
+    let before = d.sockets();
+    let clients = vec![
+        ("late".to_string(), d.client("echo one; exit 3")),
+        ("later".to_string(), d.client("echo two; exit 4")),
+    ];
+    d.wait_until("two connections", Duration::from_secs(10), |d| {
+        d.sockets() >= before + 4
+    });
+    d.reload();
+    d.wait_until("the handover", Duration::from_secs(20), |d| {
+        d.log().contains("took over")
+    });
+    let log = d.log();
+    assert!(
+        log.contains("handing 0 running and 2 queued job(s)"),
+        "{log}"
+    );
+    let done = wait_all(clients, Duration::from_secs(20));
+    let got: Vec<(i32, &str)> = done.iter().map(|(_, c, o, _)| (*c, o.as_str())).collect();
+    assert_eq!(got, [(3, "one\n"), (4, "two\n")], "{log}");
+    d.wait_until("both jobs logged", Duration::from_secs(10), |d| {
+        d.logged("echo one").len() == 1 && d.logged("echo two").len() == 1
+    });
 }
 
 #[test]

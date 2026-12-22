@@ -838,6 +838,11 @@ with these differences:
   SIGHUP that came during the handover as `reload` in the state; the new image hands over again
   when either is set. A SIGHUP in the microseconds between the ignore and the new image's
   handler is lost, never fatal.
+- A request that arrives during a handover. Up to 0.65.4 a request that took the server lock
+  after the table was taken was queued in the image that ended: its connection went over, its
+  job did not, and its client waited for good. Now a connection keeps its request until the
+  job is in the table or answered (`ConnEntry::asked`); the handover waits up to 1 s for
+  accepted connections to send theirs and passes what it finds on as queued jobs.
 - Remote jobs the daemon shows and does not run (a client with `SLOT_HOST`, `server/track.rs`).
   Up to 0.63.0 the handover took only the table of `active`, and these rows live beside it
   (`Inner::tracked`): they were not in the state, their connections closed at `exec`, and a

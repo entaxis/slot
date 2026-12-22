@@ -542,7 +542,15 @@ struct ConnEntry {
     uid: Option<u32>,
     /// Asks the writer for its unsent bytes; it writes nothing afterwards.
     ctl: Ctl,
+    /// The request this connection brought, while its job is not in the
+    /// table yet and nothing answered it: a handover in that time passes the
+    /// request on, and the next image queues it.
+    asked: Option<Box<Request>>,
 }
+
+/// How long a handover waits for a connection it accepted to send its
+/// request.
+const ARRIVING: Duration = Duration::from_secs(1);
 
 /// Sends a client writer a request for its unsent bytes.
 type Ctl = mpsc::UnboundedSender<oneshot::Sender<Vec<u8>>>;
@@ -657,6 +665,9 @@ pub struct Server {
     sccache: Mutex<SccacheWatch>,
     /// Open client connections.
     conns: Mutex<HashMap<u64, ConnEntry>>,
+    /// Held by each accepted connection until its request is read and it is
+    /// in `conns`, or it was answered.
+    arriving: Arc<()>,
     /// Open connections of tracking clients ([`track`]), for a handover.
     /// Locked after `inner` when both are held.
     tracking: Mutex<HashMap<u64, track::TrackConn>>,
@@ -989,6 +1000,7 @@ impl Server {
                 ..SccacheWatch::default()
             }),
             conns: Mutex::new(HashMap::new()),
+            arriving: Arc::new(()),
             tracking: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(1),
             pause_pumps: Arc::new(AtomicBool::new(false)),
@@ -1204,7 +1216,8 @@ impl Server {
                 r = listener.accept() => {
                     let (stream, _) = r?;
                     let s = Arc::clone(&self);
-                    tokio::spawn(async move { s.handle(stream).await });
+                    let arriving = Arc::clone(&self.arriving);
+                    tokio::spawn(async move { s.handle(stream, arriving).await });
                     false
                 }
                 _ = term.recv() => break,
@@ -1336,6 +1349,12 @@ impl Server {
         if !paused {
             return Err(undo("the jobserver reader did not stop within 2 s".into()));
         }
+        // No connection is accepted while this runs; one accepted before it
+        // gets this long to send its request, which `conns` then holds.
+        let deadline = Instant::now() + ARRIVING;
+        while Arc::strong_count(&self.arriving) > 1 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         // Jobs granted their slots before admission stopped are starting:
         // wait until each has its process, at most 2 s.
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -1360,7 +1379,7 @@ impl Server {
             mut running,
             queued,
             pumps,
-            next_id,
+            mut next_id,
             done_output,
         } = taken;
         let ends = tokio::task::spawn_blocking(move || {
@@ -1388,16 +1407,20 @@ impl Server {
                 keep.extend(fd);
             }
         }
+        // The requests that found the table taken: they go over as queued
+        // jobs after the ones that had an id.
+        let mut late: Vec<(u64, Request)> = Vec::new();
         let conns: Vec<(u64, OwnedFd, Option<u32>, Ctl)> = {
-            let g = self.conns.lock().expect("conns lock");
-            g.iter()
+            let mut g = self.conns.lock().expect("conns lock");
+            g.iter_mut()
                 .filter_map(|(id, c)| {
-                    c.fd.try_clone()
-                        .ok()
-                        .map(|fd| (*id, fd, c.uid, c.ctl.clone()))
+                    let fd = c.fd.try_clone().ok()?;
+                    late.extend(c.asked.take().map(|r| (*id, *r)));
+                    Some((*id, fd, c.uid, c.ctl.clone()))
                 })
                 .collect()
         };
+        late.sort_unstable_by_key(|(id, _)| *id);
         let mut state = handover::State {
             version: handover::VERSION,
             listener: handover::raw(listener),
@@ -1438,6 +1461,21 @@ impl Server {
                 q
             })
             .collect();
+        for (conn, req) in late {
+            let Some(conn) = index.get(&conn).copied() else {
+                // Its client is gone.
+                continue;
+            };
+            next_id += 1;
+            state.queued.push(handover::Queued {
+                id: next_id,
+                enqueued_ms: now_ms(),
+                req,
+                conn: Some(conn),
+                waits: Vec::new(),
+            });
+        }
+        state.next_id = next_id;
         // The remote jobs this daemon shows, with their clients' connections.
         let (tracked, tracked_done, tracked_fds) = self.hand_tracked().await;
         state.tracked = tracked;
@@ -1564,7 +1602,7 @@ impl Server {
                 s.set_nonblocking(true).ok()?;
                 let s = UnixStream::from_std(s).ok()?;
                 let (rd, wr) = s.into_split();
-                Some(self.attach(rd, wr, dup, c.uid, c.pending))
+                Some(self.attach(rd, wr, dup, c.uid, c.pending, None))
             });
             conns.push(a);
         }
@@ -1772,7 +1810,8 @@ impl Server {
     }
 
     /// Registers a client connection: a reader that notices the client
-    /// leave, a writer that sends `pending` and then frames.
+    /// leave, a writer that sends `pending` and then frames. `asked` is the
+    /// request it brought ([`ConnEntry::asked`]).
     fn attach<R>(
         self: &Arc<Self>,
         rd: R,
@@ -1780,6 +1819,7 @@ impl Server {
         dup: OwnedFd,
         uid: Option<u32>,
         pending: Vec<u8>,
+        asked: Option<Box<Request>>,
     ) -> Attached
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -1825,6 +1865,7 @@ impl Server {
                 fd: dup,
                 uid,
                 ctl: ctl_tx,
+                asked,
             },
         );
         Attached {
@@ -1902,7 +1943,19 @@ impl Server {
         }
     }
 
-    async fn handle(self: Arc<Self>, stream: UnixStream) {
+    /// The request of connection `conn` has its answer or its job is in the
+    /// table: a handover no longer passes it on ([`ConnEntry::asked`]).
+    /// Under the server lock, so a handover that takes the table finds the
+    /// job in one of the two places.
+    fn settled(&self, _held: &Inner, conn: Option<u64>) {
+        let mut conns = self.conns.lock().expect("conns lock");
+        if let Some(c) = conn.and_then(|id| conns.get_mut(&id)) {
+            c.asked = None;
+        }
+    }
+
+    /// `arriving`: [`Server::arriving`].
+    async fn handle(self: Arc<Self>, stream: UnixStream, arriving: Arc<()>) {
         let cred = stream.peer_cred().ok();
         let uid = cred.map(|c| c.uid());
         let Ok(dup) = stream.as_fd().try_clone_to_owned() else {
@@ -1919,6 +1972,7 @@ impl Server {
         };
         if req.track.is_some() {
             drop(wr);
+            drop(arriving);
             return self
                 .track(req, rd, dup, cred.and_then(|c| c.pid()), uid)
                 .await;
@@ -1956,7 +2010,18 @@ impl Server {
             let _ = wr.shutdown().await;
             return;
         }
-        let a = self.attach(rd, wr, dup, uid, Vec::new());
+        let asked = Some(Box::new(req.clone()));
+        let a = self.attach(rd, wr, dup, uid, Vec::new(), asked);
+        drop(arriving);
+        // A test seam: `SLOT_TEST_ARRIVE_DELAY_MS` in the daemon's
+        // environment holds a request this long before `run_job`, so a test
+        // can reload while its job is in no table.
+        if let Some(ms) = std::env::var("SLOT_TEST_ARRIVE_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
         let stop = a.stop();
         let done = self
             .run_job(
@@ -2022,6 +2087,7 @@ impl Server {
     /// queue before a handover flushes it.
     fn reply(
         &self,
+        conn: Option<u64>,
         tx: &mpsc::UnboundedSender<Frame>,
         code: i32,
         msg: Option<String>,
@@ -2030,6 +2096,7 @@ impl Server {
         if g.handing_over {
             return None;
         }
+        self.settled(&g, conn);
         if let Some(msg) = msg {
             let _ = tx.send(Frame::Info { msg });
         }
@@ -2230,11 +2297,11 @@ impl Server {
         resume: Option<(i64, i64, Vec<crate::types::Wait>)>,
     ) -> Option<()> {
         if req.argv.is_empty() {
-            return self.reply(&tx, 2, Some("slot: empty command".into()));
+            return self.reply(conn, &tx, 2, Some("slot: empty command".into()));
         }
         let (cwd, from, to) = match self.resolve(&req) {
             Ok(v) => v,
-            Err(e) => return self.reply(&tx, 2, Some(format!("slot: {e}"))),
+            Err(e) => return self.reply(conn, &tx, 2, Some(format!("slot: {e}"))),
         };
         // A mistyped subcommand (`slot cancle 12`) would otherwise wait in
         // the queue for slots and fail only when it starts.
@@ -2242,12 +2309,12 @@ impl Server {
         if !req.argv[0].contains('/')
             && let Err(e) = look_path(&req.argv[0], &base)
         {
-            return self.reply(&tx, 127, Some(format!("slot: {e}; not queued")));
+            return self.reply(conn, &tx, 127, Some(format!("slot: {e}; not queued")));
         }
         // A job that needs a device this host lacks runs only on a node that
         // has it; with none that may, it would fail wherever it ran.
         if let Some(msg) = self.no_place(&req) {
-            return self.reply(&tx, 2, Some(msg));
+            return self.reply(conn, &tx, 2, Some(msg));
         }
         // The job gets no `CARGO_NET_OFFLINE` after its fetch: a compile
         // cache keys every `CARGO_*` variable, and cargo inside a generic
@@ -2263,6 +2330,7 @@ impl Server {
             if g.handing_over {
                 return None;
             }
+            self.settled(&g, conn);
             let _ = tx.send(Frame::Fallback { msg });
             return Some(());
         }
@@ -2323,12 +2391,14 @@ impl Server {
         let out = Arc::new(Ring::new(OUTPUT_KEEP));
         let (id, share) = {
             let mut g = self.inner.lock().expect("server lock");
+            // A handover that took the table took this job from `resuming`,
+            // or takes its request from its connection: the next process
+            // runs it. Queued here it would end with this image.
+            if g.handing_over {
+                return None;
+            }
+            self.settled(&g, conn);
             let (id, enqueued_ms, waits) = if let Some(r) = resume {
-                // A handover that took the table took this job from
-                // `resuming`: the next process runs it.
-                if g.handing_over {
-                    return None;
-                }
                 g.resuming.remove(&r.0);
                 r
             } else {

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fixed a job lost by `systemctl --user reload slot`: a request that arrived while the daemon
+  handed over was queued in the image that ended, and its client waited for good. The next
+  image now queues it.
 - A sync leaves out a cargo build directory of any name (`--target-dir build/tools`), known by
   the `CACHEDIR.TAG` cargo wrote. Its binaries and fingerprints reached the server before.
 - A warm-up writes no lock file: `cargo test --no-run` gets `--locked`, and the fetch before
