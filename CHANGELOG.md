@@ -9,6 +9,8 @@
   `.slot.toml` runs as written.
 - The build server refuses a mirror sync of a tree it holds at its own path. The sync went
   through the link to that tree, wrote into it and removed its `.git`.
+- A job sent to a build server prints one line with its id there, also when its output goes to
+  a file.
 
 ## 0.65.4 — 2026-12-21
 

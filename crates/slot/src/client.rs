@@ -711,6 +711,12 @@ pub fn run(argv: &[String], s: &Settings) -> i32 {
                                 if tree_jobs.is_none() {
                                     tree_jobs = Some(register(&sent_files));
                                     track.started();
+                                    // A handed job has its line, with the
+                                    // id here, from the daemon.
+                                    if !s.handed {
+                                        let id = JOB_ID.load(Ordering::SeqCst);
+                                        eprintln!("slot: job {id} of {host} runs there");
+                                    }
                                 }
                             },
                             mover.as_ref(),
@@ -2674,6 +2680,7 @@ fn talk_with(
                 if let Some(m) = mover {
                     m.stay();
                 }
+                JOB_ID.store(id, Ordering::SeqCst);
                 on_start();
                 if let Ok(mut t) = JOB_TARGET.lock() {
                     *t = target_dir;
@@ -2681,7 +2688,6 @@ fn talk_with(
                 if let Ok(mut t) = JOB_VIEW_TARGET.lock() {
                     *t = view_target;
                 }
-                JOB_ID.store(id, Ordering::SeqCst);
                 if let Ok(mut s) = JOB_SEED.lock() {
                     *s = seeded_from;
                 }

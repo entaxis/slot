@@ -167,6 +167,8 @@ fn a_reload_keeps_a_direct_remote_job_that_runs_until_it_ends() {
     let out = c.wait_with_output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(7), "{err}");
+    // Its output is a pipe: the id the node's list shows is named once.
+    assert_eq!(err.matches("slot: job 1 of node runs there").count(), 1);
     let ended = || {
         listed(&hub.http, "done", &argv)
             .into_iter()
