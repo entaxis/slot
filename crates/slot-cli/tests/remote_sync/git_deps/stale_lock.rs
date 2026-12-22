@@ -483,6 +483,27 @@ impl Handing {
 /// lock file stays as it is.
 #[test]
 fn a_handed_warm_up_on_an_out_of_date_lock_file_builds_nowhere() {
+    warm_up_builds_nowhere("warmed-nowhere", |built| {
+        let command = format!("echo built > {}", built.display());
+        vec!["sh".into(), "-c".into(), command]
+    });
+}
+
+/// A warm-up whose own command is a cargo command without `--locked`, as
+/// `warm = "cargo build"` names one, leaves the lock file as it is too. A
+/// caller's cargo command may update it; nobody typed this one.
+#[test]
+fn a_handed_warm_up_by_a_cargo_command_leaves_an_out_of_date_lock_file() {
+    warm_up_builds_nowhere("warmed-target", |built| {
+        let dir = built.display().to_string();
+        vec!["cargo".into(), "build".into(), "--target-dir".into(), dir]
+    });
+}
+
+/// Hands a node the warm-up that `command` makes for a path named `word`,
+/// which it would create, for a checkout whose lock file is out of date,
+/// and holds it to have built nowhere and written nothing.
+fn warm_up_builds_nowhere(word: &str, command: impl Fn(&Path) -> Vec<String>) {
     let t = tempfile::tempdir().unwrap();
     let root = t.path().canonicalize().unwrap();
     let (url, rev) = forge(&root);
@@ -499,13 +520,11 @@ fn a_handed_warm_up_on_an_out_of_date_lock_file_builds_nowhere() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{err}");
 
-    let word = "warmed-nowhere";
     let built = root.join(word);
-    let command = format!("echo built > {}", built.display());
-    let out = h
-        .caller(&root, &repo, &["run", "--warm", "--", "sh", "-c", &command])
-        .output()
-        .unwrap();
+    let command = command(&built);
+    let mut args = vec!["run", "--warm", "--"];
+    args.extend(command.iter().map(String::as_str));
+    let out = h.caller(&root, &repo, &args).output().unwrap();
     let said = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -526,8 +545,14 @@ fn a_handed_warm_up_on_an_out_of_date_lock_file_builds_nowhere() {
     assert_eq!(record["node"], "node-a", "{record}");
     assert_ne!(record["local_reason"], "sent back by a node", "{record}");
     assert!(!built.exists(), "the warm-up built: {record}");
-    let output = node_view::get(&h.hub.http, &format!("/api/jobs/{}/output", record["id"]))
-        .unwrap_or_default();
+    // The daemon sends the output as it came, in pieces of any length.
+    let output: String = node_view::get(&h.hub.http, &format!("/api/jobs/{}/output", record["id"]))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter_map(|v| v["b"].as_str().map(String::from))
+        .collect();
     assert!(
         output.contains("is out of date against its manifest")
             && output.contains("the job did not run"),

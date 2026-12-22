@@ -671,8 +671,8 @@ slot warm
 ```
 
 It returns at once. The daemon builds the tests of that checkout, from its root, as a warm-up
-job: `cargo test --no-run`, or the command `.slot.toml` names. On a node that job builds into the
-checkout's own target directory, and when it ends with exit 0 that directory is the most
+job: `cargo test --no-run --locked`, or the command `.slot.toml` names. On a node that job
+builds into the checkout's own target directory, and when it ends with exit 0 that directory is the most
 recently used one of the repository: the next new worktree is seeded from it.
 
 ```toml
@@ -680,8 +680,11 @@ warm = "task warm"
 ```
 
 `warm = false` switches it off; `slot warm` then sends nothing. The command is split at
-whitespace.
+whitespace and runs as written: name `--locked` in a cargo command of your own.
 
+- A warm-up updates no lock file. One that is out of date ends it: with cargo's own line, or
+  before the sync to a node with slot's
+  ([A lock file that is out of date](#a-lock-file-that-is-out-of-date)).
 - The daemon starts one only for a repository a job built on it in the last 24 hours, and one at
   a time per repository; otherwise it answers `slot: <repo> not warmed: <why>`. `slot warm`
   exits 0 either way.
@@ -828,10 +831,9 @@ missing from this machine's cargo git database (`$CARGO_HOME/git/db`), or a lock
 of date, gets `cargo fetch` there, outside the pool:
 
 - It writes a lock file only in the job's own tree, and only for a job whose own command is a
-  cargo command that passes neither `--locked` nor `--frozen`: `slot cargo build`, the shim's
-  `cargo test`, and the `cargo test --no-run` of a [warm-up](#warm-the-node-after-a-merge),
-  which nobody typed. There cargo updates a lock file that is out of date, and says so; the sync then sends the new
-  lock file:
+  cargo command that passes neither `--locked` nor `--frozen`: `slot cargo build` and the shim's
+  `cargo test`. There cargo updates a lock file that is out of date, and says so; the sync then
+  sends the new lock file:
 
   ```text
   slot: git dependencies: cargo fetch updated /srv/work/app/Cargo.lock
@@ -844,8 +846,9 @@ of date, gets `cargo fetch` there, outside the pool:
   Everywhere else the fetch runs with `--locked` and writes no file of the checkout: in a root
   the job names ([Workspace roots](#workspace-roots)), which the job only reads; for a job whose
   command is no cargo command (`task`, `make`, `npx`), whose own `--locked` check has to see the
-  lock file as it is; and for a cargo command that passes `--locked` or `--frozen`. A lock file
-  that is out of date there ends the job
+  lock file as it is; for a cargo command that passes `--locked` or `--frozen`; and for a
+  [warm-up](#warm-the-node-after-a-merge), which nobody typed. A lock file that is out of date
+  there ends the job
   ([A lock file that is out of date](#a-lock-file-that-is-out-of-date)).
 
 - With git (`CARGO_NET_GIT_FETCH_WITH_CLI=true`) and only the checkout's own `credential.*` and
@@ -901,10 +904,10 @@ job runs nowhere: not on the server, and not on this machine's daemon with
 updated, and the command that brings it up to date:
 
 ```text
-slot: /srv/u/specs/tools/Cargo.lock is out of date against its manifest and is not updated for this job (a root of the job is only read): `slot cargo fetch` in /srv/u/specs/tools, run by the owner of that checkout, brings it up to date; the job did not run
+slot: /srv/u/specs/tools/Cargo.lock is out of date against its manifest and is not updated for this job (the job only reads that checkout): `slot cargo fetch` in /srv/u/specs/tools, run by the owner of that checkout, brings it up to date; the job did not run
 ```
 
-The reason in brackets is one of `a root of the job is only read`,
+The reason in brackets is one of `the job only reads that checkout`,
 `its command is no cargo command` and `its command passes --locked or --frozen`. Several such
 files of one checkout are named in one line. The roots are read before the job's own tree: a
 cargo job that ends for a root's lock file has not updated its own.

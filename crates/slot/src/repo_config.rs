@@ -41,8 +41,8 @@ use serde::Deserialize;
 pub const FILE: &str = ".slot.toml";
 
 /// The warm-up of a repository whose `.slot.toml` names none: builds the
-/// tests of the tree without running them.
-pub const DEFAULT_WARM: &[&str] = &["cargo", "test", "--no-run"];
+/// tests of the tree without running them, and writes no lock file.
+pub const DEFAULT_WARM: &[&str] = &["cargo", "test", "--no-run", "--locked"];
 
 /// Parsed `.slot.toml`.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -193,7 +193,7 @@ mod tests {
 
     #[test]
     fn the_warm_up_is_cargos_test_build_a_named_command_or_off() {
-        let default = argv("cargo test --no-run");
+        let default = argv("cargo test --no-run --locked");
         assert_eq!(RepoConfig::default().warm_argv(), Some(default.clone()));
         let on = RepoConfig::parse("warm = true").unwrap();
         assert_eq!(on.warm_argv(), Some(default));

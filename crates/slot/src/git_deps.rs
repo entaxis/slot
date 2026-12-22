@@ -89,7 +89,8 @@ const LOOKUP: Duration = Duration::from_secs(10);
 /// ([`keeps_lock`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Keeps {
-    /// The checkout is a root the job reads, not the job's own tree.
+    /// The checkout is a root the job reads, not its own tree, or the one a
+    /// warm-up builds.
     Root,
     /// The job's command is no cargo command: what a wrapper's inner cargo
     /// does with a lock file is that cargo's, where the job runs.
@@ -102,7 +103,7 @@ impl Keeps {
     /// The words of the refusal ([`StaleLock`]).
     fn why(self) -> &'static str {
         match self {
-            Self::Root => "a root of the job is only read",
+            Self::Root => "the job only reads that checkout",
             Self::Wrapper => "its command is no cargo command",
             Self::Locked => "its command passes --locked or --frozen",
         }
@@ -2230,7 +2231,7 @@ mod tests {
         assert_eq!(
             one.to_string(),
             "/srv/u/specs/tools/Cargo.lock is out of date against its manifest and is not \
-             updated for this job (a root of the job is only read): `slot cargo fetch` in \
+             updated for this job (the job only reads that checkout): `slot cargo fetch` in \
              /srv/u/specs/tools, run by the owner of that checkout, brings it up to date"
         );
         let two = StaleLock {

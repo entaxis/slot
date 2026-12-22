@@ -2209,6 +2209,8 @@ fn remote(
         .map(|r| (r.as_path(), r.as_path(), false))
         .chain(std::iter::once((top, cwd, true)));
     for (root, dir, own) in roots {
+        // A warm-up writes no lock file of the checkout it builds.
+        let own = own && !s.warm;
         match crate::git_deps::carry(root, dir, own, &req.argv, &lists, &target, &s.sync) {
             Ok(Some(line)) => eprintln!("{line}"),
             Ok(None) => {}

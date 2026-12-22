@@ -4,6 +4,9 @@
 
 - A sync leaves out a cargo build directory of any name (`--target-dir build/tools`), known by
   the `CACHEDIR.TAG` cargo wrote. Its binaries and fingerprints reached the server before.
+- A warm-up writes no lock file: `cargo test --no-run` gets `--locked`, and the fetch before
+  the sync leaves an out-of-date lock file as it is and ends the warm-up. A `warm` command in
+  `.slot.toml` runs as written.
 
 ## 0.65.4 — 2026-12-21
 
