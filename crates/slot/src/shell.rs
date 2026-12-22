@@ -550,12 +550,31 @@ pub fn forget(path: &Path, ws: &Path, busy: &[Busy]) -> Result<Vec<String>, Stri
 
 /// The `forget` step: the node daemon's queued and running jobs, read from
 /// its web address `http`, then [`forget`]. A daemon that does not answer
-/// is an error: which trees its jobs use is not known.
+/// is an error: which trees its jobs use is not known. What it removed and
+/// the address the step came from go to the node's journal too.
 pub fn forget_step(http: &str, path: &Path, ws: &Path) -> Result<Vec<String>, String> {
     let state = crate::status::get(http, "/api/state").map_err(|e| {
         format!("which trees jobs use is not known, the daemon at {http} does not answer ({e:#}); nothing removed")
     })?;
-    forget(path, ws, &busy_of(&state)?)
+    let lines = forget(path, ws, &busy_of(&state)?)?;
+    let from = std::env::var("SSH_CONNECTION").unwrap_or_default();
+    journal(Path::new("/dev/log"), &from, &lines);
+    Ok(lines)
+}
+
+/// Sends the `lines` of a `forget` step that came over the connection
+/// `from` (`SSH_CONNECTION`) to the syslog socket `log`, where the journal
+/// keeps them (`journalctl -t slot`). A machine without one keeps none.
+fn journal(log: &Path, from: &str, lines: &[String]) {
+    let from = from.split(' ').next().unwrap_or_default();
+    let Ok(socket) = std::os::unix::net::UnixDatagram::unbound() else {
+        return;
+    };
+    let _ = socket.set_nonblocking(true);
+    for l in lines {
+        let entry = format!("<14>slot: {l} by `slot nodes forget` from {from}");
+        let _ = socket.send_to(entry.as_bytes(), log);
+    }
 }
 
 /// `path`, absolute and under one of `roots`, the tree of a same-path
@@ -1777,7 +1796,23 @@ mod tests {
             let e = forget(path, &ws, &busy).unwrap_err();
             assert!(e.contains("the git directory of job 5"), "{e}");
         }
-        assert!(forget(&main, &ws, &[]).is_ok() && !main.exists());
+        // The node's journal names what went and where the step came from.
+        let log = root.join("log");
+        let socket = std::os::unix::net::UnixDatagram::bind(&log).unwrap();
+        journal(
+            &log,
+            "192.0.2.1 5 192.0.2.2 22",
+            &forget(&main, &ws, &[]).unwrap(),
+        );
+        assert!(!main.exists());
+        let mut buf = [0; 1024];
+        let n = socket.recv(&mut buf).unwrap();
+        let entry = String::from_utf8_lossy(&buf[..n]).into_owned();
+        assert!(
+            entry.starts_with(&format!("<14>slot: removed {} (", main.display()))
+                && entry.ends_with("by `slot nodes forget` from 192.0.2.1"),
+            "{entry}"
+        );
     }
 
     #[test]

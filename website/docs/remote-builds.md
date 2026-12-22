@@ -441,7 +441,8 @@ daemon uses (the job's working directory, a root of its workspace or its target 
 the synced tree that holds them), the checkout that holds the git directory of such a job's linked
 worktree, and any tree while its daemon does not answer on
 `--http`, since it cannot tell which trees are in use. The target directory a mirror built into
-stays; the cache removes it as it removes any other.
+stays; the cache removes it as it removes any other. `journalctl -t slot` on the node shows what
+the step removed and the address it came from.
 
 ## ssh options
 

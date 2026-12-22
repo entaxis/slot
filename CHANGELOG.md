@@ -8,6 +8,8 @@
   `slot nodes forget` refuses the checkout and names the job.
 - A node also keeps the other roots of a queued or running job and the tree with the link it
   names a root by. A job's record on the node names those paths in `root_paths`.
+- `slot nodes forget` writes what it removed, and the address it came from, to the node's
+  journal (`journalctl -t slot`).
 - Fixed a job lost by `systemctl --user reload slot`: a request that arrived while the daemon
   handed over was queued in the image that ended, and its client waited for good. The next
   image now queues it.
