@@ -158,7 +158,10 @@ current directory.
    jobs get `GOCACHE=<cache-root>/go-build`. The cache root is `slot serve --cache-root`, by
    default `<state-dir>/cache` on the server.
 6. **Output.** Paths under the server's mirror in the output are rewritten to the local
-   repository path, so `file:line` in compiler errors points at local files.
+   repository path, so `file:line` in compiler errors points at local files. The target
+   directory of step 5, or of a [tree view](#one-path-for-every-tree-of-a-repository), is
+   rewritten the same way: a path in the output is not where the file lies on the server.
+   `sh -c 'echo "$CARGO_TARGET_DIR" | rev'` prints the real one, reversed.
 7. **Return.** What the job wrote in its tree comes back, and what it deleted there is deleted
    here (see [What the job wrote or deleted comes back](#what-the-job-wrote-or-deleted-comes-back)).
 

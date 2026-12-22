@@ -13,6 +13,7 @@
   a file.
 - `slot history show <id>` prints the log lines of a finished job.
 - The README and the pages on remote builds say what a node job sends.
+- The remote builds page says that a target directory in a job's output is rewritten.
 
 ## 0.65.4 — 2026-12-21
 
