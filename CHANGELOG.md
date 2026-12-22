@@ -12,6 +12,7 @@
 - A job sent to a build server prints one line with its id there, also when its output goes to
   a file.
 - `slot history show <id>` prints the log lines of a finished job.
+- The README and the pages on remote builds say what a node job sends.
 
 ## 0.65.4 — 2026-12-21
 

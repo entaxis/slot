@@ -44,8 +44,9 @@ export SLOT_HOST=buildbox
 slot cargo test -p foo
 ```
 
-`slot` rsyncs the repository (without `.gitignore`d files, `.git` and `target/`) to the server
-and talks to the daemon through `ssh buildbox slot proxy`. Target directories stay on the server.
+`slot` rsyncs the repository to the server, uncommitted files included. `.git` and cargo's build
+directories stay here, and so does what git ignores, except for a job on a build node: that one
+gets it too (`SLOT_SYNC_IGNORED=1`). `slot` talks to the daemon through `ssh buildbox slot proxy`. Target directories stay on the server.
 If the server is unreachable the command runs locally and `slot` prints one line saying so.
 
 ## Documentation

@@ -36,6 +36,9 @@ host, one view and one job log, and a host that starts, stops and cannot overspe
 - Before every remote job the client runs `rsync` over ssh from the worktree's root to the mirror
   (`crates/slot/src/client.rs:615-634`). What goes: every file `.gitignore` does not exclude, so
   committed, modified and untracked files alike. What stays: gitignored files, `.git`, `target/`.
+  Today a job on a build node sends the gitignored files too (`SLOT_SYNC_IGNORED=1`, set by
+  the node wrapper, the route and the daemon for a handed job); only `.git` and cargo's build
+  directories stay (`website/docs/remote-builds.md`, step 2 of "What happens").
 - Each worktree has its own mirror. The first push sends the whole tree (132 MB for the 66-crate
   workspace of design.md § 16: about 11 s at 100 Mbit/s up, 53 s at 20 Mbit/s). Every later push
   sends the changed files only: 0.29 s measured on one machine, estimated 0.5 to 1.5 s to a cloud.
