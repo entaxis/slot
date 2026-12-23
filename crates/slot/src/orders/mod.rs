@@ -27,3 +27,21 @@ pub mod tls;
 pub mod tree;
 
 pub use settings::Settings;
+
+/// What the `client` of the record of a check's job begins with, before
+/// the id of its order. The `client` of every other job is `host:pid`,
+/// with no space in it.
+const CLIENT: &str = "order ";
+
+/// The `client` of the record of the job that is the check of the order
+/// `id`.
+pub fn client(id: &str) -> String {
+    format!("{CLIENT}{id}")
+}
+
+/// Whether a record with this `client` says that its job is the check of
+/// an order. Such a record carries its project, the repository of the
+/// settings: nobody asks git for it.
+pub fn is_check(client: &str) -> bool {
+    client.starts_with(CLIENT)
+}

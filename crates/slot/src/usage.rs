@@ -125,7 +125,13 @@ fn group(job: &Job, by: By, project: &mut dyn FnMut(&str) -> String) -> (String,
         By::Node => return (job.node.clone(), false),
         By::Project if !job.project.is_empty() => return (job.project.clone(), false),
         By::Project => {
-            let resolved = project(&job.cwd);
+            // The directory of the check of an order is a copy and no
+            // repository: its record is looked up nowhere.
+            let resolved = if crate::orders::is_check(&job.client) {
+                String::new()
+            } else {
+                project(&job.cwd)
+            };
             if !resolved.is_empty() {
                 return (resolved, false);
             }

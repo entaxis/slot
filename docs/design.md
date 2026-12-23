@@ -2500,8 +2500,10 @@ in which git names no commit is `tree-unknown`. At its start the service runs `g
 stays off with a git older than 2.45.0, the first release with `GIT_NO_LAZY_FETCH`: an older git
 would fetch an object a partial clone has not. The daemon's `PATH` has absolute entries alone, or
 the service stays off: git and a check's command are found by it in the directory of a tree and of
-a copy. The daemon runs no other git command in a copy: the job of a check has no project, so
-none is asked of git there.
+a copy. The daemon runs no other git command in a copy: the record of a check's job carries its
+project, the repository of the settings, and says in its `client` (`order <id>`) that it is a
+check, so no reader of the job log asks git for it, in the daemon that ran the check or in a
+later one.
 
 **The sandbox.** A check runs the code of the commit. Each check of the settings says `sandbox =
 true` or `false`, and a file with a check that says neither does not load. With one check that

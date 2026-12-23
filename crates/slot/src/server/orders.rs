@@ -784,9 +784,11 @@ impl Orders {
             Ok::<_, String>(at_start)
         });
         let changed_at_start = renewed.await.map_err(|e| e.to_string())??;
-        // The copy is no repository: the project of its job is not asked
-        // of git, and no git command but the service's own runs there.
-        crate::project::set(&tree::copy(&w.home), "");
+        // The copy is no repository: the project of its job is the
+        // repository of the settings and is not asked of git, so no git
+        // command but the service's own runs there. The record of the job
+        // carries it, for every reader of the job log.
+        crate::project::set(&tree::copy(&w.home), &w.repository);
         // The names the check takes over from the daemon's environment,
         // and nothing else of it.
         let taken = w.named.env.iter().filter_map(|name| {
@@ -798,7 +800,7 @@ impl Orders {
             cwd: tree::copy(&w.home).to_string_lossy().into_owned(),
             env: taken.collect(),
             repo: w.repository.clone(),
-            client: format!("order {}", w.id),
+            client: crate::orders::client(&w.id),
             priority: Some(w.named.priority),
             timeout_s: w.named.timeout_s,
             needs: w.named.needs.clone(),
