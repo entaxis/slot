@@ -2459,7 +2459,9 @@ again and keeps its modification time, and with it a build's incremental output.
 (`tree::run`): a cleared environment with the daemon's `PATH`, a process group of its own and a
 time to end in, 30 s for a question about a tree and 10 min for a command on the copy. After that
 the group is stopped and the order is `service-failed`, as it is when git does not start; a tree
-in which git names no commit is `tree-unknown`. The daemon's `PATH` has absolute entries alone, or
+in which git names no commit is `tree-unknown`. At its start the service runs `git version` and
+stays off with a git older than 2.45.0, the first release with `GIT_NO_LAZY_FETCH`: an older git
+would fetch an object a partial clone has not. The daemon's `PATH` has absolute entries alone, or
 the service stays off: git and a check's command are found by it in the directory of a tree and of
 a copy. The daemon runs no other git command in a copy: the job of a check has no project, so
 none is asked of git there.

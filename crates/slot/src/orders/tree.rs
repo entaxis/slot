@@ -40,6 +40,11 @@ use nix::unistd::Pid;
 use super::Settings;
 use super::frame::is_commit;
 
+/// The oldest git the service runs: the first that knows
+/// `GIT_NO_LAZY_FETCH`, which keeps git from fetching an object that is
+/// not there.
+pub const GIT_SINCE: (u32, u32) = (2, 45);
+
 /// A tree found on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
@@ -126,6 +131,30 @@ pub fn path_usable(path: Option<&OsStr>) -> Result<(), String> {
             entry.display()
         )),
         None => Ok(()),
+    }
+}
+
+/// The version `git version` printed, as its first two numbers.
+fn version(printed: &str) -> Option<(u32, u32)> {
+    let mut numbers = printed.strip_prefix("git version ")?.split('.');
+    let major = numbers.next()?.parse().ok()?;
+    let minor = numbers.next()?;
+    let digits = minor.bytes().take_while(u8::is_ascii_digit).count();
+    Some((major, minor[..digits].parse().ok()?))
+}
+
+/// Whether the service can run git: the daemon's `PATH` is usable
+/// ([`path_usable`]) and its git is not older than [`GIT_SINCE`].
+pub fn usable(limits: Limits) -> Result<(), String> {
+    path_usable(std::env::var_os("PATH").as_deref())?;
+    let printed = run(git(Path::new("/")).arg("version"), "git", limits.ask);
+    let printed = printed.map_err(|e| e.why().to_string())?;
+    let printed = String::from_utf8_lossy(&line(printed)).into_owned();
+    let (major, minor) = GIT_SINCE;
+    match version(&printed) {
+        Some(found) if found >= GIT_SINCE => Ok(()),
+        Some((a, b)) => Err(format!("git {a}.{b} is older than {major}.{minor}")),
+        None => Err(format!("`{printed}` names no version of git")),
     }
 }
 
@@ -533,6 +562,19 @@ mod tests {
         // A program that ran and said no.
         let no = run(&mut Command::new("false"), "a test", limit);
         assert!(matches!(no, Err(NoAnswer::Refused(_))), "{no:?}");
+    }
+
+    #[test]
+    fn the_version_of_git_is_its_first_two_numbers() {
+        assert_eq!(version("git version 2.45.0"), Some((2, 45)));
+        assert_eq!(version("git version 2.39.5 (Apple Git-154)"), Some((2, 39)));
+        assert_eq!(version("git version 2.45.1.windows.1"), Some((2, 45)));
+        assert_eq!(version("git version 3.0-rc1"), Some((3, 0)));
+        assert_eq!(version("git version two"), None);
+        assert_eq!(version("version 2.45.0"), None);
+        assert!((2, 44) < GIT_SINCE && (2, 45) >= GIT_SINCE && (3, 0) >= GIT_SINCE);
+        // The git of the tests is one the service runs.
+        assert_eq!(usable(Limits::default()), Ok(()));
     }
 
     #[test]

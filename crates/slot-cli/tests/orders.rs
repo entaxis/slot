@@ -1714,3 +1714,28 @@ fn a_check_for_a_sandbox_under_a_daemon_without_one_leaves_the_listener_off() {
     let s = Service::start_with(&[("noted", NOTED)], wanted, |_, _| {});
     s.assert_no_order_is_taken("the daemon has no sandbox");
 }
+
+/// A program named `git` for the daemon of a test that says it is git
+/// 2.44.4 and is the git of the test in everything else.
+const OLD_GIT: &str = r#"#!/bin/sh
+for word in "$@"; do
+  if [ "$word" = version ]; then echo 'git version 2.44.4'; exit 0; fi
+done
+exec 'REAL' "$@"
+"#;
+
+#[test]
+fn a_git_that_does_not_know_the_switch_for_lazy_fetches_leaves_the_listener_off() {
+    let s = Service::start_with(&[("noted", NOTED)], Options::default(), |root, _| {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut found = std::env::split_paths(&path).map(|dir| dir.join("git"));
+        let real = found.find(|git| git.is_file()).expect("git on PATH");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = OLD_GIT.replace("REAL", real.to_str().unwrap());
+        std::fs::write(bin.join("git"), script).unwrap();
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(bin.join("git"), mode).unwrap();
+    });
+    s.assert_no_order_is_taken("git 2.44 is older than 2.45");
+}

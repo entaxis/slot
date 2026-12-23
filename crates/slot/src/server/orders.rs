@@ -57,6 +57,15 @@ fn test_ms(name: &str) -> Option<Duration> {
     Some(Duration::from_millis(ms))
 }
 
+/// The time each git command has. A test seam: `SLOT_TEST_ORDERS_GIT_MS`
+/// in the daemon's environment is that time.
+fn limits() -> tree::Limits {
+    test_ms("SLOT_TEST_ORDERS_GIT_MS").map_or_else(tree::Limits::default, |ms| tree::Limits {
+        ask: ms,
+        copy: ms,
+    })
+}
+
 /// The order service of a daemon.
 pub(super) struct Orders {
     settings: Settings,
@@ -136,9 +145,9 @@ struct Work {
 
 impl Orders {
     /// The service the settings file of `cfg` names; `None` without one.
-    /// A file that does not load leaves the service off, and so does a
-    /// `PATH` of the daemon with an entry that is no absolute path: the
-    /// daemon says why and goes on.
+    /// A file that does not load leaves the service off, and so do a
+    /// `PATH` of the daemon with an entry that is no absolute path and a
+    /// git older than [`tree::GIT_SINCE`]: the daemon says why and goes on.
     pub(super) fn load(cfg: &Config) -> Option<Arc<Self>> {
         let path = cfg.orders_file.as_ref()?;
         if !path.exists() {
@@ -149,8 +158,9 @@ impl Orders {
             return None;
         }
         // git and the command of a check are found by the daemon's `PATH`,
-        // in the directory of a tree and of a copy.
-        if let Err(why) = tree::path_usable(std::env::var_os("PATH").as_deref()) {
+        // in the directory of a tree and of a copy, and git is one that
+        // knows every switch the service sets.
+        if let Err(why) = tree::usable(limits()) {
             eprintln!("slot: orders: {why}; no order is taken");
             return None;
         }
@@ -185,11 +195,6 @@ impl Orders {
         }
         let rows = Rows::open(state_dir)
             .map_err(|e| format!("{}: {e}", state_dir.join(rows::FILE).display()))?;
-        // A test seam: `SLOT_TEST_ORDERS_GIT_MS` in the daemon's environment
-        // is the time each git command has.
-        let limits = test_ms("SLOT_TEST_ORDERS_GIT_MS").map_or_else(tree::Limits::default, |ms| {
-            tree::Limits { ask: ms, copy: ms }
-        });
         Ok(Self {
             settings,
             acceptor: TlsAcceptor::from(config),
@@ -204,7 +209,7 @@ impl Orders {
             admission: tokio::sync::Mutex::new(()),
             turns: Mutex::new(HashMap::new()),
             asks: Mutex::new(HashMap::new()),
-            limits,
+            limits: limits(),
             // Test seams, as above: the two times of a connection.
             handshake: test_ms("SLOT_TEST_ORDERS_HANDSHAKE_MS").unwrap_or(HANDSHAKE),
             silence: test_ms("SLOT_TEST_ORDERS_SILENCE_MS").unwrap_or(SILENCE),

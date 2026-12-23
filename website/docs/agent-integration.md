@@ -209,8 +209,9 @@ priority = "low"
   bus; the command starts without them unless `env` names them.
 - A settings file that does not load leaves the service off, and so does a `PATH` of the daemon
   with an entry that is no absolute path: git and the command of a check are found by it. The
-  daemon says why on its standard error (`slot: orders: …; no order is taken`) and runs builds as
-  before.
+  service needs git 2.45 or newer, the first that takes `GIT_NO_LAZY_FETCH`; with an older one it
+  stays off. The daemon says why on its standard error (`slot: orders: …; no order is taken`) and
+  runs builds as before.
 
 An order is one JSON object on one line of at most 4096 octets, and so is its answer. The
 answer's fields come in one order and without a space.
