@@ -828,6 +828,26 @@ mod tests {
     }
 
     #[test]
+    fn the_reason_of_a_git_that_cannot_bring_the_copy_back_names_the_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let (repo, commit) = repository(&root);
+        let held = held(&repo, Limits::default()).unwrap();
+        let home = root.join("home");
+        assert_eq!(renewed(&home, &held, &commit), Ok(0));
+        // The objects of the commit are not where the daemon was told: git
+        // reads no commit and leaves the copy as it is.
+        let nowhere = Held {
+            commit: commit.clone(),
+            objects: root.join("nowhere"),
+        };
+        let refused = renewed(&home, &nowhere, &commit).unwrap_err();
+        let copy = copy(&home);
+        assert!(refused.contains(copy.to_str().unwrap()), "{refused}");
+        assert_eq!(std::fs::read_to_string(copy.join("a.txt")).unwrap(), "1\n");
+    }
+
+    #[test]
     fn a_program_that_does_not_start_or_does_not_end_gives_no_answer() {
         let limit = Duration::from_millis(200);
         let gone = run(&mut Command::new("/no/such/program"), "a test", limit);
