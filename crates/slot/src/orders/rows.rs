@@ -70,6 +70,9 @@ pub struct Rows {
     /// write fails.
     #[cfg(test)]
     fail_after: Option<usize>,
+    /// A test seam: the next cut of a part of a line fails.
+    #[cfg(test)]
+    fail_cut: bool,
 }
 
 fn no_row(n: usize, why: &str) -> io::Error {
@@ -128,6 +131,8 @@ impl Rows {
             broken: false,
             #[cfg(test)]
             fail_after: None,
+            #[cfg(test)]
+            fail_cut: false,
         })
     }
 
@@ -229,12 +234,21 @@ impl Rows {
         octets.push(b'\n');
         let written = self.write(&octets).and_then(|()| self.file.sync_data());
         if let Err(e) = written {
-            let cut = self.file.set_len(self.len);
-            self.broken = cut.and_then(|()| self.file.sync_data()).is_err();
+            self.broken = self.cut().is_err();
             return Err(e);
         }
         self.len += octets.len() as u64;
         Ok(())
+    }
+
+    /// Cuts off what a write that failed left of a line.
+    fn cut(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_cut) {
+            return Err(io::Error::other("a cut that fails, for a test"));
+        }
+        self.file.set_len(self.len)?;
+        self.file.sync_data()
     }
 
     fn write(&mut self, octets: &[u8]) -> io::Result<()> {
@@ -297,6 +311,47 @@ mod tests {
         assert_eq!(rows.get("o-3").and_then(|r| r.job), Some(3));
         let first = rows.get("o-1").and_then(|r| r.first.as_deref());
         assert_eq!(first, Some("{\"ok\":true}"));
+    }
+
+    #[test]
+    fn after_a_part_of_a_line_that_cannot_be_cut_off_no_line_is_written_any_more() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join(FILE);
+        let mut rows = Rows::open(d.path()).unwrap();
+        rows.save("o-1", &check("a"), 1, 10).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        // A write that fails after 12 octets, and a cut that fails too.
+        rows.fail_after = Some(12);
+        rows.fail_cut = true;
+        assert!(rows.save("o-2", &check("a"), 2, 11).is_err());
+        let half = std::fs::read(&path).unwrap();
+        assert_eq!(half.len(), whole.len() + 12);
+        // No save writes a line behind that part, and each says why.
+        let why = "a part of a line could not be cut off";
+        let row = rows.save("o-3", &check("a"), 3, 12);
+        assert_eq!(row.unwrap_err().to_string(), why);
+        let answer = rows.save_first("o-1", "{}", 13);
+        assert_eq!(answer.unwrap_err().to_string(), why);
+        let refused = rows.save_refused("o-4", &check("a"), "{}", 14);
+        assert_eq!(refused.unwrap_err().to_string(), why);
+        assert_eq!(std::fs::read(&path).unwrap(), half);
+        // In memory is the row that was saved, without an answer.
+        let kept = rows.get("o-1").unwrap();
+        assert_eq!((kept.job, kept.first.as_deref()), (Some(1), None));
+        for id in ["o-2", "o-3", "o-4"] {
+            assert_eq!(rows.get(id), None, "{id}");
+        }
+        drop(rows);
+        // The rows that are opened again cut the part off and save.
+        let mut rows = Rows::open(d.path()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), whole);
+        rows.save("o-2", &check("a"), 2, 15).unwrap();
+        rows.save_first("o-1", "{}", 16).unwrap();
+        drop(rows);
+        let rows = Rows::open(d.path()).unwrap();
+        assert_eq!(rows.get("o-2").and_then(|r| r.job), Some(2));
+        let first = rows.get("o-1").and_then(|r| r.first.as_deref());
+        assert_eq!(first, Some("{}"));
     }
 
     #[test]
