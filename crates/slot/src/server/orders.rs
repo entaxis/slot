@@ -308,8 +308,12 @@ impl Orders {
         let at_start = std::fs::read_to_string(home.join(AT_START));
         let at_start = at_start.map_err(|e| format!("{AT_START}: {e}"));
         // The command ended and gave the lock of the order back: git that
-        // counts the changed files holds it now.
-        let lock = self.lock(id);
+        // counts the changed files holds it now. Taken under the lock of
+        // the rows, as every look at it is.
+        let lock = {
+            let _rows = self.store.lock().expect("orders lock");
+            self.lock(id)
+        };
         let counted = at_start.and_then(|text| {
             let at_start = text.trim().parse::<u64>();
             let at_start = at_start.map_err(|e| format!("{AT_START}: {e}"))?;
@@ -351,7 +355,8 @@ impl Orders {
     }
 
     /// Whether a process holds the lock file of the id `id`: the command
-    /// of its check runs.
+    /// of its check runs. Called under the lock of the rows, as [`Self::lock`]
+    /// is: the look and the taking of a lock do not meet.
     fn held(&self, id: &str) -> bool {
         let Ok(file) = File::open(self.lock_path(id)) else {
             return false;
@@ -593,16 +598,18 @@ impl Orders {
             }
             kept.unwrap_or_else(|| g.give_id())
         };
-        // The row of the id, saved before the job is made.
-        let lock = match self.lock(id) {
-            Ok(lock) => lock,
-            Err(e) => {
-                eprintln!("slot: orders: order {id}: {e}");
-                return refuse(frame::SERVICE_FAILED);
-            }
-        };
+        // The row of the id, saved before the job is made. The lock of the
+        // id is taken under the lock of the rows, as every look at it is:
+        // no look finds it at the moment it is taken.
         {
             let mut g = self.store.lock().expect("orders lock");
+            let lock = match self.lock(id) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    eprintln!("slot: orders: order {id}: {e}");
+                    return refuse(frame::SERVICE_FAILED);
+                }
+            };
             if kept.is_none()
                 && let Err(e) = g.rows.save(id, check, job, now_ms())
             {
