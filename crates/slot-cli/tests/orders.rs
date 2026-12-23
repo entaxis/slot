@@ -2820,3 +2820,29 @@ fn a_copy_that_is_a_link_is_refused_and_nothing_is_removed_where_it_leads() {
     assert_eq!(s.lines("runs"), 0, "a command ran");
     assert!(s.job_log().is_empty(), "{:?}", s.job_log());
 }
+
+#[test]
+fn a_link_with_the_name_of_the_count_at_the_start_is_replaced_and_not_written() {
+    let s = Service::start(&[("noted", NOTED)]);
+    // The home of `t1` has a link with the name of the file that keeps the
+    // changed files at the start of a check. It leads to a file of the
+    // test.
+    let target = s.root().join("target");
+    std::fs::write(&target, "kept\n").unwrap();
+    let home = s.root().join("state/orders-1/trees/t1");
+    std::fs::create_dir_all(&home).unwrap();
+    let count = home.join("changed-at-start");
+    std::os::unix::fs::symlink(&target, &count).unwrap();
+    let answer = s.ask(&check("o-1", "t1", &s.commit, "noted"));
+    // The file of the test is as it was.
+    let found = std::fs::read_to_string(&target);
+    assert_eq!(found.ok().as_deref(), Some("kept\n"), "{}", s.log());
+    // The check ran, and its result has no changed file at the start.
+    let want = ended("check", "o-1", 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    assert_eq!(s.lines("runs"), 1);
+    // The count is kept in a file of its own, which has the name now.
+    let kept = std::fs::symlink_metadata(&count).unwrap();
+    assert!(kept.is_file(), "{kept:?}");
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "0\n");
+}
