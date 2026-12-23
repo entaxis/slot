@@ -239,14 +239,16 @@ sends, for at most 10 min, drops it and closes.
   launcher's.
 - The check does not run in the tree. It runs in a copy of the commit under the daemon's state
   directory, one per tree, kept between checks and brought back to the commit before each: what
-  the commit ignores (a build's output) stays, every other change is undone. The copy has no
-  `.git`. The changed files are counted there. One check runs in a tree at a time. A directory
-  that a check left without the right to write or read is emptied all the same: the daemon gives
-  its user the rights on it first, and follows no link for that.
-- What the commit ignores stays in the copy from check to check, also from a check of another
-  commit, and is not counted: `changed_at_start` is 0 over the build output of an earlier
-  commit. `changed_at_start` is counted when the copy is made, before the job waits for its
-  slots.
+  the commit ignores (a build's output) stays, and so does what the next point names; every
+  other change is undone. The copy has no `.git`. The changed files are counted there. One
+  check runs in a tree at a time. A directory that a check left without the right to write or
+  read is emptied all the same: the daemon gives its user the rights on it first, and follows
+  no link for that.
+- Files that a `.gitignore` in the copy ignores stay from one check to the next, also when an
+  earlier check wrote that `.gitignore`. So does the content of a submodule's directory. What
+  the `.gitignore` files of the commit ignore is not counted: `changed_at_start` is 0 over the
+  build output of an earlier commit. `changed_at_start` is counted when the copy is made,
+  before the job waits for its slots.
 - The files of the copy are what the object store of the tree's repository holds under the name
   of the commit. git does not compare a file's content with its name when it writes the file,
   and slot does not either.
