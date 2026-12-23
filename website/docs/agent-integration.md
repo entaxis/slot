@@ -165,6 +165,7 @@ certificate = "/etc/slot/orders/service.pem"
 key = "/etc/slot/orders/service.key"
 client_ca = "/etc/slot/orders/callers-ca.pem"
 client_name = "checks.callers.example"
+open_orders = 16
 
 [repository.app]
 trees = "/srv/trees/app"
@@ -184,6 +185,9 @@ priority = "low"
   a time, gives a handshake 10 s and waits 10 min for the line of an order.
 - The key file is refused unread when others than its owner and its group may read or write it,
   and when it is no regular file.
+- `open_orders` is the number of orders for a check the daemon carries out at a time, the ones
+  that wait for their tree among them; 16 without the key. One more is refused with
+  `pool-cannot-take` and may be sent again.
 - A tree is a direct child of the folder `trees` of one repository, a real directory of the
   daemon's user. An order names it by the name of that directory.
 - A check is a command (`argv`, started without a shell) and the names of the variables it takes
@@ -240,7 +244,7 @@ saved as the first answer of its id; after every other one the same order may be
 | `tree-unknown` | no repository of the settings has that tree, or more than one has |
 | `check-unknown` | the tree's repository has no check of that name |
 | `commit-not-held` | the tree holds another commit |
-| `pool-cannot-take` | the daemon is stopping, or the check needs a device this host has not; a full pool queues the job instead |
+| `pool-cannot-take` | the daemon is stopping, the check needs a device this host has not, or `open_orders` orders are open; a full pool queues the job instead |
 | `service-failed` | the daemon could not carry the order out |
 
 While it stops, the daemon keeps answering: an order for a check is refused with

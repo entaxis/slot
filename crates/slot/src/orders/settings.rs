@@ -6,6 +6,7 @@
 //! key = "/etc/slot/orders/service.key"
 //! client_ca = "/etc/slot/orders/callers-ca.pem"
 //! client_name = "checks.callers.example"
+//! open_orders = 16
 //!
 //! [repository.app]
 //! trees = "/srv/trees/app"
@@ -38,6 +39,8 @@ struct FileTable {
     key: PathBuf,
     client_ca: PathBuf,
     client_name: String,
+    #[serde(default)]
+    open_orders: Option<usize>,
     #[serde(default)]
     repository: BTreeMap<String, RepositoryTable>,
 }
@@ -79,6 +82,9 @@ pub struct Settings {
     pub client_ca: PathBuf,
     /// The DNS name a caller's certificate carries.
     pub client_name: String,
+    /// The orders for a check the daemon carries out at a time, the ones
+    /// that wait for their tree among them.
+    pub open_orders: usize,
     /// The repositories by name.
     pub repositories: BTreeMap<String, Repository>,
 }
@@ -107,6 +113,9 @@ pub struct Check {
     /// The devices the job needs.
     pub needs: Vec<String>,
 }
+
+/// The open orders of a settings file that names no number.
+pub const OPEN_ORDERS: usize = 16;
 
 /// The default path: `orders.toml` in slot's configuration directory.
 pub fn default_path() -> PathBuf {
@@ -137,6 +146,10 @@ impl Settings {
             let name = &file.client_name;
             return Err(format!("client_name: `{name}` is no DNS name"));
         }
+        let open_orders = file.open_orders.unwrap_or(OPEN_ORDERS);
+        if open_orders == 0 {
+            return Err("open_orders: 0 takes no order".into());
+        }
         let mut repositories = BTreeMap::new();
         for (name, table) in file.repository {
             if !is_id(&name) {
@@ -163,6 +176,7 @@ impl Settings {
             key: file.key,
             client_ca: file.client_ca,
             client_name: file.client_name,
+            open_orders,
             repositories,
         })
     }

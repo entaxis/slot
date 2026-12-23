@@ -440,6 +440,14 @@ impl Orders {
         if !crate::devices::missing(&named.needs, &server.cfg.devices).is_empty() {
             return refuse(frame::POOL_CANNOT_TAKE);
         }
+        // The orders this daemon carries out at a time have a bound.
+        let open = {
+            let g = self.store.lock().expect("orders lock");
+            g.live.len() + g.closing.len()
+        };
+        if open >= self.settings.open_orders {
+            return refuse(frame::POOL_CANNOT_TAKE);
+        }
         let job = {
             let mut g = server.inner.lock().expect("server lock");
             if server.draining.load(Ordering::SeqCst) || g.handing_over {

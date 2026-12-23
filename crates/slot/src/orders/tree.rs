@@ -293,6 +293,7 @@ mod tests {
             key: PathBuf::new(),
             client_ca: PathBuf::new(),
             client_name: String::new(),
+            open_orders: 1,
             repositories,
         }
     }
