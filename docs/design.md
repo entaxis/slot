@@ -2434,8 +2434,9 @@ commit, `objects/info/alternates` borrows the objects of the tree's repository, 
 slot's lines and none of the tree's. `read-tree --reset -u HEAD` and `clean -f -f -d` through that
 directory bring the copy to the commit and keep what the commit ignores; `status --porcelain -z`
 counts the changed files before and after the command. So no step starts a program that the
-tree's settings or files name. The index of slot's git directory stays between checks, which
-keeps the modification times of unchanged files and with them a build's incremental output.
+tree's settings or files name. Before the files are written, `read-tree HEAD` and `update-index
+--refresh` compare the copy with the commit: a file that already is the commit's is not written
+again and keeps its modification time, and with it a build's incremental output.
 
 **The job.** A request of the daemon's own with the check's `argv`, the copy as its directory,
 the variables the check's `env` names and no other of the daemon's, and a reason that keeps it on

@@ -12,8 +12,9 @@
 //! and brought back to the commit before each one: the files of the commit
 //! as they are in it, what the commit ignores (a build's output) kept, the
 //! rest removed. The copy has no `.git`. The daemon makes it from a git
-//! directory of its own beside it, which borrows the objects of the tree's
-//! repository and has none of its settings.
+//! directory of its own beside it, made new for each check, which borrows
+//! the objects of the tree's repository and has none of its settings. A
+//! file of the copy that already is the commit's is not written again.
 //!
 //! No step here starts a program that the tree's settings or files name:
 //! the two questions in the tree read no index and run no hook, and the
@@ -197,19 +198,11 @@ fn remove(path: &Path) -> std::io::Result<()> {
 pub fn renew(home: &Path, objects: &Path, commit: &str) -> Result<u64, String> {
     let failed = |e: std::io::Error| format!("the copy of the commit: {e}");
     let own = home.join("git");
+    // Slot's own git directory is made new for each check: it names the
+    // commit and where its objects are, and nothing else.
+    remove(&own).map_err(failed)?;
     for dir in [own.join("objects/info"), own.join("refs"), copy(home)] {
         std::fs::create_dir_all(dir).map_err(failed)?;
-    }
-    // Slot's own git directory names nothing but the commit and where its
-    // objects are; what else it may have got is removed.
-    for name in [
-        "hooks",
-        "info",
-        "packed-refs",
-        "config.worktree",
-        "worktrees",
-    ] {
-        remove(&own.join(name)).map_err(failed)?;
     }
     let mut borrowed = objects.as_os_str().as_bytes().to_vec();
     borrowed.push(b'\n');
@@ -218,6 +211,16 @@ pub fn renew(home: &Path, objects: &Path, commit: &str) -> Result<u64, String> {
     std::fs::write(own.join("HEAD"), format!("{commit}\n")).map_err(failed)?;
     // The copy has no `.git` of its own.
     remove(&copy(home).join(".git")).map_err(failed)?;
+    // The index of the commit, then the files of the copy that already
+    // are the commit's: such a file is not written again and keeps its
+    // time. A file that cannot be compared is written by the next step.
+    run(
+        on_copy(home).args(["read-tree", "HEAD"]),
+        "the index of the commit",
+    )?;
+    let _ = on_copy(home)
+        .args(["update-index", "-q", "--refresh"])
+        .output();
     run(
         on_copy(home).args(["read-tree", "--reset", "-u", "HEAD"]),
         "the files of the commit",
@@ -346,6 +349,34 @@ mod tests {
         assert!(copy.join(".gitignore").exists());
         assert!(copy.join("out/built").exists());
         assert!(!copy.join(".git").exists());
+    }
+
+    #[test]
+    fn the_git_directory_of_the_copy_is_made_new_and_an_unchanged_file_keeps_its_time() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let (repo, commit) = repository(&root);
+        let held = held(&repo).unwrap();
+        let home = root.join("home");
+        assert_eq!(renew(&home, &held.objects, &commit), Ok(0));
+        let file = copy(&home).join("a.txt");
+        let then = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let times = std::fs::FileTimes::new().set_modified(then);
+        let opened = std::fs::File::options().write(true).open(&file).unwrap();
+        opened.set_times(times).unwrap();
+        // What a git that did not end leaves, and files slot did not write.
+        let own = home.join("git");
+        std::fs::write(own.join("index.lock"), "half").unwrap();
+        std::fs::write(own.join("index"), "half").unwrap();
+        std::fs::create_dir_all(own.join("hooks")).unwrap();
+        std::fs::write(own.join("hooks/post-checkout"), "#!/bin/sh\n").unwrap();
+        std::fs::write(own.join("left"), "").unwrap();
+        assert_eq!(renew(&home, &held.objects, &commit), Ok(0));
+        assert!(!own.join("index.lock").exists());
+        assert!(!own.join("hooks").exists());
+        assert!(!own.join("left").exists());
+        assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), then);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n");
     }
 
     #[test]
