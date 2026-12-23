@@ -268,6 +268,12 @@ sends, for at most 10 min, drops it and closes.
   keeps its order `running`; when nothing works on the order any more it reads `interrupted`,
   and the daemon starts nothing by itself. The same order then runs the check again from its
   start, as the same job.
+- After the daemon went away, an order for a tree in which such a command still runs, or a
+  process that it left, waits for at most 10 min, counted from the first order that waits there.
+  Then it is refused with `service-failed`, and so is at once every order for that tree that
+  comes while that process is still there. The daemon's standard error names the order that
+  reads `running` and the processes that keep it so. A check that the daemon runs itself is
+  waited for without a limit.
 
 A refusal is `"ok":false` with the name of the refusal and nothing else. Only `commit-not-held`
 for a new id is saved as the first answer of that id; after every other one the same order may be
@@ -286,7 +292,7 @@ saves nothing, and the question about the id reads `interrupted` as before.
 | `check-unknown` | the tree's repository has no check of that name |
 | `commit-not-held` | the tree holds another commit |
 | `pool-cannot-take` | the daemon is stopping, the check needs a device this host has not, `open_orders` orders are open, or 16 git processes ask about trees; a full pool queues the job instead |
-| `service-failed` | the daemon could not carry the order out: git did not start or did not end in its time, the copy could not be made, the command did not start, a row could not be saved |
+| `service-failed` | the daemon could not carry the order out: git did not start or did not end in its time, the copy could not be made, the command did not start, a row could not be saved, or the tree stayed taken for 10 min by a process from before the daemon started |
 
 While it stops, the daemon keeps answering: an order for a check is refused with
 `pool-cannot-take`, and nothing runs outside the pool.

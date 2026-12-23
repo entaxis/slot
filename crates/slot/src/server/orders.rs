@@ -11,7 +11,8 @@
 //! The command of a check has the lock file of its id as its standard
 //! input, locked. A command that outlives its daemon keeps the lock: the
 //! daemon that starts reads `running` from it and starts no second one,
-//! for that id and in that tree.
+//! for that id and in that tree. An order for that tree waits for a lock
+//! that no check of this daemon holds as long as git has on the copy.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
@@ -19,7 +20,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -45,8 +46,7 @@ const CONNECTIONS: usize = 16;
 /// The git processes that ask what a tree holds, at a time.
 const QUESTIONS: usize = 16;
 
-/// How often a check that waits for its tree looks whether a command of
-/// an earlier daemon still runs in it.
+/// How often a check that waits for its tree looks whether it is free.
 const TREE_POLL: Duration = Duration::from_secs(1);
 
 /// The file in the home of a tree with the changed files counted before
@@ -110,6 +110,10 @@ pub(super) struct Orders {
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// git is asked about a tree by one order at a time.
     asks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Since when the held lock of an order has kept a tree, while this
+    /// daemon saw no check run there: the first look that found it so. A
+    /// look that finds the tree free or a check in it takes the time away.
+    kept: Mutex<HashMap<String, Instant>>,
     /// The places among the questions: one for each git process that asks
     /// what a tree holds.
     questions: Arc<Semaphore>,
@@ -155,6 +159,29 @@ enum JobEnd {
     Ran(i32),
     /// The job ended before its command started: it has no result.
     NotStarted,
+}
+
+/// What keeps a tree from the check of an order that has its turn there.
+enum Kept {
+    /// A check of another order that this daemon sees end: one that was
+    /// handed to it, or one whose result is being saved.
+    Check,
+    /// The lock of this id, held, while this daemon sees no check run
+    /// there: a command or git of a daemon before, or a process that such
+    /// a command left.
+    Lock(String),
+}
+
+/// What an order that has the turn of its tree finds there.
+#[derive(Debug, PartialEq, Eq)]
+enum Found {
+    /// Nothing keeps the tree: its check may start.
+    Free,
+    /// The tree is kept: the order waits.
+    Wait,
+    /// The lock of this id has kept the tree for the time git has on the
+    /// copy, while this daemon saw no check run there.
+    Over(String),
 }
 
 /// What the question about an id reads.
@@ -272,6 +299,7 @@ impl Orders {
             admission: tokio::sync::Mutex::new(()),
             turns: Mutex::new(HashMap::new()),
             asks: Mutex::new(HashMap::new()),
+            kept: Mutex::new(HashMap::new()),
             questions: Arc::new(Semaphore::new(QUESTIONS)),
             limits: limits(),
             // Test seams, as above: the two times of a connection.
@@ -493,23 +521,75 @@ impl Orders {
         }
     }
 
-    /// Whether a check of another order runs in the tree `tree` that this
-    /// daemon does not carry out: a command that outlived the daemon
-    /// before, one that was handed to this daemon, or one whose result is
-    /// being saved.
-    fn busy(&self, tree: &str, id: &str) -> bool {
+    /// What keeps the tree `tree` from the check of the order `id`, beside
+    /// the checks this daemon carries out, which the turn of the tree waits
+    /// for: a check of another order that was handed to this daemon or
+    /// whose result is being saved, and without one the held lock of
+    /// another order. `None` for a tree that is free.
+    fn busy(&self, tree: &str, id: &str) -> Option<Kept> {
         let rows = self.store.lock().expect("rows lock");
-        rows.open_rows().any(|(other, check, _)| {
+        let mut lock = None;
+        for (other, check, _) in rows.open_rows() {
             if other == id || check.tree != tree {
-                return false;
+                continue;
             }
             let (live, kept) = {
                 let m = self.marks.lock().expect("marks lock");
                 let kept = m.closing.contains(other) || m.adopted.contains(other);
                 (m.live.contains_key(other), kept)
             };
-            !live && (kept || self.held(other))
-        })
+            if live {
+                continue;
+            }
+            if kept {
+                return Some(Kept::Check);
+            }
+            if lock.is_none() && self.held(other) {
+                lock = Some(Kept::Lock(other.to_string()));
+            }
+        }
+        lock
+    }
+
+    /// What the order `id`, which has the turn of the tree `tree`, finds
+    /// there at `now`. A check of the service is waited for without a
+    /// limit. A held lock without one is waited for as long as git has on
+    /// the copy ([`tree::Limits`]), counted from the first look that found
+    /// the tree so: the orders that wait for the tree one after another
+    /// share that time.
+    fn found(&self, tree: &str, id: &str, now: Instant) -> Found {
+        let kept = self.busy(tree, id);
+        if !matches!(kept, Some(Kept::Lock(_))) {
+            // The tree is free, or a check runs there: no time counts.
+            self.kept.lock().expect("kept lock").remove(tree);
+        }
+        let other = match kept {
+            Some(Kept::Lock(other)) => other,
+            Some(Kept::Check) => return Found::Wait,
+            None => return Found::Free,
+        };
+        let since = {
+            let mut kept = self.kept.lock().expect("kept lock");
+            *kept.entry(tree.to_string()).or_insert(now)
+        };
+        if now.saturating_duration_since(since) < self.limits.copy {
+            return Found::Wait;
+        }
+        Found::Over(other)
+    }
+
+    /// The processes that have the lock file of the id `id` open, as
+    /// `/proc` names them, for the log.
+    async fn holders(&self, id: &str) -> String {
+        let (path, own) = (self.lock_path(id), std::process::id());
+        let read = tokio::task::spawn_blocking(move || crate::jobserver::holders(&path, own));
+        let holders = read.await.ok().flatten().unwrap_or_default();
+        if holders.is_empty() {
+            return "no process that the daemon can read".into();
+        }
+        let name = |h: &crate::jobserver::Holder| format!("process {} ({})", h.pid, h.comm);
+        let named: Vec<String> = holders.iter().map(name).collect();
+        named.join(", ")
     }
 
     /// The question of the tree `tree`: who holds it asks git about it.
@@ -794,10 +874,22 @@ impl Orders {
     /// and returns the line of its result. An empty error when a handover
     /// took the job: the daemon that starts sees it end.
     async fn run(self: &Arc<Self>, server: &Arc<Server>, w: &Work) -> Result<String, String> {
-        let turn = self.turn(&w.check.tree);
+        let tree = &w.check.tree;
+        let turn = self.turn(tree);
         let _turn = turn.lock().await;
-        while self.busy(&w.check.tree, &w.id) {
-            tokio::time::sleep(TREE_POLL).await;
+        loop {
+            match self.found(tree, &w.id, Instant::now()) {
+                Found::Free => break,
+                Found::Wait => tokio::time::sleep(TREE_POLL).await,
+                // Nothing of the order but its row is saved: the same
+                // order may be sent again.
+                Found::Over(other) => {
+                    let (s, open) = (self.limits.copy.as_secs(), self.holders(&other).await);
+                    let kept = format!("the lock of the order {other} has kept the tree {tree}");
+                    let why = "and this daemon sees no check run there";
+                    return Err(format!("{kept} for {s} s, {why}; its file is open in {open}"));
+                }
+            }
         }
         // git works on the copy as a part of the order: it holds the lock
         // of the order, as the command of the check does after it.
@@ -1048,14 +1140,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         // The row of an order whose check an earlier daemon made as job 7
         // and handed to this one.
-        let check = Check {
-            tree: "t1".into(),
-            commit: "0".repeat(40),
-            name: "a".into(),
-        };
-        let mut rows = Rows::open(d.path()).unwrap();
-        rows.save("o-1", &check, 7, 1).unwrap();
-        drop(rows);
+        let check = row(d.path());
         let orders = Arc::new(service(d.path()));
         orders.adopt(&[7]);
         // What an order holds while its line is written and synced.
@@ -1075,6 +1160,66 @@ mod tests {
         assert_eq!(ended, Some(("o-1".to_string(), check)));
         assert!(!runs);
         assert_eq!(left, (1, 1));
+    }
+
+    /// The row of an order `o-1` for the tree `t1`, whose check is job 7,
+    /// in the state directory `state`.
+    fn row(state: &Path) -> Check {
+        let check = Check {
+            tree: "t1".into(),
+            commit: "0".repeat(40),
+            name: "a".into(),
+        };
+        let mut rows = Rows::open(state).unwrap();
+        rows.save("o-1", &check, 7, 1).unwrap();
+        check
+    }
+
+    #[test]
+    fn a_lock_that_no_check_holds_keeps_its_tree_as_long_as_git_has_on_the_copy() {
+        let d = tempfile::tempdir().unwrap();
+        row(d.path());
+        let orders = service(d.path());
+        let limit = orders.limits.copy;
+        let second = Duration::from_secs(1);
+        let start = Instant::now();
+        // The tree is free while nothing holds the lock of the order.
+        assert_eq!(orders.found("t1", "o-2", start), Found::Free);
+        // A process holds it, and this daemon knows no check of the order.
+        let lock = orders.lock("o-1").unwrap();
+        assert_eq!(orders.found("t1", "o-2", start), Found::Wait);
+        let before = start + limit - second;
+        assert_eq!(orders.found("t1", "o-2", before), Found::Wait);
+        // After the time of git on the copy the wait is over, also for an
+        // order that came later, and an order of another tree did not wait.
+        let over = Found::Over("o-1".to_string());
+        assert_eq!(orders.found("t1", "o-2", start + limit), over);
+        assert_eq!(orders.found("t1", "o-3", start + limit), over);
+        assert_eq!(orders.found("t2", "o-2", start + limit), Found::Free);
+        // The lock is given back and taken again: the time starts anew.
+        drop(lock);
+        let later = start + limit + second;
+        assert_eq!(orders.found("t1", "o-2", later), Found::Free);
+        let _lock = orders.lock("o-1").unwrap();
+        assert_eq!(orders.found("t1", "o-2", later), Found::Wait);
+        assert_eq!(orders.found("t1", "o-2", later + limit), over);
+    }
+
+    #[test]
+    fn a_check_that_was_handed_over_keeps_its_tree_without_a_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let check = row(d.path());
+        let orders = service(d.path());
+        let far = Instant::now() + orders.limits.copy * 100;
+        let _lock = orders.lock("o-1").unwrap();
+        // While its job runs.
+        orders.adopt(&[7]);
+        assert_eq!(orders.found("t1", "o-2", Instant::now()), Found::Wait);
+        assert_eq!(orders.found("t1", "o-2", far), Found::Wait);
+        // And while its result is saved.
+        let ended = orders.job_ended(7, 0, true);
+        assert_eq!(ended, Some(("o-1".to_string(), check)));
+        assert_eq!(orders.found("t1", "o-2", far), Found::Wait);
     }
 
     #[test]

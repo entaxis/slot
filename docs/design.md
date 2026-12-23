@@ -2451,7 +2451,16 @@ command, so the lock lives as long as the daemon or any of those processes. A lo
 handed on fails the start. After a kill of the daemon the command runs on and keeps the lock:
 the daemon that starts answers `running` and starts no second command for that id, and no other
 check in that tree. When the lock is free the order is `interrupted`; the same order runs the
-check again under the job number of its row.
+check again under the job number of its row. An order that has the turn of its tree waits there
+for two things. A check of another order that this daemon sees end, one that was handed to it or
+one whose result is being saved, is waited for without a limit. A held lock without such a check
+is waited for as long as git has on the copy, 10 min: the daemon that starts cannot tell a
+command or git of the daemon before from a process such a command left. The time counts from the
+first look that found the tree so, and a look that finds the tree free or a check in it takes the
+time away; the orders that wait for the tree one after another share it, and an order that comes
+after it, with that lock still held, does not wait. Then the order is `service-failed`, nothing
+but its row is saved, and the daemon's log names the order whose lock it is and the processes
+that have the lock file open.
 
 **A stop and a reload.** Between the end of a check's command and its saved answer the order has
 no job in the pool. The job leaves the table of the pool and the order gets the mark of its end
