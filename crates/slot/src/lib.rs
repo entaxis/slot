@@ -34,6 +34,7 @@ pub mod min_free_disk;
 pub mod mirror;
 pub mod named_node;
 pub mod never_sync;
+pub mod orders;
 pub mod paths;
 pub mod phases;
 pub mod placement;

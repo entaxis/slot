@@ -23,5 +23,7 @@ clap.workspace = true
 workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
+rustls.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

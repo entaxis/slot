@@ -50,6 +50,7 @@ description: Variables slot reads, variables it sets in a job, and variables it 
 | `XDG_RUNTIME_DIR` | directory of the default socket; without it `/run/user/<uid>` when that exists, else `slot-<uid>.sock` in the temporary directory |
 | `XDG_STATE_HOME` | the default state directory is `$XDG_STATE_HOME/slot`, otherwise `~/.local/state/slot` |
 | `SLOT_CLUSTER_FILE` | default for `slot serve --cluster-file`: the host configuration file whose `[remote.<name>]` tables are the nodes the daemon polls; `off` reads none |
+| `SLOT_ORDERS_FILE` | default for `slot serve --orders-file`: the settings file of the [order service](../agent-integration.md#a-program-orders-a-check), by default `orders.toml` beside the host configuration file; without the file, or with `off`, the daemon takes no order |
 | `SLOT_DEVICES` | default for `slot serve --devices`: the devices of this host and their units (`gpu`, `gpu=2`, `none`); without both the daemon counts one `gpu` per render node in `/dev/dri` |
 | `XDG_CONFIG_HOME` | the default host configuration file is `$XDG_CONFIG_HOME/slot/cluster.toml`, otherwise `~/.config/slot/cluster.toml` |
 

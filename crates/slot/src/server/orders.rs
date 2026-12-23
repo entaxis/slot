@@ -1,0 +1,682 @@
+//! The daemon's side of the order service ([`crate::orders`]): the
+//! listener, the answers, and the job of a check.
+//!
+//! An order for a check is admitted in one order of steps: a known id
+//! (the first answer again, `running`, or another content refused), the
+//! tree, the check, the commit the tree holds, the pool, then the row of
+//! the id is saved and the job is made. The job is one of the pool's, with
+//! a number kept for it in the row: an order that was interrupted runs its
+//! check again as the same job.
+//!
+//! The command of a check has the lock file of its id as its standard
+//! input, locked. A command that outlives its daemon keeps the lock: the
+//! daemon that starts reads `running` from it and starts no second one,
+//! for that id and in that tree.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio_rustls::TlsAcceptor;
+
+use super::{Config, Server, Stop, now_ms};
+use crate::orders::frame::{self, Check, Order, State};
+use crate::orders::rows::{self, Rows};
+use crate::orders::{Settings, settings, tls, tree};
+use crate::proto::{Frame, Request};
+
+/// The longest a TLS handshake may take.
+const HANDSHAKE: Duration = Duration::from_secs(10);
+
+/// The longest the service waits for the line of an order.
+const SILENCE: Duration = Duration::from_secs(600);
+
+/// The connections the service has at a time.
+const CONNECTIONS: usize = 16;
+
+/// How often a check that waits for its tree looks whether a command of
+/// an earlier daemon still runs in it.
+const TREE_POLL: Duration = Duration::from_secs(1);
+
+/// The file in the home of a tree with the changed files counted before
+/// the command of its check started.
+const AT_START: &str = "changed-at-start";
+
+/// The order service of a daemon.
+pub(super) struct Orders {
+    settings: Settings,
+    acceptor: TlsAcceptor,
+    /// `orders-1` in the state directory: the lock file of each id and
+    /// the home of each tree.
+    dir: PathBuf,
+    store: Mutex<Store>,
+    /// Counts up whenever what the question about some id reads changed.
+    changed: watch::Sender<u64>,
+    /// One order for a check is admitted at a time.
+    admission: tokio::sync::Mutex<()>,
+    /// One check runs in a tree at a time.
+    turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    connections: Arc<Semaphore>,
+}
+
+struct Store {
+    rows: Rows,
+    /// The orders this daemon carries out, by id.
+    live: HashMap<String, Live>,
+    /// The ids whose check an earlier daemon made and this one saw end,
+    /// while their result is saved.
+    closing: HashSet<String>,
+}
+
+/// An order this daemon carries out.
+struct Live {
+    job: i64,
+    /// The lock file of the id, locked.
+    lock: File,
+    /// The exit code of the job, once the pool ended it.
+    exit: Option<i32>,
+}
+
+/// What the question about an id reads.
+enum Status {
+    Unknown,
+    /// The first answer, without its line feed.
+    First(String),
+    Running(i64),
+    Interrupted(i64),
+}
+
+/// What became of an order for a check as it was admitted.
+enum Admitted {
+    /// The answer, without its line feed.
+    Answer(String),
+    /// The check is under way: the answer is its result.
+    Started,
+}
+
+/// A check to carry out.
+struct Work {
+    id: String,
+    check: Check,
+    job: i64,
+    repository: String,
+    named: settings::Check,
+    /// The home of the tree in the state directory.
+    home: PathBuf,
+    /// The objects of the tree's repository.
+    objects: PathBuf,
+}
+
+impl Orders {
+    /// The service the settings file of `cfg` names; `None` without one.
+    /// A file that does not load leaves the service off: the daemon says
+    /// why and goes on.
+    pub(super) fn load(cfg: &Config) -> Option<Arc<Self>> {
+        let path = cfg.orders_file.as_ref()?;
+        if !path.exists() {
+            if *path != settings::default_path() {
+                let path = path.display();
+                eprintln!("slot: orders: {path}: no such file; no order is taken");
+            }
+            return None;
+        }
+        match Self::open(path, &cfg.state_dir) {
+            Ok(orders) => Some(Arc::new(orders)),
+            Err(why) => {
+                let path = path.display();
+                eprintln!("slot: orders: {path}: {why}; no order is taken");
+                None
+            }
+        }
+    }
+
+    fn open(path: &Path, state_dir: &Path) -> Result<Self, String> {
+        let settings = Settings::load(path)?;
+        let config = tls::server_config(&settings)?;
+        let dir = state_dir.join("orders-1");
+        for sub in ["locks", "trees"] {
+            let sub = dir.join(sub);
+            std::fs::create_dir_all(&sub).map_err(|e| format!("{}: {e}", sub.display()))?;
+        }
+        let rows = Rows::open(state_dir)
+            .map_err(|e| format!("{}: {e}", state_dir.join(rows::FILE).display()))?;
+        Ok(Self {
+            settings,
+            acceptor: TlsAcceptor::from(config),
+            dir,
+            store: Mutex::new(Store {
+                rows,
+                live: HashMap::new(),
+                closing: HashSet::new(),
+            }),
+            changed: watch::Sender::new(0),
+            admission: tokio::sync::Mutex::new(()),
+            turns: Mutex::new(HashMap::new()),
+            connections: Arc::new(Semaphore::new(CONNECTIONS)),
+        })
+    }
+
+    /// The highest job number a row keeps.
+    pub(super) fn highest_job(&self) -> i64 {
+        self.store.lock().expect("orders lock").rows.highest_job()
+    }
+
+    /// The standard input of the command of job `job`: the lock file of
+    /// its order. `None` for a job that is no check of an order.
+    pub(super) fn input(&self, job: i64) -> Option<File> {
+        let g = self.store.lock().expect("orders lock");
+        let live = g.live.values().find(|l| l.job == job)?;
+        live.lock.try_clone().ok()
+    }
+
+    /// The pool ended job `job` with `exit`. For the check of an order
+    /// this daemon carries out, the code is kept for its result. A check
+    /// an earlier daemon made and handed over gets its result here.
+    pub(super) fn job_ended(self: &Arc<Self>, job: i64, exit: i32) {
+        let (id, check) = {
+            let mut g = self.store.lock().expect("orders lock");
+            if let Some(live) = g.live.values_mut().find(|l| l.job == job) {
+                live.exit = Some(exit);
+                return;
+            }
+            let open = g.rows.open_rows().find(|(_, _, kept)| *kept == job);
+            let Some((id, check)) = open.map(|(id, check, _)| (id.to_string(), check.clone()))
+            else {
+                return;
+            };
+            if !g.closing.insert(id.clone()) {
+                return;
+            }
+            (id, check)
+        };
+        let orders = Arc::clone(self);
+        let close = move || orders.close(&id, &check, job, exit);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(close)),
+            Err(_) => close(),
+        }
+    }
+
+    /// Saves the result of a check an earlier daemon made.
+    fn close(&self, id: &str, check: &Check, job: i64, exit: i32) {
+        let home = self.home(&check.tree);
+        let at_start = std::fs::read_to_string(home.join(AT_START));
+        let at_start = at_start.map_err(|e| format!("{AT_START}: {e}"));
+        let counted = at_start.and_then(|text| {
+            let at_start = text.trim().parse::<u64>();
+            let at_start = at_start.map_err(|e| format!("{AT_START}: {e}"))?;
+            Ok::<_, String>((at_start, tree::changed(&home)?))
+        });
+        let mut g = self.store.lock().expect("orders lock");
+        let saved = counted.and_then(|(changed_at_start, changed_at_end)| {
+            let ended = State::Ended {
+                job,
+                commit: check.commit.clone(),
+                changed_at_start,
+                changed_at_end,
+                exit,
+            };
+            let first = frame::answer(frame::CHECK, id, &ended);
+            let saved = g.rows.save_first(id, &first, now_ms());
+            saved.map_err(|e| format!("{}: {e}", rows::FILE))
+        });
+        g.closing.remove(id);
+        drop(g);
+        if let Err(why) = saved {
+            eprintln!("slot: orders: order {id}: {why}");
+        }
+        self.tell();
+    }
+
+    /// What the question about an id reads changed.
+    fn tell(&self) {
+        self.changed.send_modify(|n| *n += 1);
+    }
+
+    fn home(&self, tree: &str) -> PathBuf {
+        self.dir.join("trees").join(tree)
+    }
+
+    fn lock_path(&self, id: &str) -> PathBuf {
+        self.dir.join("locks").join(format!("{id}.lock"))
+    }
+
+    /// Whether a process holds the lock file of the id `id`: the command
+    /// of its check runs.
+    fn held(&self, id: &str) -> bool {
+        let Ok(file) = File::open(self.lock_path(id)) else {
+            return false;
+        };
+        match file.try_lock_shared() {
+            Ok(()) => {
+                // Given back explicitly: a child forked at this moment
+                // keeps a copy of the descriptor until it execs.
+                let _ = file.unlock();
+                false
+            }
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Error(_)) => false,
+        }
+    }
+
+    /// The lock file of the id `id`, locked by this daemon.
+    fn lock(&self, id: &str) -> std::io::Result<File> {
+        let path = self.lock_path(id);
+        let mut made = OpenOptions::new();
+        made.create(true).append(true).mode(0o600);
+        drop(made.open(&path)?);
+        // Opened for reading alone: it is the standard input of a command.
+        let file = File::open(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(TryLockError::WouldBlock) => {
+                Err(std::io::Error::other("the lock file of the id is held"))
+            }
+            Err(TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    fn status(&self, g: &Store, id: &str) -> Status {
+        let Some(row) = g.rows.get(id) else {
+            return Status::Unknown;
+        };
+        if let Some(first) = &row.first {
+            return Status::First(first.clone());
+        }
+        let job = row.job.unwrap_or_default();
+        if g.live.contains_key(id) || g.closing.contains(id) || self.held(id) {
+            Status::Running(job)
+        } else {
+            Status::Interrupted(job)
+        }
+    }
+
+    /// Whether a check of another order runs in the tree `tree` that this
+    /// daemon does not carry out: a command that outlived the daemon
+    /// before, or one whose result is being saved.
+    fn busy(&self, tree: &str, id: &str) -> bool {
+        let g = self.store.lock().expect("orders lock");
+        g.rows.open_rows().any(|(other, check, _)| {
+            other != id
+                && check.tree == tree
+                && !g.live.contains_key(other)
+                && (g.closing.contains(other) || self.held(other))
+        })
+    }
+
+    /// The turn of the tree `tree`: who holds it runs a check there.
+    fn turn(&self, tree: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut g = self.turns.lock().expect("turns lock");
+        Arc::clone(g.entry(tree.to_string()).or_default())
+    }
+
+    /// The answer to the line `line` of an order, without its line feed.
+    async fn answer(self: &Arc<Self>, server: &Arc<Server>, line: &[u8]) -> String {
+        match frame::parse(line) {
+            Err(r) => frame::refusal(r.order, r.id.as_deref(), r.refusal),
+            Ok(Order::Look { id }) => self.look(&id),
+            Ok(Order::Check { id, check }) => self.check(server, &id, &check).await,
+        }
+    }
+
+    /// What became of the id `id`. Saves nothing.
+    fn look(&self, id: &str) -> String {
+        let status = {
+            let g = self.store.lock().expect("orders lock");
+            self.status(&g, id)
+        };
+        let refuse = |refusal| frame::refusal(Some(frame::LOOK), Some(id), refusal);
+        let state = match status {
+            Status::Unknown => return refuse(frame::ID_UNKNOWN),
+            Status::First(first) => frame::first(&first),
+            Status::Running(job) => Some(State::Running { job }),
+            Status::Interrupted(job) => Some(State::Interrupted { job }),
+        };
+        match state {
+            Some(state) => frame::answer(frame::LOOK, id, &state),
+            // A first answer that names no state.
+            None => refuse(frame::SERVICE_FAILED),
+        }
+    }
+
+    /// The one answer to the order of a check: a refusal, the first
+    /// answer of a known id, `running`, or the result when the check
+    /// ended.
+    async fn check(self: &Arc<Self>, server: &Arc<Server>, id: &str, check: &Check) -> String {
+        // Made before the order is admitted, so no end is missed.
+        let mut changed = self.changed.subscribe();
+        let admitted = {
+            let _one = self.admission.lock().await;
+            self.admit(server, id, check).await
+        };
+        if let Admitted::Answer(answer) = admitted {
+            return answer;
+        }
+        let failed = || frame::refusal(Some(frame::CHECK), Some(id), frame::SERVICE_FAILED);
+        loop {
+            let status = {
+                let g = self.store.lock().expect("orders lock");
+                self.status(&g, id)
+            };
+            match status {
+                Status::First(first) => return first,
+                Status::Running(_) => {}
+                // Nothing works on the order any more, and it has no result.
+                Status::Unknown | Status::Interrupted(_) => return failed(),
+            }
+            if changed.changed().await.is_err() {
+                return failed();
+            }
+        }
+    }
+
+    /// Admits the order of a check, one at a time: every refusal comes
+    /// before the row of the id is saved, and the row before the job.
+    async fn admit(self: &Arc<Self>, server: &Arc<Server>, id: &str, check: &Check) -> Admitted {
+        let refuse =
+            |refusal: &str| Admitted::Answer(frame::refusal(Some(frame::CHECK), Some(id), refusal));
+        // A known id: its first answer again, `running`, or, for an order
+        // that was interrupted, the check again as the same job.
+        let kept = {
+            let g = self.store.lock().expect("orders lock");
+            match g.rows.get(id) {
+                Some(row) if row.check != *check => return refuse(frame::ID_HAS_OTHER_CONTENT),
+                Some(_) => match self.status(&g, id) {
+                    Status::First(first) => return Admitted::Answer(first),
+                    Status::Running(job) => {
+                        let running = State::Running { job };
+                        return Admitted::Answer(frame::answer(frame::CHECK, id, &running));
+                    }
+                    Status::Interrupted(job) => Some(job),
+                    Status::Unknown => None,
+                },
+                None => None,
+            }
+        };
+        // The tree, the check of its repository, the commit it holds.
+        let Some(found) = tree::find(&self.settings, &check.tree) else {
+            return refuse(frame::TREE_UNKNOWN);
+        };
+        let repository = self.settings.repositories.get(&found.repository);
+        let Some(named) = repository.and_then(|r| r.checks.get(&check.name)) else {
+            return refuse(frame::CHECK_UNKNOWN);
+        };
+        let dir = found.dir.clone();
+        let held = match tokio::task::spawn_blocking(move || tree::held(&dir)).await {
+            Ok(Ok(held)) => held,
+            Ok(Err(why)) => {
+                eprintln!("slot: orders: tree {}: {why}", check.tree);
+                return refuse(frame::TREE_UNKNOWN);
+            }
+            Err(_) => return refuse(frame::SERVICE_FAILED),
+        };
+        if held.commit != check.commit {
+            // A lasting refusal: it is saved as the first answer of the id.
+            let first = frame::refusal(Some(frame::CHECK), Some(id), frame::COMMIT_NOT_HELD);
+            let saved = {
+                let mut g = self.store.lock().expect("orders lock");
+                if kept.is_some() {
+                    g.rows.save_first(id, &first, now_ms())
+                } else {
+                    g.rows.save_refused(id, check, &first, now_ms())
+                }
+            };
+            if let Err(e) = saved {
+                eprintln!("slot: orders: {}: {e}", rows::FILE);
+                return refuse(frame::SERVICE_FAILED);
+            }
+            self.tell();
+            return Admitted::Answer(first);
+        }
+        // The pool: a daemon that stops takes no job, and a check that
+        // needs a device this host has not would never start.
+        if !crate::devices::missing(&named.needs, &server.cfg.devices).is_empty() {
+            return refuse(frame::POOL_CANNOT_TAKE);
+        }
+        let job = {
+            let mut g = server.inner.lock().expect("server lock");
+            if server.draining.load(Ordering::SeqCst) || g.handing_over {
+                return refuse(frame::POOL_CANNOT_TAKE);
+            }
+            kept.unwrap_or_else(|| g.give_id())
+        };
+        // The row of the id, saved before the job is made.
+        let lock = match self.lock(id) {
+            Ok(lock) => lock,
+            Err(e) => {
+                eprintln!("slot: orders: order {id}: {e}");
+                return refuse(frame::SERVICE_FAILED);
+            }
+        };
+        {
+            let mut g = self.store.lock().expect("orders lock");
+            if kept.is_none()
+                && let Err(e) = g.rows.save(id, check, job, now_ms())
+            {
+                eprintln!("slot: orders: {}: {e}", rows::FILE);
+                return refuse(frame::SERVICE_FAILED);
+            }
+            let live = Live {
+                job,
+                lock,
+                exit: None,
+            };
+            g.live.insert(id.to_string(), live);
+        }
+        let work = Work {
+            id: id.to_string(),
+            check: check.clone(),
+            job,
+            repository: found.repository,
+            named: named.clone(),
+            home: self.home(&check.tree),
+            objects: held.objects,
+        };
+        let (orders, server) = (Arc::clone(self), Arc::clone(server));
+        tokio::spawn(async move { orders.carry_out(&server, &work).await });
+        Admitted::Started
+    }
+
+    /// Carries out the check `w` and saves its result as the first answer
+    /// of its id. An order whose check could not be carried out keeps its
+    /// row without an answer: nothing works on it then, and the same order
+    /// may be sent again.
+    async fn carry_out(self: &Arc<Self>, server: &Arc<Server>, w: &Work) {
+        let result = self.run(server, w).await;
+        let saved = {
+            let mut g = self.store.lock().expect("orders lock");
+            let saved = result.and_then(|first| {
+                let saved = g.rows.save_first(&w.id, &first, now_ms());
+                saved.map_err(|e| format!("{}: {e}", rows::FILE))
+            });
+            g.live.remove(&w.id);
+            saved
+        };
+        if let Err(why) = saved
+            && !why.is_empty()
+        {
+            eprintln!("slot: orders: order {}: {why}", w.id);
+        }
+        self.tell();
+    }
+
+    /// Runs the check `w` as a job of the pool, in the copy of its commit,
+    /// and returns the line of its result. An empty error when a handover
+    /// took the job: the daemon that starts sees it end.
+    async fn run(self: &Arc<Self>, server: &Arc<Server>, w: &Work) -> Result<String, String> {
+        let turn = self.turn(&w.check.tree);
+        let _turn = turn.lock().await;
+        while self.busy(&w.check.tree, &w.id) {
+            tokio::time::sleep(TREE_POLL).await;
+        }
+        let (home, objects, commit) = (w.home.clone(), w.objects.clone(), w.check.commit.clone());
+        let renewed = tokio::task::spawn_blocking(move || {
+            let at_start = tree::renew(&home, &objects, &commit)?;
+            let kept = std::fs::write(home.join(AT_START), format!("{at_start}\n"));
+            kept.map_err(|e| format!("{AT_START}: {e}"))?;
+            Ok::<_, String>(at_start)
+        });
+        let changed_at_start = renewed.await.map_err(|e| e.to_string())??;
+        // The names the check takes over from the daemon's environment,
+        // and nothing else of it.
+        let taken = w.named.env.iter().filter_map(|name| {
+            let value = std::env::var(name).ok()?;
+            Some(format!("{name}={value}"))
+        });
+        let req = Request {
+            argv: w.named.argv.clone(),
+            cwd: tree::copy(&w.home).to_string_lossy().into_owned(),
+            env: taken.collect(),
+            repo: w.repository.clone(),
+            client: format!("order {}", w.id),
+            priority: Some(w.named.priority),
+            timeout_s: w.named.timeout_s,
+            needs: w.named.needs.clone(),
+            // The copy is on this host alone.
+            local_reason: "the check of an order".into(),
+            ..Request::default()
+        };
+        let (gone_tx, gone_rx) = watch::channel(false);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        // The user of the daemon may cancel the job.
+        let stop = Stop {
+            uid: Some(nix::unistd::getuid().as_raw()),
+            gone: Arc::new(gone_tx),
+            frames: tx.clone(),
+        };
+        let kept = Some((w.job, now_ms(), Vec::new()));
+        let job = server.run_job(req, tx, gone_rx, Some(stop), None, kept);
+        tokio::pin!(job);
+        // What the job prints is the pool's to keep; the last frame names
+        // the exit code of a job that was answered before it was queued.
+        let (mut told, mut open) = (None, true);
+        let done = loop {
+            tokio::select! {
+                done = &mut job => break done,
+                frame = rx.recv(), if open => match frame {
+                    Some(Frame::Exit { code }) => told = Some(code),
+                    Some(_) => {}
+                    None => open = false,
+                },
+            }
+        };
+        if done.is_none() {
+            return Err(String::new());
+        }
+        while let Ok(frame) = rx.try_recv() {
+            if let Frame::Exit { code } = frame {
+                told = Some(code);
+            }
+        }
+        let ended = {
+            let g = self.store.lock().expect("orders lock");
+            g.live.get(&w.id).and_then(|live| live.exit)
+        };
+        let exit = ended.or(told).unwrap_or(127);
+        let home = w.home.clone();
+        let counted = tokio::task::spawn_blocking(move || tree::changed(&home));
+        let changed_at_end = counted.await.map_err(|e| e.to_string())??;
+        let ended = State::Ended {
+            job: w.job,
+            commit: w.check.commit.clone(),
+            changed_at_start,
+            changed_at_end,
+            exit,
+        };
+        Ok(frame::answer(frame::CHECK, &w.id, &ended))
+    }
+
+    /// Serves one connection: a caller that shows the certificate the
+    /// settings ask for sends orders, one line each, and reads the answer
+    /// to each before the next is read.
+    async fn connection(self: &Arc<Self>, server: &Arc<Server>, tcp: TcpStream) {
+        let accepted = tokio::time::timeout(HANDSHAKE, self.acceptor.accept(tcp)).await;
+        let Ok(Ok(tls)) = accepted else {
+            return;
+        };
+        let mut stream = BufReader::new(tls);
+        loop {
+            let mut line = Vec::new();
+            let mut limited = (&mut stream).take(frame::MAX_LINE as u64);
+            let read = limited.read_until(b'\n', &mut line);
+            // The silence counts while the service waits for a line, not
+            // while a caller waits for the result of its check.
+            let Ok(Ok(_)) = tokio::time::timeout(SILENCE, read).await else {
+                return;
+            };
+            let whole = line.last() == Some(&b'\n');
+            if !whole && line.len() < frame::MAX_LINE {
+                // An unfinished last line is no order.
+                return;
+            }
+            let answer = if whole {
+                line.pop();
+                let answer = self.answer(server, &line);
+                tokio::pin!(answer);
+                let mut watching = true;
+                loop {
+                    tokio::select! {
+                        answer = &mut answer => break answer,
+                        read = stream.fill_buf(), if watching => match read {
+                            // The next order is there, or the caller sends
+                            // no more and reads on: either is read after
+                            // this answer.
+                            Ok(_) => watching = false,
+                            // The connection broke. The order goes on to
+                            // its end.
+                            Err(_) => return,
+                        },
+                    }
+                }
+            } else {
+                frame::refusal(None, None, frame::ORDER_NOT_READABLE)
+            };
+            let sent = stream.write_all(format!("{answer}\n").as_bytes()).await;
+            if sent.is_err() || stream.flush().await.is_err() {
+                return;
+            }
+            if !whole {
+                // Where the next line starts is not known.
+                let _ = stream.shutdown().await;
+                return;
+            }
+        }
+    }
+}
+
+/// Listens for orders on the address of the settings until the daemon
+/// ends, also while it stops: an order for a check is then refused by
+/// name.
+pub(super) async fn serve(server: Arc<Server>, orders: Arc<Orders>) {
+    let addr = orders.settings.listen;
+    let listener = match TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!("slot: orders: listen on {addr}: {e}; no order is taken");
+            return;
+        }
+    };
+    eprintln!("slot: orders: listening on {addr}");
+    loop {
+        let Ok((tcp, _)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        // A connection more than the service has at a time is closed.
+        let Ok(permit) = Arc::clone(&orders.connections).try_acquire_owned() else {
+            continue;
+        };
+        let (server, orders) = (Arc::clone(&server), Arc::clone(&orders));
+        tokio::spawn(async move {
+            let _permit = permit;
+            orders.connection(&server, tcp).await;
+        });
+    }
+}

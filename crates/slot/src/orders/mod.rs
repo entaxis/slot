@@ -1,0 +1,26 @@
+//! Orders from a program: a named check on one commit of a tree.
+//!
+//! A caller that can only open a TLS connection and send and receive
+//! octets orders a check by an id of its own, the name of a tree, the full
+//! commit and the name of the check, and reads the result with the job.
+//! What a check runs is a setting of the service: an order selects a tree
+//! and a check by name, and no text of it is an argument of any command.
+//!
+//! The listener is off unless a settings file names it ([`settings`]). It
+//! listens on a loopback address and asks every caller for a certificate
+//! ([`tls`]). An order and its answer are one line each ([`frame`]). The
+//! id of an order is its key: it is saved before the daemon acts
+//! ([`rows`]), a known id reads its first answer again, and the same id
+//! with other content is refused. The check runs as a job of the pool, in
+//! a copy of the commit ([`tree`]).
+//!
+//! The daemon's side, which queues the job and answers the lines, is in
+//! [`crate::server`].
+
+pub mod frame;
+pub mod rows;
+pub mod settings;
+pub mod tls;
+pub mod tree;
+
+pub use settings::Settings;

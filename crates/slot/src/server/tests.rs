@@ -99,6 +99,7 @@ fn config(root: &Path, tokens: usize) -> Config {
         tree_view: None,
         cache_counter: None,
         cluster_file: None,
+        orders_file: None,
         same_path_roots: Vec::new(),
         devices: crate::devices::Devices::new(),
     }
@@ -1280,6 +1281,7 @@ fn history_survives_restart() {
         tree_view: None,
         cache_counter: None,
         cluster_file: None,
+        orders_file: None,
         same_path_roots: Vec::new(),
         devices: crate::devices::Devices::new(),
     })

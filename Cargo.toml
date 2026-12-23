@@ -20,7 +20,9 @@ clap = { version = "4", features = ["derive", "env"] }
 futures-util = { version = "0.3", default-features = false }
 include_dir = "0.7"
 nix = { version = "0.30", features = ["fs", "signal", "process", "user", "hostname", "poll"] }
+rcgen = "0.14"
 rustix = { version = "1", features = ["fs", "process", "stdio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
@@ -31,6 +33,7 @@ toml = { version = "0.9", default-features = false, features = ["parse", "serde"
 toml_edit = { version = "0.24", default-features = false, features = ["parse", "display"] }
 time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal", "process"] }
+tokio-rustls = { version = "0.26", default-features = false }
 tokio-stream = { version = "0.1", features = ["sync"] }
 ts-rs = "11"
 

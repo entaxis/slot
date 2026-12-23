@@ -152,6 +152,99 @@ the directory, the command runs in the sandbox outside the pool, with one line o
 runs the gate as a user service; it reads `SLOT_GATE_DIRS=<dir>[:<dir>…]` from
 `~/.config/slot/gate.env`.
 
+## A program orders a check
+
+A program that can only open a TLS connection and send and receive octets can order a named check
+on one commit of a tree and read the result with the job. The service is off unless the settings
+file is there: `orders.toml` in slot's configuration directory (`$XDG_CONFIG_HOME/slot`, otherwise
+`~/.config/slot`); `slot serve --orders-file` or `SLOT_ORDERS_FILE` names another file, `off` none.
+
+```toml
+listen = "127.0.0.1:7412"
+certificate = "/etc/slot/orders/service.pem"
+key = "/etc/slot/orders/service.key"
+client_ca = "/etc/slot/orders/callers-ca.pem"
+client_name = "checks.callers.example"
+
+[repository.app]
+trees = "/srv/trees/app"
+
+[repository.app.check.clippy]
+argv = ["cargo", "clippy", "--workspace", "--locked", "--", "-D", "warnings"]
+env = ["PATH", "HOME"]
+timeout = "45m"
+priority = "low"
+```
+
+- `listen` is a loopback address; any other is refused. The service speaks TLS 1.3 alone, with the
+  certificate chain and key of `certificate` and `key`. A caller shows a certificate that an
+  authority of `client_ca` signed and that carries the DNS name `client_name`; without one the
+  handshake fails and the caller reads no line. The service has 16 connections at a time, gives a
+  handshake 10 s and waits 10 min for the line of an order.
+- The key file is refused unread when others than its owner and its group may read or write it,
+  and when it is no regular file.
+- A tree is a direct child of the folder `trees` of one repository, a real directory of the
+  daemon's user. An order names it by the name of that directory.
+- A check is a command (`argv`, started without a shell) and the names of the variables it takes
+  over from the daemon's environment (`env`). It gets no other variable of the daemon; slot adds
+  what it [sets in every job](reference/environment.md#set-in-every-job). `timeout`, `priority`
+  and `needs` are those of a job (`slot --timeout`, `--priority`, `--needs`).
+- A settings file that does not load leaves the service off. The daemon says why on its standard
+  error (`slot: orders: …; no order is taken`) and runs builds as before.
+
+An order is one JSON object on one line of at most 4096 octets, and so is its answer. The
+answer's fields come in one order and without a space.
+
+```text
+{"version":1,"order":"check","id":"c-7f3a","tree":"wt-1f2e3d4c5b6a","commit":"921c02b5673b6fad05031ec80548cdbb8ca9efbe","name":"clippy"}
+{"version":1,"service":"slot","ok":true,"order":"check","id":"c-7f3a","state":"ended","job":1412,"commit":"921c02b5673b6fad05031ec80548cdbb8ca9efbe","changed_at_start":0,"changed_at_end":0,"exit":0}
+```
+
+- `id` is the caller's own: 1 to 64 of `a-z`, `0-9` and `-`, not starting with `-`. `tree` and
+  `name` have the same form, and `commit` is the full commit, 40 or 64 of `0-9a-f`. A line with an
+  unknown, a missing or a repeated field is refused.
+- The check runs as a job of the pool: it queues, shows in `slot status` and the web view, and
+  ends in the job log like any other. Its one answer is the result, sent when the check ended:
+  the job, the commit, the changed files before and after the command, and the exit code (124
+  over the run-time limit, 130 cancelled, 127 program not found).
+- The check does not run in the tree. It runs in a copy of the commit under the daemon's state
+  directory, one per tree, kept between checks and brought back to the commit before each: what
+  the commit ignores (a build's output) stays, every other change is undone. The copy has no
+  `.git`. The changed files are counted there. One check runs in a tree at a time.
+- Finding the tree, reading its commit and making the copy start no program that the tree's own
+  git settings or files name: no hook, no filter, no file-system monitor.
+- The id is the key of an order and is saved before the daemon acts. The same order again reads
+  the first answer, octet for octet, or `running` with the job while the check runs. The same id
+  with another tree, commit or name is refused. An id is never free again.
+- The order `look` asks what became of an id and saves nothing:
+  `{"version":1,"order":"look","id":"c-7f3a"}` reads the state `running`, `ended`, `interrupted`
+  or `refused`.
+- A caller that goes away does not end its check: the order goes on, and the same order or `look`
+  reads how far it is. After the daemon went away, a command that still runs keeps its order
+  `running`; when nothing works on the order any more it reads `interrupted`, and the daemon
+  starts nothing by itself. The same order then runs the check again from its start, as the same
+  job.
+
+A refusal is `"ok":false` with the name of the refusal and nothing else. Only `commit-not-held` is
+saved as the first answer of its id; after every other one the same order may be sent again.
+
+| refusal | when |
+|---|---|
+| `order-not-readable` | the line is no order: no JSON object, a field unknown, missing, repeated or of another type, or too long |
+| `version-not-supported` | `version` is not 1 |
+| `order-unknown` | `order` is neither `check` nor `look` |
+| `id-not-allowed`, `tree-not-allowed`, `commit-not-allowed`, `name-not-allowed` | the field has not its form |
+| `id-has-other-content` | an earlier order had this id with another tree, commit or name |
+| `id-unknown` | `look` at an id no order had |
+| `tree-unknown` | no repository of the settings has that tree, or more than one has |
+| `check-unknown` | the tree's repository has no check of that name |
+| `commit-not-held` | the tree holds another commit |
+| `pool-cannot-take` | the daemon is stopping, or the check needs a device this host has not; a full pool queues the job instead |
+| `service-failed` | the daemon could not carry the order out |
+
+While it stops, the daemon keeps answering: an order for a check is refused with
+`pool-cannot-take`, and nothing runs outside the pool.
+
 ## Claude Code: refuse builds outside the pool
 
 The shim covers `cargo`, `go` and `ignite`. For everything else the

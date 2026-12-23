@@ -389,6 +389,12 @@ pub struct ServeArgs {
     /// and the web UI. `off` reads none.
     #[arg(long, env = "SLOT_CLUSTER_FILE", default_value_os_t = crate::hostconfig::default_path())]
     pub cluster_file: PathBuf,
+    /// The settings file of the order service: with it the daemon listens
+    /// on a loopback address for a program that orders a named check on a
+    /// commit of a tree, over TLS with a certificate of its own. Without
+    /// the file, or with `off`, the daemon takes no order.
+    #[arg(long, env = "SLOT_ORDERS_FILE", default_value_os_t = crate::orders::settings::default_path())]
+    pub orders_file: PathBuf,
     /// One more path a sandboxed job may write, for example a package
     /// manager's store; repeat for more.
     #[arg(long, value_name = "PATH", requires = "sandbox")]
@@ -1346,6 +1352,7 @@ impl ServeArgs {
                 .map(|p| crate::cache_count::live_path(&p)),
             cluster_file: (self.cluster_file.as_os_str() != "off")
                 .then(|| self.cluster_file.clone()),
+            orders_file: (self.orders_file.as_os_str() != "off").then(|| self.orders_file.clone()),
             same_path_roots: self.same_path_root.clone(),
             devices: match &self.devices {
                 Some(spec) => crate::devices::parse(spec).map_err(anyhow::Error::msg)?,

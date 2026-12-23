@@ -8,6 +8,7 @@ pub mod limits;
 pub mod machine;
 mod metrics;
 pub mod nodes;
+mod orders;
 pub mod priority;
 mod ring;
 pub mod spill;
@@ -204,6 +205,10 @@ pub struct Config {
     /// The host configuration file (`cluster.toml`) whose remote nodes the
     /// daemon polls; `None` polls none.
     pub cluster_file: Option<PathBuf>,
+    /// The settings file of the order service (`orders.toml`,
+    /// [`crate::orders`]); `None`, or a file that is not there, takes no
+    /// order.
+    pub orders_file: Option<PathBuf>,
     /// Directories under which a remote client may mirror its tree at its
     /// own absolute path (`--same-path-root`); empty refuses such jobs.
     pub same_path_roots: Vec<PathBuf>,
@@ -791,6 +796,9 @@ pub struct Server {
     /// Repositories with a warm-up queued or running in this process,
     /// from the word of the merge to the job's end.
     warming: Mutex<HashSet<String>>,
+    /// The order service ([`crate::orders`]); `None` without its settings
+    /// file.
+    orders: Option<Arc<orders::Orders>>,
 }
 
 /// Root of the cgroup v2 hierarchy.
@@ -972,6 +980,10 @@ impl Server {
             }
             h.state.done_output.clear();
         }
+        // The order service, when a settings file names it: the rows of its
+        // ids keep the job number of each check.
+        let orders = orders::Orders::load(&cfg);
+        next_id = next_id.max(orders.as_ref().map_or(0, |o| o.highest_job()));
         // Above every number a daemon gave before: the job log has only the
         // jobs that ended.
         let numbers_path = cfg.state_dir.join(LAST_JOB_ID);
@@ -1102,6 +1114,7 @@ impl Server {
             born_ms: now_ms(),
             draining: AtomicBool::new(false),
             warming: Mutex::new(HashSet::new()),
+            orders,
         });
         server.apply_saved_admission();
         Ok(server)
@@ -1216,6 +1229,9 @@ impl Server {
             self.resume(h);
         }
         tokio::spawn(Arc::clone(&self).sampler());
+        if let Some(orders) = &self.orders {
+            tokio::spawn(orders::serve(Arc::clone(&self), Arc::clone(orders)));
+        }
         if let Some(addr) = self.cfg.http {
             let s = Arc::clone(&self);
             tokio::spawn(async move {
@@ -3128,7 +3144,12 @@ impl Server {
         // first instruction, and nothing runs between fork and exec here.
         let nofile = job_file_limit(&req, &tx);
         let input = match data.as_deref().map(crate::gate::as_input) {
-            None => Stdio::null(),
+            // The command of an order's check holds the lock file of its
+            // order as its standard input.
+            None => {
+                let lock = self.orders.as_ref().and_then(|o| o.input(id));
+                lock.map_or_else(Stdio::null, Stdio::from)
+            }
             Some(Ok(f)) => Stdio::from(f),
             Some(Err(e)) => {
                 let msg = format!("slot: the job's variables: {e:#}");
@@ -3955,6 +3976,7 @@ impl Server {
         tx: &mpsc::UnboundedSender<Frame>,
         end: End,
     ) -> Result<(), HandedOver> {
+        let client_code = end.client_code;
         let (job, idle) = {
             let mut g = self.inner.lock().expect("server lock");
             if g.handing_over {
@@ -4067,6 +4089,11 @@ impl Server {
             });
             (job, g.active.is_empty())
         };
+        // After the job log has the job: the result of an order's check
+        // names a job that is there.
+        if let Some(orders) = &self.orders {
+            orders.job_ended(id, client_code);
+        }
         self.send(&Event::Job { job });
         if idle {
             let n = self.pool.reconcile();

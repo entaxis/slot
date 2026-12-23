@@ -11,13 +11,14 @@
 //! The daemon reads the settings of the service from the file
 //! `SLOT_ORDERS_FILE` names: the listener, its certificates, the name a
 //! caller's certificate carries, and for a repository the folder of its
-//! trees and the command of each named check.
+//! trees and the command of each named check with the variables it takes
+//! over from the daemon's environment.
 //!
-//! Not built yet: the two functions of `tls` return `not built`, so each
-//! test fails where it makes its certificates.
+//! The certificates of a test are made new for it, in its own directory.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -50,15 +51,28 @@ fn in_dir(root: &Path, script: &str) -> String {
 }
 
 /// The caller's side of TLS and the certificates of a test, made new for
-/// it. Not built yet: both functions return `not built`.
+/// it.
 mod tls {
     use std::io::{self, Read, Write};
-    use std::net::SocketAddr;
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+        KeyPair, KeyUsagePurpose, SanType,
+    };
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+
+    /// The name in the certificate of the caller the settings do not name.
+    pub const OTHER: &str = "other.test";
 
     /// The files of one test's certificates.
     pub struct Files {
-        /// The authority that signed both certificates.
+        /// The authority that signed every certificate.
         pub ca: PathBuf,
         /// The service's certificate, for `127.0.0.1`.
         pub certificate: PathBuf,
@@ -68,6 +82,10 @@ mod tls {
         pub caller_certificate: PathBuf,
         /// The caller's key.
         pub caller_key: PathBuf,
+        /// A certificate of the same authority with the name [`OTHER`].
+        pub other_certificate: PathBuf,
+        /// Its key.
+        pub other_key: PathBuf,
     }
 
     impl Files {
@@ -79,6 +97,8 @@ mod tls {
                 key: dir.join("service.key"),
                 caller_certificate: dir.join("caller.pem"),
                 caller_key: dir.join("caller.key"),
+                other_certificate: dir.join("other.pem"),
+                other_key: dir.join("other.key"),
             }
         }
     }
@@ -88,26 +108,113 @@ mod tls {
 
     impl<T: Read + Write> Stream for T {}
 
-    fn not_built(what: &str) -> io::Error {
-        io::Error::new(io::ErrorKind::Unsupported, format!("not built: {what}"))
+    fn failed(e: impl std::fmt::Display) -> io::Error {
+        io::Error::other(e.to_string())
     }
 
-    /// Makes an authority, the service's certificate and the caller's with
-    /// the DNS name `caller`, and writes them with their keys to `files`.
+    /// Writes the key `pem` to `path`, for its owner alone.
+    fn write_key(path: &Path, pem: &str) -> io::Result<()> {
+        std::fs::write(path, pem)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    }
+
+    /// Makes a certificate that `issuer` signs for `purpose`, with the name
+    /// `name`, and writes it and its key to the two files.
+    fn certificate(
+        issuer: &Issuer<'_, KeyPair>,
+        name: SanType,
+        purpose: ExtendedKeyUsagePurpose,
+        files: (&Path, &Path),
+    ) -> io::Result<()> {
+        let key = KeyPair::generate().map_err(failed)?;
+        let mut params = CertificateParams::new(Vec::<String>::new()).map_err(failed)?;
+        params.subject_alt_names = vec![name];
+        params.extended_key_usages = vec![purpose];
+        let certificate = params.signed_by(&key, issuer).map_err(failed)?;
+        std::fs::write(files.0, certificate.pem())?;
+        write_key(files.1, &key.serialize_pem())
+    }
+
+    /// Makes an authority, the service's certificate for `127.0.0.1`, the
+    /// caller's with the DNS name `caller` and one with the name [`OTHER`],
+    /// and writes them with their keys to `files`.
     pub fn generate(files: &Files, caller: &str) -> io::Result<()> {
-        let ca = files.ca.display();
-        let what = format!("no certificate of {caller} is written beside {ca}");
-        Err(not_built(&what))
+        if let Some(dir) = files.ca.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let key = KeyPair::generate().map_err(failed)?;
+        let mut authority = CertificateParams::new(Vec::<String>::new()).map_err(failed)?;
+        authority.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        authority.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        authority
+            .distinguished_name
+            .push(DnType::CommonName, "the authority of a test");
+        let signed = authority.self_signed(&key).map_err(failed)?;
+        std::fs::write(&files.ca, signed.pem())?;
+        let issuer = Issuer::new(authority, key);
+        let dns = |name: &str| name.to_string().try_into().map(SanType::DnsName);
+        certificate(
+            &issuer,
+            SanType::IpAddress(Ipv4Addr::LOCALHOST.into()),
+            ExtendedKeyUsagePurpose::ServerAuth,
+            (&files.certificate, &files.key),
+        )?;
+        certificate(
+            &issuer,
+            dns(caller).map_err(failed)?,
+            ExtendedKeyUsagePurpose::ClientAuth,
+            (&files.caller_certificate, &files.caller_key),
+        )?;
+        certificate(
+            &issuer,
+            dns(OTHER).map_err(failed)?,
+            ExtendedKeyUsagePurpose::ClientAuth,
+            (&files.other_certificate, &files.other_key),
+        )
     }
 
-    /// Opens a connection to `addr` as the caller: TLS 1.3 with the
-    /// caller's certificate, the service's checked against the authority.
-    /// A read that gets nothing for 30 s is an error.
+    /// Opens a connection to `addr` as a caller with the certificate and
+    /// the key of the two files, or with none: TLS 1.3, the service's
+    /// certificate checked against the authority. A read that gets nothing
+    /// for 30 s is an error.
+    pub fn connect_as(
+        addr: SocketAddr,
+        files: &Files,
+        own: Option<(&Path, &Path)>,
+    ) -> io::Result<Box<dyn Stream>> {
+        let provider = slot::orders::tls::provider();
+        let mut roots = rustls::RootCertStore::empty();
+        for authority in CertificateDer::pem_file_iter(&files.ca).map_err(failed)? {
+            roots.add(authority.map_err(failed)?).map_err(failed)?;
+        }
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(failed)?
+            .with_root_certificates(roots);
+        let config = match own {
+            Some((certificate, key)) => {
+                let chain = CertificateDer::pem_file_iter(certificate).map_err(failed)?;
+                let chain = chain.collect::<Result<Vec<_>, _>>().map_err(failed)?;
+                let key = PrivateKeyDer::from_pem_file(key).map_err(failed)?;
+                config.with_client_auth_cert(chain, key).map_err(failed)?
+            }
+            None => config.with_no_client_auth(),
+        };
+        let name = ServerName::IpAddress(addr.ip().into());
+        let connection = rustls::ClientConnection::new(Arc::new(config), name);
+        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
+        tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
+        let stream = rustls::StreamOwned::new(connection.map_err(failed)?, tcp);
+        Ok(Box::new(stream))
+    }
+
+    /// Opens a connection to `addr` as the caller the settings name.
     pub fn connect(addr: SocketAddr, files: &Files) -> io::Result<Box<dyn Stream>> {
-        let certificate = files.caller_certificate.display();
-        let key = files.caller_key.display();
-        let what = format!("no TLS connection to {addr} with {certificate} and {key}");
-        Err(not_built(&what))
+        let own = (&*files.caller_certificate, &*files.caller_key);
+        connect_as(addr, files, Some(own))
     }
 }
 
@@ -284,9 +391,16 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// A variable of the daemon's environment that every check takes over.
+const TAKEN: &str = "SLOT_TEST_TAKEN";
+
+/// A variable of the daemon's environment that no check takes over.
+const NOT_TAKEN: &str = "SLOT_TEST_NOT_TAKEN";
+
 /// The settings of the service: its listener, its certificates and the
 /// name of the caller, and the repository `demo` with the folder of its
-/// trees and its checks, each a name and a shell command.
+/// trees and its checks, each a name and a shell command. A check takes
+/// over `PATH` and [`TAKEN`] from the daemon's environment.
 fn settings(root: &Path, addr: SocketAddr, files: &tls::Files, checks: &[(&str, &str)]) -> String {
     let service = format!(
         "listen = \"{addr}\"\ncertificate = \"{}\"\nkey = \"{}\"\nclient_ca = \"{}\"\n\
@@ -300,7 +414,10 @@ fn settings(root: &Path, addr: SocketAddr, files: &tls::Files, checks: &[(&str, 
         .iter()
         .map(|(name, script)| {
             let command = in_dir(root, script);
-            format!("\n[repository.demo.check.{name}]\nargv = [\"sh\", \"-c\", {command:?}]\n")
+            format!(
+                "\n[repository.demo.check.{name}]\nargv = [\"sh\", \"-c\", {command:?}]\n\
+                 env = [\"PATH\", \"{TAKEN}\"]\n"
+            )
         })
         .collect();
     service + &checks.concat()
@@ -317,6 +434,8 @@ fn serve(root: &Path) -> Child {
     Command::new(SLOT)
         .env("SLOT_CLUSTER_FILE", "off")
         .env("SLOT_ORDERS_FILE", root.join("orders.toml"))
+        .env(TAKEN, "taken")
+        .env(NOT_TAKEN, "not taken")
         .args(["serve", "--http", "off", "--cpu-quota", "false"])
         .args(["--tokens", "2"])
         .args(["--cpu-weight", "0", "--evict-below", "0"])
@@ -348,8 +467,17 @@ struct Service {
 
 impl Service {
     /// Starts a daemon whose settings name `checks`, each a name and a
-    /// shell command, for the repository of `t1`.
+    /// shell command, for the repository of `t1`, and waits for its
+    /// listener.
     fn start(checks: &[(&str, &str)]) -> Self {
+        let s = Self::start_after(checks, |_| {});
+        s.ready();
+        s
+    }
+
+    /// Starts such a daemon after `arrange` changed the files of the
+    /// certificates, and waits for its socket alone.
+    fn start_after(checks: &[(&str, &str)], arrange: impl FnOnce(&tls::Files)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (parent, commit) = tree(&root);
@@ -360,6 +488,7 @@ impl Service {
         drop(bind);
         let text = settings(&root, addr, &files, checks);
         std::fs::write(root.join("orders.toml"), text).unwrap();
+        arrange(&files);
         let daemon = serve(&root);
         let s = Self {
             daemon,
@@ -369,8 +498,37 @@ impl Service {
             commit,
             parent,
         };
-        s.ready();
+        s.until("the daemon's socket", || s.socket().exists());
         s
+    }
+
+    /// Waits until `child` ended by itself, at most [`WAIT`].
+    fn exit_of(&self, what: &str, child: &mut Child) -> std::process::ExitStatus {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what} within {WAIT:?}:\n{}",
+                self.log()
+            );
+            // The poll interval of a bounded wait.
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The daemon said `why` its settings do not load: it takes no order,
+    /// and its pool takes jobs.
+    fn assert_no_order_is_taken(&self, why: &str) {
+        self.until("the daemon to say why", || self.log().contains(why));
+        assert!(self.log().contains("no order is taken"), "{}", self.log());
+        let listener = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
+        assert!(listener.is_err(), "a listener:\n{}", self.log());
+        let mut job = self.job(r#"echo run >> "$d/job""#);
+        assert!(self.exit_of("a job of the pool", &mut job).success());
+        assert_eq!(self.lines("job"), 1);
     }
 
     fn root(&self) -> PathBuf {
@@ -701,4 +859,126 @@ fn a_pool_that_cannot_take_the_job_refuses_by_name_and_nothing_runs() {
     s.await_end();
     assert_eq!(s.lines("runs"), 0, "a command ran");
     assert_eq!(s.job_log().len(), 1, "{:?}", s.job_log());
+}
+
+#[test]
+fn a_caller_without_the_certificate_the_settings_name_reads_no_line() {
+    let s = Service::start(&[("noted", NOTED)]);
+    let ask = check("o-1", "t1", &s.commit, "noted");
+    // A certificate of the same authority with another name, and none.
+    let other = (&*s.tls.other_certificate, &*s.tls.other_key);
+    for own in [Some(other), None] {
+        // The caller's side can look open until its first read: the order
+        // is sent, and what comes back is the end of the connection.
+        let read = tls::connect_as(s.addr, &s.tls, own).and_then(|mut stream| {
+            stream.write_all(ask.as_bytes())?;
+            stream.flush()?;
+            let mut read = Vec::new();
+            stream.read_to_end(&mut read)?;
+            Ok(read)
+        });
+        if let Ok(read) = read {
+            assert!(read.is_empty(), "{:?}", String::from_utf8_lossy(&read));
+        }
+    }
+    // The order was not read: its id is unknown, and nothing ran.
+    let unknown = refused("look", "o-1", "id-unknown");
+    assert_eq!(parsed(&s.ask(&look("o-1"))), unknown, "{}", s.log());
+    s.assert_nothing_ran();
+}
+
+#[test]
+fn a_key_file_that_others_may_read_leaves_the_listener_off() {
+    let s = Service::start_after(&[("noted", NOTED)], |files| {
+        let mode = std::fs::Permissions::from_mode(0o644);
+        std::fs::set_permissions(&files.key, mode).unwrap();
+    });
+    s.assert_no_order_is_taken("others may read or write it");
+}
+
+#[test]
+fn a_key_that_is_no_regular_file_leaves_the_listener_off() {
+    // A pipe nobody writes to: reading it would not end.
+    let s = Service::start_after(&[("noted", NOTED)], |files| {
+        std::fs::remove_file(&files.key).unwrap();
+        let made = Command::new("mkfifo").arg(&files.key).status();
+        assert!(made.unwrap().success(), "mkfifo");
+    });
+    s.assert_no_order_is_taken("it is no regular file");
+}
+
+#[test]
+fn a_check_has_the_variables_it_takes_over_and_no_other_of_the_daemon() {
+    let s = Service::start(&[("env", r#"env > "$d/env""#)]);
+    let answer = s.ask(&check("o-1", "t1", &s.commit, "env"));
+    let want = ended("check", "o-1", job_of(&answer), &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    let env = std::fs::read_to_string(s.root().join("env")).unwrap();
+    let has = |name: &str| env.lines().any(|l| l.starts_with(&format!("{name}=")));
+    // The two names of its settings, with the daemon's values.
+    assert!(env.lines().any(|l| l == format!("{TAKEN}=taken")), "{env}");
+    assert!(has("PATH"), "{env}");
+    // The daemon has these three, and the check has none of them.
+    for name in [NOT_TAKEN, "SLOT_ORDERS_FILE", "SLOT_CLUSTER_FILE"] {
+        assert!(!has(name), "{name} in:\n{env}");
+    }
+}
+
+#[test]
+fn a_tree_whose_settings_and_files_name_programs_starts_none_of_them() {
+    let s = Service::start(&[("seen", r#"cat a.txt > "$d/seen""#)]);
+    let root = s.root();
+    let (repo, t1) = (root.join("repo"), root.join("trees").join("t1"));
+    // A file of the commit names a filter for the files of the tree.
+    std::fs::write(repo.join(".gitattributes"), "*.txt filter=trap\n").unwrap();
+    git(&repo, &["add", ".gitattributes"]);
+    git(&repo, &["commit", "-q", "-m", "three"]);
+    git(&t1, &["checkout", "-q", "--detach", "main"]);
+    let commit = git(&t1, &["rev-parse", "HEAD"]);
+    // The settings of the tree's repository name a program for that
+    // filter, one that watches the files, and a folder of hooks. Each is
+    // the same program: it notes how it was started in the file `trapped`.
+    let trapped = root.join("trapped");
+    let trap = root.join("trap");
+    let noted = format!("echo \"$0 $*\" >> \"{}\"", trapped.display());
+    std::fs::write(&trap, format!("#!/bin/sh\n{noted}\nexec cat\n")).unwrap();
+    std::fs::set_permissions(&trap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let hooks = root.join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    for hook in [
+        "post-checkout",
+        "post-index-change",
+        "reference-transaction",
+    ] {
+        std::fs::copy(&trap, hooks.join(hook)).unwrap();
+    }
+    let trap = trap.to_str().unwrap();
+    git(&repo, &["config", "core.fsmonitor", trap]);
+    git(
+        &repo,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+    git(&repo, &["config", "filter.trap.clean", trap]);
+    git(&repo, &["config", "filter.trap.smudge", trap]);
+    git(&repo, &["config", "filter.trap.required", "true"]);
+    // git with the tree's own settings starts them: a look at the tree's
+    // files is enough.
+    std::fs::write(t1.join("a.txt"), "2\n").unwrap();
+    let looked = Command::new("git")
+        .arg("-C")
+        .arg(&t1)
+        .arg("status")
+        .output();
+    assert!(looked.unwrap().status.success());
+    assert!(s.lines("trapped") > 0, "git started no program of the tree");
+    std::fs::remove_file(&trapped).unwrap();
+    // The order: the daemon finds the tree, reads its commit and makes the
+    // copy in which the check runs.
+    let answer = s.ask(&check("o-1", "t1", &commit, "seen"));
+    let want = ended("check", "o-1", job_of(&answer), &commit, 0, 0, 0);
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    let started = std::fs::read_to_string(&trapped).unwrap_or_default();
+    assert_eq!(started, "", "a program of the tree was started");
+    // The check read the file of the commit.
+    assert_eq!(std::fs::read_to_string(root.join("seen")).unwrap(), "2\n");
 }

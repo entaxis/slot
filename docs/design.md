@@ -2387,3 +2387,60 @@ source path in the output: that is `--sandbox-fixed-paths` with the wrapper kept
   the server's (`compile_server_cpu_s`, § 24): *unverified*.
 - The path: its parent must exist on every node (`/mnt` here, owned by root, not writable for
   the build user).
+
+## 29. Orders from a program (built 2026-12-23, off by default)
+
+A program that can only open a TLS connection and send and receive octets orders a named check on
+one commit of a tree and reads the result with the job. What the user sees is in the agent
+integration page ("A program orders a check"); this section says how it is built.
+
+**Where.** `crates/slot/src/orders/` holds what needs no daemon: the settings file (`settings`),
+the lines (`frame`), the rows of the ids (`rows`), the tree and the copy of its commit (`tree`)
+and the listener's side of TLS (`tls`). `crates/slot/src/server/orders.rs` is the daemon's side:
+the listener, the answers and the job. TLS is `rustls` with the `ring` provider through
+`tokio-rustls`; the tests make their certificates with `rcgen`.
+
+**What an order can name.** An id, a tree, a commit and a check, each in a closed form (`a-z0-9-`
+for three of them, hex digits for the commit). The tree selects a directory under a folder of the
+settings and the check a table of the settings; the commit is only compared with what git says
+the tree holds. No text of an order is an argument of a command, and the answers carry no free
+text: every string in one is a name of `frame` or a value the order had.
+
+**The steps of a check**, in this order: the line and its fields, the version, the order, the
+form of each field; a known id (the first answer again, `running`, or `id-has-other-content`);
+`tree-unknown`; `check-unknown`; `commit-not-held`, which is saved; `pool-cannot-take`; then the
+row of the id is saved and the job is made. One order for a check is admitted at a time.
+
+**The rows.** `<state-dir>/orders-1.jsonl`, one write and one `fdatasync` per line, never
+trimmed. A row is saved with the job number kept for its check before the job is made; a second
+line has the octets of the first answer. A daemon that starts reads every line and gives job
+numbers above every number in the rows, in `last-job-id` and in the job log. A row without an
+answer is `running` while a process holds the lock file of its id and `interrupted` otherwise.
+
+**The lock file.** `<state-dir>/orders-1/locks/<id>.lock`, locked by the daemon (`flock`) and
+given to the check's command as its standard input, so the lock lives as long as the daemon or
+any process of the command. After a kill of the daemon the command runs on and keeps the lock:
+the daemon that starts answers `running` and starts no second command for that id, and no other
+check in that tree. When the lock is free the order is `interrupted`; the same order runs the
+check again under the job number of its row. After a handover (§ 15.2) the next process sees the
+job end and saves the result.
+
+**The copy.** The check runs in `<state-dir>/orders-1/trees/<tree>/copy`, not in the tree. In the
+tree the daemon runs `git rev-parse --verify HEAD^{commit}` and `git rev-parse
+--path-format=absolute --git-path objects`, with constant arguments, a cleared environment, the
+user's and the system's git settings switched off and no repository looked for above the tree.
+Beside the copy is a git directory of slot's own, written anew for each check: `HEAD` is the
+commit, `objects/info/alternates` borrows the objects of the tree's repository, and `config` has
+slot's lines and none of the tree's. `read-tree --reset -u HEAD` and `clean -f -f -d` through that
+directory bring the copy to the commit and keep what the commit ignores; `status --porcelain -z`
+counts the changed files before and after the command. So no step starts a program that the
+tree's settings or files name. The index of slot's git directory stays between checks, which
+keeps the modification times of unchanged files and with them a build's incremental output.
+
+**The job.** A request of the daemon's own with the check's `argv`, the copy as its directory,
+the variables the check's `env` names and no other of the daemon's, and a reason that keeps it on
+this host. The daemon's user may cancel it. The listener stays up while the daemon drains and
+refuses checks by name.
+
+**Not built.** An order that cancels a check; a bound on the number of rows; more than one
+listener.
