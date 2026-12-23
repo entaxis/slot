@@ -3134,6 +3134,16 @@ impl Server {
         // for a synced workspace, a same-path job's own, the view's.
         env = crate::install_git::without_target(&req.argv, env);
         if let Some(mem) = &self.cfg.memory_max {
+            // The check of an order has the variables its settings name and
+            // no other of the daemon. `systemd-run --user` finds the user
+            // bus by two more: it gets the daemon's, and the command behind
+            // it starts without them.
+            let of_order = self.orders.as_ref().is_some_and(|o| o.runs(id));
+            let lent = if of_order {
+                lend_bus(&mut env)
+            } else {
+                Vec::new()
+            };
             let mut wrap: Vec<String> = [
                 "systemd-run",
                 "--user",
@@ -3153,6 +3163,10 @@ impl Server {
                 wrap.push(format!("CPUWeight={w}"));
             }
             wrap.push("--".into());
+            if !lent.is_empty() {
+                let unset = format!("unset {}; exec \"$@\"", lent.join(" "));
+                wrap.extend(["/bin/sh".into(), "-c".into(), unset, "sh".into()]);
+            }
             wrap.extend(argv);
             argv = wrap;
         }
@@ -6819,6 +6833,24 @@ fn record_ran(ran_in: &mut HashMap<PathBuf, i64>, job: &Job) {
     let when = job.ended_ms.max(job.started_ms).max(job.enqueued_ms);
     let e = ran_in.entry(PathBuf::from(&job.cwd)).or_insert(when);
     *e = (*e).max(when);
+}
+
+/// The variables `systemd-run --user` finds the user bus by.
+const BUS_ENV: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
+
+/// Adds to `env` each variable of [`BUS_ENV`] it does not name and the
+/// daemon has, and returns the names it added.
+fn lend_bus(env: &mut Vec<String>) -> Vec<&'static str> {
+    let mut lent = Vec::new();
+    for name in BUS_ENV {
+        if toolchain::get(env, name).is_none()
+            && let Ok(value) = std::env::var(name)
+        {
+            env.push(format!("{name}={value}"));
+            lent.push(name);
+        }
+    }
+    lent
 }
 
 fn look_path(name: &str, env: &[String]) -> Result<PathBuf> {

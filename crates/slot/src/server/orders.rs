@@ -212,6 +212,12 @@ impl Orders {
         g.live.len() + g.closing.len()
     }
 
+    /// Whether job `job` is the check of an order this daemon carries out.
+    pub(super) fn runs(&self, job: i64) -> bool {
+        let g = self.store.lock().expect("orders lock");
+        g.live.values().any(|live| live.job == job)
+    }
+
     /// The standard input of the command of job `job`: the lock file of
     /// its order, or why it cannot be handed on. `None` for a job that is
     /// no check of an order.

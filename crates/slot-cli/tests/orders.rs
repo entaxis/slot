@@ -1637,3 +1637,58 @@ fn an_id_whose_check_was_handed_over_is_held_until_its_answer_is_saved() {
     assert_eq!(s.lines("runs"), 1);
     std::fs::write(s.root().join("gone"), "").unwrap();
 }
+
+/// A program named `systemd-run` for the daemon of a test: it notes its
+/// environment in the file `launcher-env` and becomes the command behind
+/// its `--`.
+const LAUNCHER: &str = r#"#!/bin/sh
+env > 'ROOT/launcher-env'
+while [ "$1" != "--" ]; do shift; done
+shift
+exec "$@"
+"#;
+
+/// The command of a check that notes its environment in the file
+/// `command-env`.
+const ENVIRONMENT: &str = r#"env > "$d/command-env""#;
+
+#[test]
+fn the_launcher_of_a_memory_limit_has_the_bus_of_the_daemon_and_the_command_has_not() {
+    let bus = [
+        ("XDG_RUNTIME_DIR", "/run/user/of-a-test"),
+        (
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/run/user/of-a-test/bus",
+        ),
+    ];
+    let mut limit = Options::default().arg("--memory-max").arg("1G");
+    for (name, value) in bus {
+        limit = limit.env(name, value);
+    }
+    let s = Service::start_with(&[("env", ENVIRONMENT)], limit, |root, _| {
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = LAUNCHER.replace("ROOT", root.to_str().unwrap());
+        std::fs::write(bin.join("systemd-run"), script).unwrap();
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(bin.join("systemd-run"), mode).unwrap();
+    });
+    s.ready();
+    let answer = s.ask(&check("o-1", "t1", &s.commit, "env"));
+    let want = ended("check", "o-1", 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    let launcher = std::fs::read_to_string(s.root().join("launcher-env")).unwrap();
+    let command = std::fs::read_to_string(s.root().join("command-env")).unwrap();
+    // The launcher finds the user bus of the daemon.
+    for (name, value) in bus {
+        let line = format!("{name}={value}");
+        assert!(launcher.lines().any(|l| l == line), "{line}:\n{launcher}");
+    }
+    // The command has the variables its check names, and not the bus.
+    let taken = format!("{TAKEN}=taken");
+    assert!(command.lines().any(|l| l == taken), "{command}");
+    for name in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", NOT_TAKEN] {
+        let start = format!("{name}=");
+        assert!(!command.lines().any(|l| l.starts_with(&start)), "{command}");
+    }
+}

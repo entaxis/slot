@@ -192,9 +192,15 @@ priority = "low"
 - A tree is a direct child of the folder `trees` of one repository, a real directory of the
   daemon's user. An order names it by the name of that directory.
 - A check is a command (`argv`, started without a shell) and the names of the variables it takes
-  over from the daemon's environment (`env`). It gets no other variable of the daemon; slot adds
-  what it [sets in every job](reference/environment.md#set-in-every-job). `timeout`, `priority`
-  and `needs` are those of a job (`slot --timeout`, `--priority`, `--needs`).
+  over from the daemon's environment (`env`). It gets no other variable of the daemon. slot adds
+  what it [sets in every job](reference/environment.md#set-in-every-job) of this machine:
+  `SLOT_JOB`, `MAKEFLAGS` and `CARGO_MAKEFLAGS` with the pool's jobserver, `RUST_TEST_THREADS`,
+  `NEXTEST_TEST_THREADS` and `GOMAXPROCS`, for a go command `GOFLAGS`, and under `slot serve
+  --sandbox` `SLOT_SANDBOX` and `TMPDIR`. `timeout`, `priority` and `needs` are those of a job
+  (`slot --timeout`, `--priority`, `--needs`).
+- With `slot serve --memory-max`, `systemd-run --user` starts the command of a check in its
+  scope. It gets the daemon's `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` to find the user
+  bus; the command starts without them unless `env` names them.
 - A settings file that does not load leaves the service off, and so does a `PATH` of the daemon
   with an entry that is no absolute path: git and the command of a check are found by it. The
   daemon says why on its standard error (`slot: orders: …; no order is taken`) and runs builds as

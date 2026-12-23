@@ -2466,7 +2466,11 @@ none is asked of git there.
 
 **The job.** A request of the daemon's own with the check's `argv`, the copy as its directory,
 the variables the check's `env` names and no other of the daemon's, and a reason that keeps it on
-this host. The daemon's user may cancel it. A request the daemon answers without a job of the
+this host. The daemon's user may cancel it. Under `--memory-max` the launcher `systemd-run
+--user` gets the daemon's `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` beside those variables,
+and starts the command through `/bin/sh -c 'unset …; exec "$@"'`, so the command has the listed
+names alone; the check's `argv` is the positional parameters of that shell, not its text. A
+request the daemon answers without a job of the
 pool, as for a program that is not found, has no result: the order is `service-failed`, its row
 stays without an answer, and the reason is in the daemon's log. The listener stays up while the
 daemon drains and refuses checks by name.
