@@ -39,6 +39,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
+use std::io::{Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
@@ -48,6 +49,7 @@ use std::time::Duration;
 
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
+use rustix::fs::{Mode, OFlags};
 
 use super::Settings;
 use super::frame::is_commit;
@@ -490,6 +492,56 @@ pub fn changed(home: &Path, lock: &File, limits: Limits) -> Result<u64, String> 
     Ok(listed.iter().fold(0, |n, b| n + u64::from(*b == 0)))
 }
 
+/// The file in the home of a tree that keeps the changed files at the
+/// start of its check, for the daemon that sees a check end which another
+/// one started.
+const AT_START: &str = "changed-at-start";
+
+/// The name under which that count is written before it has its own.
+const AT_START_NEW: &str = "changed-at-start.new";
+
+/// Keeps `count`, the changed files at the start of a check, in the home
+/// `home`. The count is written to a file made new under a second name,
+/// one that was not there and is no link, and that file then takes the
+/// name of the count. What had the name before, a link too, is replaced
+/// and not written, and no reader finds a part of a count. The home and
+/// the copy are looked at first (`places`).
+pub fn keep_at_start(home: &Path, count: u64) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("{AT_START} in `{}`: {e}", home.display());
+    places(home)?;
+    let (new, kept) = (home.join(AT_START_NEW), home.join(AT_START));
+    // Whatever has the second name goes: the file is made with `O_EXCL`.
+    remove(&new).map_err(failed)?;
+    let made_new = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
+    let flags = made_new | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let made = rustix::fs::open(&new, flags, Mode::RUSR | Mode::WUSR);
+    let mut file = File::from(made.map_err(|e| failed(e.into()))?);
+    let line = format!("{count}\n");
+    file.write_all(line.as_bytes()).map_err(failed)?;
+    file.sync_all().map_err(failed)?;
+    std::fs::rename(&new, &kept).map_err(failed)
+}
+
+/// The changed files at the start of a check that [`keep_at_start`] kept
+/// in the home `home`. The file is opened by its name with `O_NOFOLLOW`:
+/// a link in its place is not followed, and the count is not read. A name
+/// that is no file is not waited for. The home and the copy are looked at
+/// first (`places`).
+pub fn at_start(home: &Path) -> Result<u64, String> {
+    let failed = |e: std::io::Error| format!("{AT_START} in `{}`: {e}", home.display());
+    places(home)?;
+    let kept = home.join(AT_START);
+    let read = OFlags::RDONLY | OFlags::NONBLOCK;
+    let flags = read | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let found = rustix::fs::open(&kept, flags, Mode::empty());
+    let file = File::from(found.map_err(|e| failed(e.into()))?);
+    // A count is at most twenty digits and a line feed.
+    let mut text = String::new();
+    file.take(32).read_to_string(&mut text).map_err(failed)?;
+    let count = text.trim().parse::<u64>();
+    count.map_err(|e| format!("{AT_START}: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -849,6 +901,54 @@ mod tests {
         let copy = copy(&home);
         assert!(refused.contains(copy.to_str().unwrap()), "{refused}");
         assert_eq!(std::fs::read_to_string(copy.join("a.txt")).unwrap(), "1\n");
+    }
+
+    #[test]
+    fn the_count_at_the_start_takes_its_name_from_a_link_and_is_read_back() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        // A link with the name of the count and one with the name the
+        // count is written under, each to a file of the test.
+        let target = root.join("target");
+        std::fs::write(&target, "kept\n").unwrap();
+        let (kept, new) = (home.join(AT_START), home.join(AT_START_NEW));
+        for name in [&kept, &new] {
+            std::os::unix::fs::symlink(&target, name).unwrap();
+        }
+        assert_eq!(keep_at_start(&home, 3), Ok(()));
+        // The file of the test is as it was. The count has its name as a
+        // file of its own, the second name is gone, and the count is read.
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept\n");
+        assert!(std::fs::symlink_metadata(&kept).unwrap().is_file());
+        assert!(std::fs::symlink_metadata(&new).is_err());
+        assert_eq!(at_start(&home), Ok(3));
+        // A count kept again takes the place of the one before.
+        assert_eq!(keep_at_start(&home, 0), Ok(()));
+        assert_eq!(at_start(&home), Ok(0));
+    }
+
+    #[test]
+    fn a_link_or_a_pipe_in_the_place_of_the_count_at_the_start_is_not_read() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let kept = home.join(AT_START);
+        // No count was kept.
+        assert!(at_start(&home).is_err());
+        // A link to a file that holds a count.
+        let target = root.join("target");
+        std::fs::write(&target, "7\n").unwrap();
+        std::os::unix::fs::symlink(&target, &kept).unwrap();
+        let refused = at_start(&home).unwrap_err();
+        assert!(refused.starts_with(AT_START), "{refused}");
+        // A pipe that nobody writes: the read does not wait for it.
+        std::fs::remove_file(&kept).unwrap();
+        let made = Command::new("mkfifo").arg(&kept).status();
+        assert!(made.unwrap().success());
+        assert!(at_start(&home).is_err());
     }
 
     #[test]

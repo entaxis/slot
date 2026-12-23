@@ -49,10 +49,6 @@ const QUESTIONS: usize = 16;
 /// How often a check that waits for its tree looks whether it is free.
 const TREE_POLL: Duration = Duration::from_secs(1);
 
-/// The file in the home of a tree with the changed files counted before
-/// the command of its check started.
-const AT_START: &str = "changed-at-start";
-
 /// The variable of the tests that shortens each of the two times of git
 /// ([`limits_of`]).
 const GIT_MS: &str = "SLOT_TEST_ORDERS_GIT_MS";
@@ -450,8 +446,9 @@ impl Orders {
     fn close(&self, id: &str, check: &Check, job: i64, exit: i32) {
         let home = self.home(&check.tree);
         let limits = self.limits;
-        let at_start = std::fs::read_to_string(home.join(AT_START));
-        let at_start = at_start.map_err(|e| format!("{AT_START}: {e}"));
+        // The changed files at the start, as the daemon that made the check
+        // kept them in the home of the tree.
+        let at_start = tree::at_start(&home);
         // The command ended and gave the lock of the order back: git that
         // counts the changed files holds it now. Taken under the lock of
         // the rows, as every look at it is. A process the command left may
@@ -461,9 +458,7 @@ impl Orders {
             let _rows = self.store.lock().expect("rows lock");
             self.lock(id).or_else(|_| File::open(self.lock_path(id)))
         };
-        let counted = at_start.and_then(|text| {
-            let at_start = text.trim().parse::<u64>();
-            let at_start = at_start.map_err(|e| format!("{AT_START}: {e}"))?;
+        let counted = at_start.and_then(|at_start| {
             let lock = lock.map_err(|e| format!("the lock of the order: {e}"))?;
             Ok::<_, String>((at_start, tree::changed(&home, &lock, limits)?))
         });
@@ -950,8 +945,7 @@ impl Orders {
         let held = Arc::clone(&lock);
         let renewed = tokio::task::spawn_blocking(move || {
             let at_start = tree::renew(&home, &objects, &commit, &held, limits)?;
-            let kept = std::fs::write(home.join(AT_START), format!("{at_start}\n"));
-            kept.map_err(|e| format!("{AT_START}: {e}"))?;
+            tree::keep_at_start(&home, at_start)?;
             Ok::<_, String>(at_start)
         });
         let changed_at_start = renewed.await.map_err(|e| e.to_string())??;
