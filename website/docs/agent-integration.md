@@ -178,9 +178,10 @@ priority = "low"
 
 - `listen` is a loopback address; any other is refused. The service speaks TLS 1.3 alone, with the
   certificate chain and key of `certificate` and `key`. A caller shows a certificate that an
-  authority of `client_ca` signed and that carries the DNS name `client_name`; without one the
-  handshake fails and the caller reads no line. The service has 16 connections at a time, gives a
-  handshake 10 s and waits 10 min for the line of an order.
+  authority of `client_ca` signed and that carries the DNS name `client_name` as its text. A
+  wildcard stands for no name: a certificate that carries one is refused. Without such a
+  certificate the handshake fails and the caller reads no line. The service has 16 connections at
+  a time, gives a handshake 10 s and waits 10 min for the line of an order.
 - The key file is refused unread when others than its owner and its group may read or write it,
   and when it is no regular file.
 - A tree is a direct child of the folder `trees` of one repository, a real directory of the

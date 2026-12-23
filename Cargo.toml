@@ -23,6 +23,7 @@ nix = { version = "0.30", features = ["fs", "signal", "process", "user", "hostna
 rcgen = "0.14"
 rustix = { version = "1", features = ["fs", "process", "stdio"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"

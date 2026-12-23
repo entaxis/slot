@@ -2,8 +2,9 @@
 //!
 //! TLS 1.3 alone and no session resumption. A caller shows a certificate
 //! that one of the authorities of `client_ca` signed and that carries the
-//! DNS name `client_name`; a caller without one sees the handshake fail and
-//! reads no line.
+//! DNS name `client_name` as its text; a name with a wildcard stands for no
+//! name, and a certificate that has one is refused. A caller without such
+//! a certificate sees the handshake fail and reads no line.
 //!
 //! The file of the service's key is refused unread when others than its
 //! owner and its group may read or write it, and when it is no regular
@@ -19,8 +20,10 @@ use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::server::{NoServerSessionStorage, ParsedCertificate, WebPkiClientVerifier};
-use rustls::{DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig};
+use rustls::server::{NoServerSessionStorage, WebPkiClientVerifier};
+use rustls::{
+    CertificateError, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig,
+};
 
 use super::Settings;
 
@@ -29,7 +32,24 @@ use super::Settings;
 #[derive(Debug)]
 struct Named {
     signed: Arc<dyn ClientCertVerifier>,
-    name: ServerName<'static>,
+    /// The text of `client_name`.
+    name: String,
+}
+
+/// Whether `certificate` carries the DNS name `name` as its text, and no
+/// name with a wildcard: a wildcard stands for no name here.
+fn carries(certificate: &CertificateDer<'_>, name: &str) -> bool {
+    let Ok(certificate) = webpki::EndEntityCert::try_from(certificate) else {
+        return false;
+    };
+    let mut named = false;
+    for carried in certificate.valid_dns_names() {
+        if carried.contains('*') {
+            return false;
+        }
+        named |= carried.eq_ignore_ascii_case(name);
+    }
+    named
 }
 
 impl ClientCertVerifier for Named {
@@ -46,8 +66,10 @@ impl ClientCertVerifier for Named {
         let verified = self
             .signed
             .verify_client_cert(end_entity, intermediates, now)?;
-        let certificate = ParsedCertificate::try_from(end_entity)?;
-        rustls::client::verify_server_name(&certificate, &self.name)?;
+        if !carries(end_entity, &self.name) {
+            let name = CertificateError::NotValidForName;
+            return Err(rustls::Error::InvalidCertificate(name));
+        }
         Ok(verified)
     }
 
@@ -151,13 +173,17 @@ pub fn server_config(s: &Settings) -> Result<Arc<ServerConfig>, String> {
     if !matches!(name, ServerName::DnsName(_)) {
         return Err(format!("client_name `{}` is no DNS name", s.client_name));
     }
+    let named = Named {
+        signed,
+        name: s.client_name.clone(),
+    };
     let chain = certificates("certificate", &s.certificate)?;
     let key = PrivateKeyDer::from_pem_slice(&read_key(&s.key)?)
         .map_err(|e| format!("key {}: {e}", s.key.display()))?;
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("TLS 1.3: {e}"))?
-        .with_client_cert_verifier(Arc::new(Named { signed, name }))
+        .with_client_cert_verifier(Arc::new(named))
         .with_single_cert(chain, key)
         .map_err(|e| format!("certificate {}: {e}", s.certificate.display()))?;
     config.session_storage = Arc::new(NoServerSessionStorage {});
