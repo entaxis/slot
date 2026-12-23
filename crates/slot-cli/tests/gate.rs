@@ -703,8 +703,39 @@ fn a_hold_process_without_input_writes_its_own_variables() {
     assert_eq!(child.wait().unwrap().code(), Some(7));
 }
 
+/// What the program of a [`Repository`] does behind its mark. Started as
+/// `process`, the long-running filter of the file `two`, it answers git as
+/// "Long Running Filter Process" in gitattributes(5) and the example
+/// filter that comes with git say: git's welcome with its own and version
+/// 2, git's capabilities with `clean` and `smudge`, and each file with the
+/// status `error`, on which git takes the file as it is. It ends when git
+/// closes its side. Under every other name it ends at once.
+const FILTER: &str = r#"[ "${0##*/}" = process ] || exit 0
+# Reads one packet of git's: true for a line, false for a flush packet and
+# when git has closed its side.
+packet() {
+    size=$(dd bs=1 count=4 2>/dev/null)
+    [ ${#size} -eq 4 ] || return 2
+    [ "$size" != 0000 ] || return 1
+    dd bs=1 count=$((0x$size - 4)) >/dev/null 2>&1
+}
+# Reads git's packets up to a flush packet.
+list() { while packet; do :; done; }
+list
+printf '0016git-filter-server\n000eversion=2\n0000'
+list
+printf '0015capability=clean\n0016capability=smudge\n0000'
+# A file: its command and its name, its content, then the answer.
+while packet; do
+    list
+    list
+    printf '0011status=error\n0000'
+done
+"#;
+
 /// A repository whose settings name programs. Each program leaves a file
-/// with its name in `marks`.
+/// with its name in `marks`; the long-running filter then answers git
+/// ([`FILTER`]).
 struct Repository {
     root: PathBuf,
 }
@@ -717,7 +748,7 @@ impl Repository {
         }
         let source = root.join("source");
         let text = format!(
-            "#!/bin/sh\n: > '{}'/\"${{0##*/}}\"\n",
+            "#!/bin/sh\n: > '{}'/\"${{0##*/}}\"\n{FILTER}",
             r.at("marks").display()
         );
         std::fs::write(&source, text).unwrap();
