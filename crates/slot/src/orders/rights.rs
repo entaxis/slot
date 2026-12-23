@@ -131,17 +131,14 @@ fn visit(
     depth: usize,
 ) -> Result<(), String> {
     open_up(dir).map_err(|e| failed(root, at, e))?;
-    match named.filter(|named| !named.all) {
-        Some(named) => {
-            for (name, below) in &named.below {
-                descend(root, dir, at, name, Some(below), depth)?;
-            }
+    if let Some(named) = named.filter(|named| !named.all) {
+        for (name, below) in &named.below {
+            descend(root, dir, at, name, Some(below), depth)?;
         }
-        None => {
-            let names = directories(dir).map_err(|e| failed(root, at, e))?;
-            for name in &names {
-                descend(root, dir, at, name, None, depth)?;
-            }
+    } else {
+        let names = directories(dir).map_err(|e| failed(root, at, e))?;
+        for name in &names {
+            descend(root, dir, at, name, None, depth)?;
         }
     }
     Ok(())

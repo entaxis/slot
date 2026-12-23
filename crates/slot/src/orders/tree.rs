@@ -604,7 +604,7 @@ mod tests {
         let staged = b"100644 aa 0\ta.txt\x00160000 bb 0\tsub\x00100755 cc 0\tb/c\td\x00";
         assert_eq!(files(staged), b"a.txt\0b/c\td\0");
         // A record without a tab names no path.
-        assert!(files(b"100644 aa 0 a.txt\0").is_empty());
+        assert_eq!(files(b"100644 aa 0 a.txt\0"), Vec::<u8>::new());
     }
 
     /// Gives the directory `dir` the rights `mode`.

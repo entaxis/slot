@@ -1233,7 +1233,7 @@ mod tests {
         // A process holds it, and this daemon knows no check of the order.
         let lock = orders.lock("o-1").unwrap();
         assert_eq!(orders.found("t1", "o-2", start), Found::Wait);
-        let before = start + limit - second;
+        let before = start + limit.saturating_sub(second);
         assert_eq!(orders.found("t1", "o-2", before), Found::Wait);
         // After the time of git on the copy the wait is over, also for an
         // order that came later, and an order of another tree did not wait.
@@ -1288,7 +1288,7 @@ mod tests {
     #[test]
     fn each_test_variable_that_is_set_has_a_line_with_its_name_and_its_limit() {
         // None is set: no line.
-        assert!(test_variables(|_| None).is_empty());
+        assert_eq!(test_variables(|_| None), Vec::<String>::new());
         // The one of the silence alone, with a value that shortens
         // nothing: its line alone, with the limit as it is.
         let silence = |name: &str| (name == SILENCE_MS).then(|| "0".to_string());
