@@ -590,6 +590,77 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_without_the_right_to_write_is_brought_back_to_the_commit() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let (repo, commit) = repository(&root);
+        let held = held(&repo, Limits::default()).unwrap();
+        let home = root.join("home");
+        assert_eq!(renewed(&home, &held, &commit), Ok(0));
+        let copy = copy(&home);
+        // A changed file, a new one, and a `.git` with a directory that
+        // cannot be read, in a copy that cannot be written.
+        std::fs::write(copy.join("a.txt"), "changed\n").unwrap();
+        std::fs::write(copy.join("new.txt"), "new\n").unwrap();
+        let dark = copy.join(".git/dark");
+        std::fs::create_dir_all(&dark).unwrap();
+        std::fs::write(dark.join("in"), "x\n").unwrap();
+        rights(&dark, 0o000);
+        rights(&copy, 0o555);
+        let again = renewed(&home, &held, &commit);
+        for dir in [&copy, &dark] {
+            if dir.is_dir() {
+                rights(dir, 0o755);
+            }
+        }
+        assert_eq!(again, Ok(0));
+        assert_eq!(std::fs::read_to_string(copy.join("a.txt")).unwrap(), "1\n");
+        assert!(!copy.join("new.txt").exists());
+        assert!(!copy.join(".git").exists());
+    }
+
+    #[test]
+    fn a_directory_without_rights_in_the_place_of_a_file_of_the_commit_becomes_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let (repo, commit) = repository(&root);
+        let held = held(&repo, Limits::default()).unwrap();
+        let home = root.join("home");
+        assert_eq!(renewed(&home, &held, &commit), Ok(0));
+        let file = copy(&home).join("a.txt");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(&file).unwrap();
+        std::fs::write(file.join("in"), "x\n").unwrap();
+        rights(&file, 0o000);
+        let again = renewed(&home, &held, &commit);
+        if file.is_dir() {
+            rights(&file, 0o755);
+        }
+        assert_eq!(again, Ok(0));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n");
+    }
+
+    #[test]
+    fn the_git_directory_of_the_copy_with_a_directory_without_rights_is_made_new() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let (repo, commit) = repository(&root);
+        let held = held(&repo, Limits::default()).unwrap();
+        let home = root.join("home");
+        assert_eq!(renewed(&home, &held, &commit), Ok(0));
+        let left = home.join("git/left");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::write(left.join("in"), "x\n").unwrap();
+        rights(&left, 0o000);
+        let again = renewed(&home, &held, &commit);
+        if left.is_dir() {
+            rights(&left, 0o755);
+        }
+        assert_eq!(again, Ok(0));
+        assert!(!left.exists());
+    }
+
+    #[test]
     fn a_program_that_does_not_start_or_does_not_end_gives_no_answer() {
         let limit = Duration::from_millis(200);
         let gone = run(&mut Command::new("/no/such/program"), "a test", limit);
