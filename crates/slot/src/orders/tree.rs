@@ -20,13 +20,19 @@
 //! the two questions in the tree read no index and run no hook, and the
 //! commands that make the copy read slot's own git directory, whose
 //! settings slot writes each time. Every git command gets an environment
-//! of its own with the user's and the system's git settings switched off.
+//! of its own with the user's and the system's git settings switched off,
+//! and a time to end in: one that takes longer is stopped.
 
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use nix::sys::signal::{Signal, killpg};
+use nix::unistd::Pid;
 
 use super::Settings;
 use super::frame::is_commit;
@@ -47,6 +53,43 @@ pub struct Held {
     pub commit: String,
     /// The directory of the objects of the tree's repository.
     pub objects: PathBuf,
+}
+
+/// How long one git command may take. One that takes longer is stopped,
+/// with every process it started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// A question about a tree.
+    pub ask: Duration,
+    /// A command that makes or reads the copy.
+    pub copy: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            ask: Duration::from_secs(30),
+            copy: Duration::from_secs(600),
+        }
+    }
+}
+
+/// Why git gave no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoAnswer {
+    /// git ran and said no.
+    Refused(String),
+    /// git did not start, did not end in its time, or was ended.
+    Failed(String),
+}
+
+impl NoAnswer {
+    /// The reason, for the daemon's log.
+    pub fn why(&self) -> &str {
+        match self {
+            Self::Refused(why) | Self::Failed(why) => why,
+        }
+    }
 }
 
 /// The tree named `tree`: the directory of that name in the folder of
@@ -71,7 +114,8 @@ pub fn find(settings: &Settings, tree: &str) -> Option<Found> {
 /// `PATH` and nothing else of it, no settings of the user or the system,
 /// no question on a terminal, no fetch of an object that is not there.
 /// What the settings of a repository could name as a program is switched
-/// off on the command line as well.
+/// off on the command line as well. Every git command of the service is
+/// made here and started by [`run`].
 fn git(dir: &Path) -> Command {
     let mut c = Command::new("git");
     c.current_dir(dir).env_clear();
@@ -91,15 +135,41 @@ fn git(dir: &Path) -> Command {
 }
 
 /// Runs `command` and returns what it printed; `what` names it in the
-/// error of a command that failed.
-fn run(command: &mut Command, what: &str) -> Result<Vec<u8>, String> {
-    let out = command.output().map_err(|e| format!("{what}: git: {e}"))?;
-    if !out.status.success() {
-        let said = String::from_utf8_lossy(&out.stderr);
-        let said = said.lines().next().unwrap_or_default();
-        return Err(format!("{what}: git ended with {}: {said}", out.status));
+/// reason of a command that gave no answer. The command runs in a process
+/// group of its own and has `limit` to end: after that the group is
+/// stopped.
+fn run(command: &mut Command, what: &str, limit: Duration) -> Result<Vec<u8>, NoAnswer> {
+    let failed = |e: std::io::Error| NoAnswer::Failed(format!("{what}: git: {e}"));
+    command
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = command.spawn().map_err(failed)?;
+    let group = i32::try_from(child.id()).ok().filter(|pid| *pid > 0);
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(child.wait_with_output());
+    });
+    let Ok(out) = ended.recv_timeout(limit) else {
+        if let Some(group) = group {
+            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+        }
+        let s = limit.as_secs_f32();
+        let why = format!("{what}: git did not end in {s} s and was stopped");
+        return Err(NoAnswer::Failed(why));
+    };
+    let out = out.map_err(failed)?;
+    if out.status.success() {
+        return Ok(out.stdout);
     }
-    Ok(out.stdout)
+    let said = String::from_utf8_lossy(&out.stderr);
+    let said = said.lines().next().unwrap_or_default();
+    let why = format!("{what}: git ended with {}: {said}", out.status);
+    // An exit code is git's own word; without one a signal ended it.
+    Err(match out.status.code() {
+        Some(_) => NoAnswer::Refused(why),
+        None => NoAnswer::Failed(why),
+    })
 }
 
 /// One line git printed, without its line feed.
@@ -122,16 +192,25 @@ fn in_tree(dir: &Path) -> Command {
 }
 
 /// What the tree in `dir` holds: the commit of its `HEAD` and the
-/// directory of its repository's objects.
-pub fn held(dir: &Path) -> Result<Held, String> {
-    let head = in_tree(dir)
-        .args(["rev-parse", "--verify", "HEAD^{commit}"])
-        .output();
-    let head = head.map_err(|e| format!("the commit of the tree: git: {e}"))?;
-    let commit = String::from_utf8_lossy(&line(head.stdout)).into_owned();
-    if !head.status.success() || !is_commit(&commit) {
-        return Err("the tree holds no commit that git names".into());
+/// directory of its repository's objects. [`NoAnswer::Refused`] for a
+/// tree in which git names no commit.
+pub fn held(dir: &Path, limits: Limits) -> Result<Held, NoAnswer> {
+    let no_commit = || NoAnswer::Refused("the tree holds no commit that git names".into());
+    let head = run(
+        in_tree(dir).args(["rev-parse", "--verify", "HEAD^{commit}"]),
+        "the commit of the tree",
+        limits.ask,
+    );
+    let head = match head {
+        Ok(head) => head,
+        Err(NoAnswer::Refused(_)) => return Err(no_commit()),
+        Err(failed) => return Err(failed),
+    };
+    let commit = String::from_utf8_lossy(&line(head)).into_owned();
+    if !is_commit(&commit) {
+        return Err(no_commit());
     }
+    let failed = |e: NoAnswer| NoAnswer::Failed(e.why().to_string());
     let objects = run(
         in_tree(dir).args([
             "rev-parse",
@@ -140,10 +219,13 @@ pub fn held(dir: &Path) -> Result<Held, String> {
             "objects",
         ]),
         "the objects of the tree",
-    )?;
+        limits.ask,
+    )
+    .map_err(failed)?;
     let objects = PathBuf::from(OsString::from_vec(line(objects)));
     if !objects.is_absolute() || objects.as_os_str().as_bytes().contains(&b'\n') {
-        return Err("the objects of the tree: no path that can be borrowed from".into());
+        let why = "the objects of the tree: no path that can be borrowed from";
+        return Err(NoAnswer::Failed(why.into()));
     }
     Ok(Held { commit, objects })
 }
@@ -170,12 +252,12 @@ fn own_settings(hex: usize) -> String {
     s
 }
 
-/// A git command on the copy in `home`, read through slot's own git
+/// Runs a git command on the copy in `home`, read through slot's own git
 /// directory beside it.
-fn on_copy(home: &Path) -> Command {
+fn on_copy(home: &Path, args: &[&str], what: &str, limit: Duration) -> Result<Vec<u8>, String> {
     let mut c = git(&copy(home));
-    c.args(["--git-dir=../git", "--work-tree=."]);
-    c
+    c.args(["--git-dir=../git", "--work-tree=."]).args(args);
+    run(&mut c, what, limit).map_err(|e| e.why().to_string())
 }
 
 /// Removes `path`, whatever it is; nothing to remove is no error.
@@ -195,7 +277,7 @@ fn remove(path: &Path) -> std::io::Result<()> {
 /// every file of the commit as it is in it, what the commit ignores kept,
 /// every other file removed. Returns the changed files it then counts
 /// ([`changed`]).
-pub fn renew(home: &Path, objects: &Path, commit: &str) -> Result<u64, String> {
+pub fn renew(home: &Path, objects: &Path, commit: &str, limits: Limits) -> Result<u64, String> {
     let failed = |e: std::io::Error| format!("the copy of the commit: {e}");
     let own = home.join("git");
     // Slot's own git directory is made new for each check: it names the
@@ -211,37 +293,39 @@ pub fn renew(home: &Path, objects: &Path, commit: &str) -> Result<u64, String> {
     std::fs::write(own.join("HEAD"), format!("{commit}\n")).map_err(failed)?;
     // The copy has no `.git` of its own.
     remove(&copy(home).join(".git")).map_err(failed)?;
+    let step = |args: &[&str], what: &str| on_copy(home, args, what, limits.copy);
     // The index of the commit, then the files of the copy that already
     // are the commit's: such a file is not written again and keeps its
     // time. A file that cannot be compared is written by the next step.
-    run(
-        on_copy(home).args(["read-tree", "HEAD"]),
-        "the index of the commit",
-    )?;
-    let _ = on_copy(home)
-        .args(["update-index", "-q", "--refresh"])
-        .output();
-    run(
-        on_copy(home).args(["read-tree", "--reset", "-u", "HEAD"]),
+    step(&["read-tree", "HEAD"], "the index of the commit")?;
+    let _ = step(
+        &["update-index", "-q", "--refresh"],
+        "the files of the copy",
+    );
+    step(
+        &["read-tree", "--reset", "-u", "HEAD"],
         "the files of the commit",
     )?;
-    run(
-        on_copy(home).args(["clean", "-f", "-f", "-d", "-q"]),
+    step(
+        &["clean", "-f", "-f", "-d", "-q"],
         "the files that are not the commit's",
     )?;
-    changed(home)
+    changed(home, limits)
 }
 
 /// The changed files of the copy in `home`: the files of its commit that
 /// differ or are gone, and the files that are neither the commit's nor
 /// ignored by it.
-pub fn changed(home: &Path) -> Result<u64, String> {
-    let listed = run(
-        on_copy(home)
-            .args(["status", "--porcelain", "-z", "--no-renames"])
-            .args(["--untracked-files=all", "--ignore-submodules=all"]),
-        "the changed files",
-    )?;
+pub fn changed(home: &Path, limits: Limits) -> Result<u64, String> {
+    let args = [
+        "status",
+        "--porcelain",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--ignore-submodules=all",
+    ];
+    let listed = on_copy(home, &args, "the changed files", limits.copy)?;
     Ok(listed.iter().fold(0, |n, b| n + u64::from(*b == 0)))
 }
 
@@ -277,6 +361,16 @@ mod tests {
         fixture(&repo, &["commit", "-q", "-m", "one"]);
         let commit = fixture(&repo, &["rev-parse", "HEAD"]);
         (repo, commit)
+    }
+
+    /// Brings the copy in `home` to `commit`, as a check does.
+    fn renewed(home: &Path, held: &Held, commit: &str) -> Result<u64, String> {
+        renew(home, &held.objects, commit, Limits::default())
+    }
+
+    /// The changed files of the copy in `home`.
+    fn counted(home: &Path) -> Result<u64, String> {
+        changed(home, Limits::default())
     }
 
     fn settings(trees: &[(&str, &Path)]) -> Settings {
@@ -326,11 +420,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         let (repo, commit) = repository(&root);
-        let held = held(&repo).unwrap();
+        let held = held(&repo, Limits::default()).unwrap();
         assert_eq!(held.commit, commit);
         assert_eq!(held.objects, repo.join(".git/objects"));
         let home = root.join("home");
-        assert_eq!(renew(&home, &held.objects, &commit), Ok(0));
+        assert_eq!(renewed(&home, &held, &commit), Ok(0));
         let copy = copy(&home);
         assert_eq!(std::fs::read_to_string(copy.join("a.txt")).unwrap(), "1\n");
         assert!(!copy.join(".git").exists());
@@ -342,8 +436,8 @@ mod tests {
         std::fs::write(copy.join("out/built"), "kept\n").unwrap();
         std::fs::create_dir_all(copy.join(".git")).unwrap();
         // Without `.gitignore` the output counts too.
-        assert_eq!(changed(&home), Ok(4));
-        assert_eq!(renew(&home, &held.objects, &commit), Ok(0));
+        assert_eq!(counted(&home), Ok(4));
+        assert_eq!(renewed(&home, &held, &commit), Ok(0));
         assert_eq!(std::fs::read_to_string(copy.join("a.txt")).unwrap(), "1\n");
         assert!(!copy.join("new.txt").exists());
         assert!(copy.join(".gitignore").exists());
@@ -356,9 +450,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         let (repo, commit) = repository(&root);
-        let held = held(&repo).unwrap();
+        let held = held(&repo, Limits::default()).unwrap();
         let home = root.join("home");
-        assert_eq!(renew(&home, &held.objects, &commit), Ok(0));
+        assert_eq!(renewed(&home, &held, &commit), Ok(0));
         let file = copy(&home).join("a.txt");
         let then = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
         let times = std::fs::FileTimes::new().set_modified(then);
@@ -371,7 +465,7 @@ mod tests {
         std::fs::create_dir_all(own.join("hooks")).unwrap();
         std::fs::write(own.join("hooks/post-checkout"), "#!/bin/sh\n").unwrap();
         std::fs::write(own.join("left"), "").unwrap();
-        assert_eq!(renew(&home, &held.objects, &commit), Ok(0));
+        assert_eq!(renewed(&home, &held, &commit), Ok(0));
         assert!(!own.join("index.lock").exists());
         assert!(!own.join("hooks").exists());
         assert!(!own.join("left").exists());
@@ -380,15 +474,35 @@ mod tests {
     }
 
     #[test]
+    fn a_program_that_does_not_start_or_does_not_end_gives_no_answer() {
+        let limit = Duration::from_millis(200);
+        let gone = run(&mut Command::new("/no/such/program"), "a test", limit);
+        assert!(matches!(gone, Err(NoAnswer::Failed(_))), "{gone:?}");
+        // `sleep 30` is the program that does not end: the test waits for
+        // its stop, not for it.
+        let mut long = Command::new("sleep");
+        long.arg("30");
+        let started = std::time::Instant::now();
+        let stopped = run(&mut long, "a test", limit);
+        assert!(matches!(stopped, Err(NoAnswer::Failed(_))), "{stopped:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // A program that ran and said no.
+        let no = run(&mut Command::new("false"), "a test", limit);
+        assert!(matches!(no, Err(NoAnswer::Refused(_))), "{no:?}");
+    }
+
+    #[test]
     fn a_tree_without_a_commit_holds_none() {
         let d = tempfile::tempdir().unwrap();
         let repo = d.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         fixture(&repo, &["init", "-q", "-b", "main"]);
-        assert!(held(&repo).is_err());
+        let none = held(&repo, Limits::default());
+        assert!(matches!(none, Err(NoAnswer::Refused(_))), "{none:?}");
         // A directory that is no tree of git.
         let plain = d.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
-        assert!(held(&plain).is_err());
+        let none = held(&plain, Limits::default());
+        assert!(matches!(none, Err(NoAnswer::Refused(_))), "{none:?}");
     }
 }

@@ -49,6 +49,13 @@ const TREE_POLL: Duration = Duration::from_secs(1);
 /// the command of its check started.
 const AT_START: &str = "changed-at-start";
 
+/// A test seam: the milliseconds the variable `name` of the daemon's
+/// environment names.
+fn test_ms(name: &str) -> Option<Duration> {
+    let ms = std::env::var(name).ok()?.parse::<u64>().ok()?;
+    Some(Duration::from_millis(ms))
+}
+
 /// The order service of a daemon.
 pub(super) struct Orders {
     settings: Settings,
@@ -63,6 +70,10 @@ pub(super) struct Orders {
     admission: tokio::sync::Mutex<()>,
     /// One check runs in a tree at a time.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// git is asked about a tree by one order at a time.
+    asks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The time a git command has.
+    limits: tree::Limits,
     connections: Arc<Semaphore>,
 }
 
@@ -147,6 +158,11 @@ impl Orders {
         }
         let rows = Rows::open(state_dir)
             .map_err(|e| format!("{}: {e}", state_dir.join(rows::FILE).display()))?;
+        // A test seam: `SLOT_TEST_ORDERS_GIT_MS` in the daemon's environment
+        // is the time each git command has.
+        let limits = test_ms("SLOT_TEST_ORDERS_GIT_MS").map_or_else(tree::Limits::default, |ms| {
+            tree::Limits { ask: ms, copy: ms }
+        });
         Ok(Self {
             settings,
             acceptor: TlsAcceptor::from(config),
@@ -159,6 +175,8 @@ impl Orders {
             changed: watch::Sender::new(0),
             admission: tokio::sync::Mutex::new(()),
             turns: Mutex::new(HashMap::new()),
+            asks: Mutex::new(HashMap::new()),
+            limits,
             connections: Arc::new(Semaphore::new(CONNECTIONS)),
         })
     }
@@ -213,12 +231,13 @@ impl Orders {
     /// Saves the result of a check an earlier daemon made.
     fn close(&self, id: &str, check: &Check, job: i64, exit: i32) {
         let home = self.home(&check.tree);
+        let limits = self.limits;
         let at_start = std::fs::read_to_string(home.join(AT_START));
         let at_start = at_start.map_err(|e| format!("{AT_START}: {e}"));
         let counted = at_start.and_then(|text| {
             let at_start = text.trim().parse::<u64>();
             let at_start = at_start.map_err(|e| format!("{AT_START}: {e}"))?;
-            Ok::<_, String>((at_start, tree::changed(&home)?))
+            Ok::<_, String>((at_start, tree::changed(&home, limits)?))
         });
         let mut g = self.store.lock().expect("orders lock");
         let saved = counted.and_then(|(changed_at_start, changed_at_end)| {
@@ -317,6 +336,12 @@ impl Orders {
         })
     }
 
+    /// The question of the tree `tree`: who holds it asks git about it.
+    fn ask(&self, tree: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut g = self.asks.lock().expect("asks lock");
+        Arc::clone(g.entry(tree.to_string()).or_default())
+    }
+
     /// The turn of the tree `tree`: who holds it runs a check there.
     fn turn(&self, tree: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut g = self.turns.lock().expect("turns lock");
@@ -358,10 +383,7 @@ impl Orders {
     async fn check(self: &Arc<Self>, server: &Arc<Server>, id: &str, check: &Check) -> String {
         // Made before the order is admitted, so no end is missed.
         let mut changed = self.changed.subscribe();
-        let admitted = {
-            let _one = self.admission.lock().await;
-            self.admit(server, id, check).await
-        };
+        let admitted = self.admit(server, id, check).await;
         if let Admitted::Answer(answer) = admitted {
             return answer;
         }
@@ -383,29 +405,42 @@ impl Orders {
         }
     }
 
-    /// Admits the order of a check, one at a time: every refusal comes
-    /// before the row of the id is saved, and the row before the job.
+    /// What a known id reads: its first answer again, `running`, or a
+    /// refusal for another content, as the answer. Otherwise the job number
+    /// kept for an order that was interrupted, or none for a new id.
+    fn known(&self, id: &str, check: &Check) -> Result<Option<i64>, Admitted> {
+        let g = self.store.lock().expect("orders lock");
+        let Some(row) = g.rows.get(id) else {
+            return Ok(None);
+        };
+        if row.check != *check {
+            let other = frame::refusal(Some(frame::CHECK), Some(id), frame::ID_HAS_OTHER_CONTENT);
+            return Err(Admitted::Answer(other));
+        }
+        match self.status(&g, id) {
+            Status::First(first) => Err(Admitted::Answer(first)),
+            Status::Running(job) => {
+                let running = State::Running { job };
+                Err(Admitted::Answer(frame::answer(frame::CHECK, id, &running)))
+            }
+            Status::Interrupted(job) => Ok(Some(job)),
+            Status::Unknown => Ok(None),
+        }
+    }
+
+    /// Admits the order of a check: every refusal comes before the row of
+    /// the id is saved, and the row before the job. git is asked about the
+    /// tree first, by one order of that tree at a time; an order of another
+    /// tree does not wait for it. What follows is done for one order at a
+    /// time and waits for nothing.
     async fn admit(self: &Arc<Self>, server: &Arc<Server>, id: &str, check: &Check) -> Admitted {
         let refuse =
             |refusal: &str| Admitted::Answer(frame::refusal(Some(frame::CHECK), Some(id), refusal));
         // A known id: its first answer again, `running`, or, for an order
         // that was interrupted, the check again as the same job.
-        let kept = {
-            let g = self.store.lock().expect("orders lock");
-            match g.rows.get(id) {
-                Some(row) if row.check != *check => return refuse(frame::ID_HAS_OTHER_CONTENT),
-                Some(_) => match self.status(&g, id) {
-                    Status::First(first) => return Admitted::Answer(first),
-                    Status::Running(job) => {
-                        let running = State::Running { job };
-                        return Admitted::Answer(frame::answer(frame::CHECK, id, &running));
-                    }
-                    Status::Interrupted(job) => Some(job),
-                    Status::Unknown => None,
-                },
-                None => None,
-            }
-        };
+        if let Err(answer) = self.known(id, check) {
+            return answer;
+        }
         // The tree, the check of its repository, the commit it holds.
         let Some(found) = tree::find(&self.settings, &check.tree) else {
             return refuse(frame::TREE_UNKNOWN);
@@ -414,14 +449,30 @@ impl Orders {
         let Some(named) = repository.and_then(|r| r.checks.get(&check.name)) else {
             return refuse(frame::CHECK_UNKNOWN);
         };
-        let dir = found.dir.clone();
-        let held = match tokio::task::spawn_blocking(move || tree::held(&dir)).await {
+        let held = {
+            let ask = self.ask(&check.tree);
+            let _ask = ask.lock().await;
+            let (dir, limits) = (found.dir.clone(), self.limits);
+            tokio::task::spawn_blocking(move || tree::held(&dir, limits)).await
+        };
+        let held = match held {
             Ok(Ok(held)) => held,
-            Ok(Err(why)) => {
+            // git ran and named no commit in that directory.
+            Ok(Err(tree::NoAnswer::Refused(why))) => {
                 eprintln!("slot: orders: tree {}: {why}", check.tree);
                 return refuse(frame::TREE_UNKNOWN);
             }
+            Ok(Err(tree::NoAnswer::Failed(why))) => {
+                eprintln!("slot: orders: tree {}: {why}", check.tree);
+                return refuse(frame::SERVICE_FAILED);
+            }
             Err(_) => return refuse(frame::SERVICE_FAILED),
+        };
+        let _one = self.admission.lock().await;
+        // The id again: the same order may have been admitted meanwhile.
+        let kept = match self.known(id, check) {
+            Ok(kept) => kept,
+            Err(answer) => return answer,
         };
         if held.commit != check.commit {
             // A lasting refusal: it is saved as the first answer of the id.
@@ -531,8 +582,9 @@ impl Orders {
             tokio::time::sleep(TREE_POLL).await;
         }
         let (home, objects, commit) = (w.home.clone(), w.objects.clone(), w.check.commit.clone());
+        let limits = self.limits;
         let renewed = tokio::task::spawn_blocking(move || {
-            let at_start = tree::renew(&home, &objects, &commit)?;
+            let at_start = tree::renew(&home, &objects, &commit, limits)?;
             let kept = std::fs::write(home.join(AT_START), format!("{at_start}\n"));
             kept.map_err(|e| format!("{AT_START}: {e}"))?;
             Ok::<_, String>(at_start)
@@ -595,7 +647,7 @@ impl Orders {
         };
         let exit = ended.or(told).unwrap_or(127);
         let home = w.home.clone();
-        let counted = tokio::task::spawn_blocking(move || tree::changed(&home));
+        let counted = tokio::task::spawn_blocking(move || tree::changed(&home, limits));
         let changed_at_end = counted.await.map_err(|e| e.to_string())??;
         let ended = State::Ended {
             job: w.job,
