@@ -727,16 +727,33 @@ impl Service {
 
     /// A second tree `t2` of the repository, at the commit of `t1`.
     fn second_tree(&self) {
-        let t2 = self.root().join("trees").join("t2");
+        self.tree_named("t2");
+    }
+
+    /// One more tree `name` of the repository, at the commit of `t1`.
+    fn tree_named(&self, name: &str) {
+        let tree = self.root().join("trees").join(name);
         let args = [
             "worktree",
             "add",
             "-q",
             "--detach",
-            t2.to_str().unwrap(),
+            tree.to_str().unwrap(),
             "HEAD",
         ];
         git(&self.root().join("repo"), &args);
+    }
+
+    /// The processes [`GIT`] noted as waiting that are there.
+    fn stalled(&self) -> usize {
+        let noted = std::fs::read_to_string(self.root().join("git-stalled"));
+        let noted = noted.unwrap_or_default();
+        let there = noted.lines().filter(|pid| {
+            let mut alive = Command::new("kill");
+            alive.args(["-0", *pid]).stderr(Stdio::null());
+            alive.status().unwrap().success()
+        });
+        there.count()
     }
 
     /// Starts a daemon again after the one before ended, with the same
@@ -1795,6 +1812,18 @@ fn first_read(s: &Service, order: &str) -> String {
     read.unwrap_or_default()
 }
 
+/// What the first caller that is served reads after it sent the line
+/// `order`: a caller beyond the connections of the service is closed
+/// unread, and the next one sends the line again.
+fn served(s: &Service, order: &str) -> String {
+    let read = std::cell::RefCell::new(String::new());
+    s.until("a caller to be served", || {
+        *read.borrow_mut() = first_read(s, order);
+        !read.borrow().is_empty()
+    });
+    read.into_inner()
+}
+
 /// Whether a read on `stream` finds the connection closed by the service,
 /// and not open and silent.
 fn closed(stream: &mut dyn Read) -> bool {
@@ -2089,4 +2118,85 @@ fn a_tree_in_the_folders_of_two_repositories_is_unknown_and_the_daemon_says_why(
     assert!(s.log().contains(said), "{}", s.log());
     assert_eq!(s.lines("runs"), 0, "a command ran");
     assert!(s.job_log().is_empty(), "{:?}", s.job_log());
+}
+
+#[test]
+fn a_caller_that_cuts_while_git_is_asked_about_its_tree_leaves_one_git_there() {
+    let s = Service::start_wrapped(&[("noted", NOTED)], Options::default());
+    s.second_tree();
+    // git does not end in the tree `t1`.
+    s.stall_git("rev-parse", "trees/t1");
+    // Twenty callers send an order for `t1`, and each is gone when the next
+    // one has sent.
+    let mut before: Option<Caller> = None;
+    for n in 1..=20 {
+        let mut caller = s.caller();
+        caller.send(&check(&format!("o-{n}"), "t1", &s.commit, "noted"));
+        if n == 1 {
+            s.until("git to be asked in t1", || s.lines("git-stalled") == 1);
+        }
+        drop(before.replace(caller));
+    }
+    drop(before);
+    // One more stays and waits for its answer.
+    let mut last = s.caller();
+    last.send(&check("o-21", "t1", &s.commit, "noted"));
+    // An order for the tree `t2` is carried out meanwhile, and a job of the
+    // pool ends and is in the job log.
+    let other = s.ask(&check("o-22", "t2", &s.commit, "noted"));
+    assert_eq!(state_of(&other), "ended", "{}", s.log());
+    let mut job = s.job(r#"echo run >> "$d/job""#);
+    assert!(s.exit_of("a job of the pool", &mut job).success());
+    assert_eq!(s.job_log().len(), 2, "{:?}", s.job_log());
+    // One git process asks about `t1`: the one of the first order.
+    assert_eq!(s.stalled(), 1, "{}", s.log());
+    // When it goes on, the order that stayed is carried out. The callers
+    // that went away left nothing under their ids.
+    s.release_git();
+    let answer = last.line();
+    let want = ended("check", "o-21", job_of(&answer), &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    for id in ["o-1", "o-20"] {
+        let unknown = refused("look", id, "id-unknown");
+        assert_eq!(parsed(&s.ask(&look(id))), unknown, "{}", s.log());
+    }
+    assert_eq!(s.lines("runs"), 2);
+}
+
+#[test]
+fn an_order_beyond_the_sixteen_questions_about_trees_is_refused_by_name() {
+    let s = Service::start_wrapped(&[("noted", NOTED)], Options::default());
+    // Seventeen trees, and git that does not end in any of them.
+    for n in 2..=17 {
+        s.tree_named(&format!("t{n}"));
+    }
+    s.stall_git("rev-parse", "");
+    // Sixteen callers, each with an order for a tree of its own, are gone
+    // while git is asked.
+    let mut callers = Vec::new();
+    for n in 1..=16 {
+        let mut caller = s.caller();
+        let (id, tree) = (format!("o-{n}"), format!("t{n}"));
+        caller.send(&check(&id, &tree, &s.commit, "noted"));
+        callers.push(caller);
+    }
+    s.until("git to be asked in sixteen trees", || {
+        s.lines("git-stalled") == 16
+    });
+    drop(callers);
+    // An order for one more tree is refused by name, and nothing is saved
+    // under its id.
+    let ask = check("o-17", "t17", &s.commit, "noted");
+    let want = refused("check", "o-17", "pool-cannot-take");
+    assert_eq!(parsed(&served(&s, &ask)), want, "{}", s.log());
+    let unknown = refused("look", "o-17", "id-unknown");
+    let looked = served(&s, &look("o-17"));
+    assert_eq!(parsed(&looked), unknown, "{}", s.log());
+    assert_eq!(s.lines("runs"), 0, "a command ran");
+    // When git has ended in the sixteen trees, the same order is taken.
+    s.release_git();
+    s.until("a place among the questions", || {
+        state_of(&served(&s, &ask)) == "ended"
+    });
+    assert_eq!(s.lines("runs"), 1);
 }
