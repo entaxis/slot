@@ -2634,8 +2634,11 @@ fn a_daemon_that_started_after_a_check_runs_no_git_for_the_usage_by_project() {
     // One row: the job of the check, under the repository of the settings.
     assert_eq!(usage["rows"].as_array().map(Vec::len), Some(1), "{usage}");
     assert_eq!(usage["rows"][0]["key"], "demo", "{usage}");
+    // A call more is named by its directory and its arguments.
     let calls = s.git_calls();
-    assert_eq!(calls.len(), before, "{:?}", &calls[before..]);
+    let more = calls.iter().skip(before);
+    let more: Vec<_> = more.map(|(dir, args, _)| (dir, args)).collect();
+    assert_eq!(calls.len(), before, "{more:?}");
 }
 
 /// The command of a check that notes its run in the file `runs`, runs until
