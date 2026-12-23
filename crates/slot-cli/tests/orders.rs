@@ -1650,8 +1650,9 @@ fn a_path_of_the_daemon_with_a_relative_entry_leaves_the_listener_off() {
 
 #[test]
 fn git_that_does_not_end_is_stopped_and_an_order_for_another_tree_goes_on() {
-    // The time git has is 1 s in this test.
-    let limit = Options::default().env("SLOT_TEST_ORDERS_GIT_MS", "1000");
+    // The time git has is 10 s in this daemon. The git that is asked about
+    // `t1` waits until the test lets it go on, and the test does not.
+    let limit = Options::default().env("SLOT_TEST_ORDERS_GIT_MS", "10000");
     let s = Service::start_wrapped(&[("noted", NOTED)], limit);
     s.second_tree();
     // git does not end in the tree `t1`.
