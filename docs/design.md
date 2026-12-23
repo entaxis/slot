@@ -2466,7 +2466,10 @@ directory bring the copy to the commit and keep what the commit ignores; `status
 counts the changed files before and after the command. So no step starts a program that the
 tree's settings or files name. Before the files are written, `read-tree HEAD` and `update-index
 --refresh` compare the copy with the commit: a file that already is the commit's is not written
-again and keeps its modification time, and with it a build's incremental output.
+again and keeps its modification time, and with it a build's incremental output. What the commit
+ignores is neither removed nor counted, whichever commit left it there, and the changed files at
+the start are counted before the job is queued. The files come from the object store the
+alternates name, as git reads them: their content is not hashed again.
 
 **git.** One function makes every git command of the service (`tree::git`) and one starts it
 (`tree::run`): a cleared environment with the daemon's `PATH`, a process group of its own and a

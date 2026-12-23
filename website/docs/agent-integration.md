@@ -236,6 +236,13 @@ sends, for at most 10 min, drops it and closes.
   directory, one per tree, kept between checks and brought back to the commit before each: what
   the commit ignores (a build's output) stays, every other change is undone. The copy has no
   `.git`. The changed files are counted there. One check runs in a tree at a time.
+- What the commit ignores stays in the copy from check to check, also from a check of another
+  commit, and is not counted: `changed_at_start` is 0 over the build output of an earlier
+  commit. `changed_at_start` is counted when the copy is made, before the job waits for its
+  slots.
+- The files of the copy are what the object store of the tree's repository holds under the name
+  of the commit. git does not compare a file's content with its name when it writes the file,
+  and slot does not either.
 - Finding the tree, reading its commit and making the copy start no program that the tree's own
   git settings or files name: no hook, no filter, no file-system monitor. git has 30 s for a
   question about a tree and 10 min for a step of the copy; after that it is stopped and the order
@@ -247,7 +254,8 @@ sends, for at most 10 min, drops it and closes.
   `{"version":1,"order":"look","id":"c-7f3a"}` reads the state `running`, `ended`, `interrupted`
   or `refused`.
 - A caller that goes away does not end its check: the order goes on, and the same order or `look`
-  reads how far it is. After the daemon went away, a command that still runs keeps its order
+  reads how far it is. A caller that closes its sending side and reads on keeps its connection,
+  one of the 16, until its check ended. After the daemon went away, a command that still runs keeps its order
   `running`; when nothing works on the order any more it reads `interrupted`, and the daemon
   starts nothing by itself. The same order then runs the check again from its start, as the same
   job.

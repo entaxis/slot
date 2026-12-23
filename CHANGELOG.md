@@ -6,9 +6,10 @@
   `slot serve` with a settings file `orders.toml` (`--orders-file`, `SLOT_ORDERS_FILE`) listens on
   a loopback address, TLS 1.3 with a certificate asked of every caller. An order is one line with
   an id of the caller's own, the tree, the full commit and the name of a check; the commands of a
-  check are settings. The check runs as a job of the pool in a copy of the commit. The same order
-  again reads the first answer, also after a kill of the caller or the daemon. Off without the
-  file. See "A program orders a check" in the agent integration page.
+  check are settings, and each check says whether it needs the daemon's sandbox (`sandbox = true`
+  or `false`). The check runs as a job of the pool in a copy of the commit. The same order again
+  reads the first answer, also after a kill of the caller or the daemon. Off without the file;
+  needs git 2.45 or newer. See "A program orders a check" in the agent integration page.
 - A job's number is given once in a state directory. The daemon writes the highest number it gave
   to `<state-dir>/last-job-id` before the job uses it, and a daemon that starts gives numbers above
   it and above every number in the job log.
