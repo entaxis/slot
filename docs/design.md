@@ -809,7 +809,9 @@ with these differences:
 
 - The FIFO is reopened by path (`Pool::adopt`), not passed as a descriptor; the state carries
   size, reserve and `held_back`. The jobserver reader polls with a 100 ms timeout on a
-  non-blocking descriptor, so `Pool::pause` stops it between two tokens.
+  non-blocking descriptor, so `Pool::pause` stops it between two tokens. A poll the system
+  refuses, as it does under a limit of open files of 0, does not end the reader: the daemon says
+  so once in its journal, and the reader waits the 100 ms and reads the descriptor without it.
 - Pumps poll their pipe with a 100 ms timeout and return the pipe when paused. Client writers
   keep serialized frames in a byte buffer and write what the socket takes; a handover takes the
   unsent bytes (`Conn.pending`), so a client blocked on a full socket costs nothing and no frame

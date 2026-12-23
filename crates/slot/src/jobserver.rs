@@ -1135,6 +1135,8 @@ impl Pool {
 
     fn reader(&self) {
         let mut buf = [0u8; 1];
+        // Whether the last look was refused: said once, until one is not.
+        let mut refused = false;
         loop {
             {
                 let mut inner = self.inner.lock().expect("jobserver lock");
@@ -1158,10 +1160,24 @@ impl Pool {
                     inner = self.wake.wait(inner).expect("jobserver wait");
                 }
             }
+            // A look the system refuses does not end the reader. It waits
+            // as long as a look lasts and reads without one: the FIFO does
+            // not block, so the read says whether a token is there.
             match (self.look)(&self.file) {
-                Ok(false) | Err(nix::errno::Errno::EINTR) => continue,
-                Ok(true) => {}
-                Err(_) => return,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Ok(token) => {
+                    refused = false;
+                    if !token {
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    if !refused {
+                        eprintln!("slot: jobserver: poll: {e}; tokens are read without it");
+                    }
+                    refused = true;
+                    std::thread::sleep(Duration::from_millis(u64::from(READ_POLL_MS)));
+                }
             }
             match (&self.file).read(&mut buf) {
                 Ok(1) => {}
