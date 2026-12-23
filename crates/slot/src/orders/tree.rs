@@ -404,6 +404,7 @@ pub fn changed(home: &Path, lock: &File, limits: Limits) -> Result<u64, String> 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
 
     use super::super::settings::Repository;
     use super::*;
@@ -550,6 +551,42 @@ mod tests {
         assert!(!own.join("left").exists());
         assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), then);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n");
+    }
+
+    /// Gives the directory `dir` the rights `mode`.
+    fn rights(dir: &Path, mode: u32) {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(dir, mode).unwrap();
+    }
+
+    #[test]
+    fn a_directory_without_the_right_to_write_and_one_without_any_right_leave_the_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let (repo, commit) = repository(&root);
+        let held = held(&repo, Limits::default()).unwrap();
+        let home = root.join("home");
+        assert_eq!(renewed(&home, &held, &commit), Ok(0));
+        let copy = copy(&home);
+        // What a check leaves: a directory without the right to write and
+        // one without any right, each with a file in it.
+        let (closed, dark) = (copy.join("closed"), copy.join("dark"));
+        for dir in [&closed, &dark] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("in"), "x\n").unwrap();
+        }
+        rights(&closed, 0o555);
+        rights(&dark, 0o000);
+        let again = renewed(&home, &held, &commit);
+        // The directory of the test can be removed, whatever became of
+        // the two.
+        for dir in [&closed, &dark] {
+            if dir.is_dir() {
+                rights(dir, 0o755);
+            }
+        }
+        assert_eq!(again, Ok(0));
+        assert!(!closed.exists() && !dark.exists());
     }
 
     #[test]

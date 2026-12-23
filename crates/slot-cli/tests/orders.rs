@@ -2365,3 +2365,36 @@ fn a_check_without_a_free_descriptor_at_its_start_is_refused_and_the_same_order_
     assert_eq!(parsed(&s.ask(&ask)), want, "{}", s.log());
     assert_eq!(s.lines("runs"), 1);
 }
+
+/// The command of a check that leaves in its copy a directory without the
+/// right to write and one without any right, each with a file in it.
+const CLOSED: &str = r#"echo run >> "$d/runs"
+mkdir closed dark
+echo x > closed/in
+echo x > dark/in
+chmod 555 closed
+chmod 000 dark"#;
+
+#[test]
+fn a_check_after_one_that_left_directories_without_rights_runs_in_a_copy_of_the_commit() {
+    let s = Service::start(&[("closed", CLOSED), ("noted", NOTED)]);
+    let first = s.ask(&check("o-1", "t1", &s.commit, "closed"));
+    let copy = s.root().join("state/orders-1/trees/t1/copy");
+    let (closed, dark) = (copy.join("closed"), copy.join("dark"));
+    let left = closed.is_dir() && dark.is_dir();
+    let next = s.ask(&check("o-2", "t1", &s.commit, "noted"));
+    // The directory of the test can be removed, whatever became of the two.
+    for dir in [&closed, &dark] {
+        if dir.is_dir() {
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(dir, mode).unwrap();
+        }
+    }
+    assert_eq!(state_of(&first), "ended", "{}", s.log());
+    assert!(left, "the first check left no such directories");
+    // The next check runs in a copy that is the commit again.
+    let want = ended("check", "o-2", job_of(&first) + 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&next), want, "{}", s.log());
+    assert!(!closed.exists() && !dark.exists());
+    assert_eq!(s.lines("runs"), 2);
+}
