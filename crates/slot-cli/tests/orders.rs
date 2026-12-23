@@ -2040,3 +2040,28 @@ fn each_git_command_of_the_service_has_settings_of_its_own_and_no_variable_of_th
         }
     }
 }
+
+/// As [`LEFT`], and the process it leaves keeps the lock of the order: the
+/// standard input of the command, held as its descriptor 3.
+const LEFT_WITH_THE_LOCK: &str = r#"echo run >> "$d/runs"
+until [ -e "$d/go" ] || [ ! -d "$d" ]; do sleep 0.01; done
+exec 3<&0
+(until [ -e "$d/gone" ] || [ ! -d "$d" ]; do sleep 0.01; done) &"#;
+
+#[test]
+fn the_result_of_a_handed_over_check_is_saved_while_a_process_it_left_holds_the_lock() {
+    let s = Service::start(&[("left", LEFT_WITH_THE_LOCK)]);
+    let ask = check("o-1", "t1", &s.commit, "left");
+    let mut caller = s.caller();
+    caller.send(&ask);
+    s.until("the check to start", || s.lines("runs") == 1);
+    s.reload();
+    s.await_next();
+    // The command ends; the process it left runs on and holds the lock.
+    s.release();
+    s.await_state("o-1", "ended");
+    let want = ended("look", "o-1", 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&s.ask(&look("o-1"))), want, "{}", s.log());
+    assert_eq!(s.lines("runs"), 1);
+    std::fs::write(s.root().join("gone"), "").unwrap();
+}

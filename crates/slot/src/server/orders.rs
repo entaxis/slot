@@ -322,10 +322,12 @@ impl Orders {
         let at_start = at_start.map_err(|e| format!("{AT_START}: {e}"));
         // The command ended and gave the lock of the order back: git that
         // counts the changed files holds it now. Taken under the lock of
-        // the rows, as every look at it is.
+        // the rows, as every look at it is. A process the command left may
+        // still hold the lock: git then gets the file without it, and the
+        // result is saved all the same.
         let lock = {
             let _rows = self.store.lock().expect("orders lock");
-            self.lock(id)
+            self.lock(id).or_else(|_| File::open(self.lock_path(id)))
         };
         let counted = at_start.and_then(|text| {
             let at_start = text.trim().parse::<u64>();

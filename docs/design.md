@@ -2452,8 +2452,9 @@ answer of each is saved, and a reload hands over (§ 15.2) when none is left, af
 or falls back to the bounded hold, which re-executes when none is left. A check that runs goes
 over with its job. The next process holds its id from its first moment: the order reads `running`
 until that process saw the job end and saved the result, also in the time between the exit of the
-command and the end of its job, when the lock file is free. A check whose job is queued at a
-reload is not handed on; its order reads `interrupted`.
+command and the end of its job, when the lock file is free. A process the command left may hold
+the lock file past the end of the job: the changed files are counted and the result is saved all
+the same. A check whose job is queued at a reload is not handed on; its order reads `interrupted`.
 
 **The copy.** The check runs in `<state-dir>/orders-1/trees/<tree>/copy`, not in the tree. In the
 tree the daemon runs `git rev-parse --verify HEAD^{commit}` and `git rev-parse
