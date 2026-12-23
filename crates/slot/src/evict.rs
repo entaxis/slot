@@ -29,6 +29,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -618,7 +619,7 @@ fn workspace_root(dir: &Path) -> Option<PathBuf> {
     let mut workspace = None;
     let mut d = Some(dir);
     while let Some(p) = d {
-        if let Ok(s) = std::fs::read_to_string(p.join("Cargo.toml")) {
+        if let Some(s) = read_small(&p.join("Cargo.toml")) {
             nearest.get_or_insert_with(|| p.to_path_buf());
             if s.lines().any(|l| l.trim() == "[workspace]") {
                 workspace = Some(p.to_path_buf());
@@ -656,7 +657,16 @@ pub fn is_target_dir(p: &Path) -> bool {
     if !m.is_dir() {
         return false;
     }
-    std::fs::read_to_string(p.join("CACHEDIR.TAG")).is_ok_and(|s| s.starts_with(CACHEDIR_SIGNATURE))
+    read_small(&p.join("CACHEDIR.TAG")).is_some_and(|s| s.starts_with(CACHEDIR_SIGNATURE))
+}
+
+/// The text of the plain file `p`, at most its first 16 MiB.
+fn read_small(p: &Path) -> Option<String> {
+    let mut s = String::new();
+    crate::cargo_lock::open_plain(p)
+        .and_then(|f| f.take(16 << 20).read_to_string(&mut s))
+        .ok()?;
+    Some(s)
 }
 
 /// Bytes under `p`, not following symlinks or leaving its filesystem.

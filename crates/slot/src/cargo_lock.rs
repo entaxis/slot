@@ -14,7 +14,9 @@
 //! it sees the lock of a build in a sandbox too, which the job's process
 //! tree does not show.
 
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 /// The lock files of a profile directory that cargo holds exclusively while
@@ -70,7 +72,7 @@ pub fn held(target: &Path) -> bool {
 fn profile_held(dir: &Path) -> Option<bool> {
     let mut found = None;
     for name in LOCK_FILES {
-        let Ok(f) = File::open(dir.join(name)) else {
+        let Ok(f) = open_plain(&dir.join(name)) else {
             continue;
         };
         if locked(&f) {
@@ -79,6 +81,19 @@ fn profile_held(dir: &Path) -> Option<bool> {
         found = Some(false);
     }
     found
+}
+
+/// Opens the file `path` for reading when it is a plain file. Does not wait.
+pub fn open_plain(path: &Path) -> io::Result<File> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open(path)?;
+    if f.metadata()?.is_file() {
+        Ok(f)
+    } else {
+        Err(io::Error::other("not a plain file"))
+    }
 }
 
 /// Whether another open of `f`'s file holds it exclusively. An error other

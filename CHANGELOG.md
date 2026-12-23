@@ -8,6 +8,7 @@
   that does not fit ends with `not run` and exit 125, and the gate's journal or the client's output
   says why. After you replace the directory, restart the gate.
 - A gated client ends as soon as its job does, also before its command started.
+- The daemon reads `Cargo.toml` and cargo's lock files when they are plain files.
 
 ## 0.66.0 — 2026-12-22
 

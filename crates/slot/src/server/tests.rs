@@ -8437,6 +8437,12 @@ fn held(cwd: &Path, argv: &[&str], held: &[&str], env: Vec<String>) -> Request {
     }
 }
 
+/// [`collect`] that stops after 10 s without a frame (`code` -999).
+fn collect_within(c: UnixStream) -> Res {
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    collect(c)
+}
+
 /// The variables of a gated job are data for its client: the process the
 /// daemon starts reads them from its standard input and has none of them.
 #[test]
@@ -8498,6 +8504,25 @@ fn a_gated_client_makes_its_own_directories() {
     let r = run(&f, held(&tree, &["true"], &["cargo", "build"], env));
     assert_eq!(r.code, 0, "{r:?}");
     assert!(!named.exists());
+}
+
+/// The daemon reads `Cargo.toml` and cargo's lock files when they are plain
+/// files; the job starts either way.
+#[test]
+fn the_daemon_reads_plain_files_of_cargo() {
+    for name in ["Cargo.toml", "target/debug/.cargo-build-lock"] {
+        let f = start(1);
+        let tree = f.root.join("tree");
+        std::fs::create_dir_all(tree.join("target/debug")).unwrap();
+        if name != "Cargo.toml" {
+            std::fs::write(tree.join("Cargo.toml"), "[workspace]\n").unwrap();
+        }
+        nix::unistd::mkfifo(&tree.join(name), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let env = vec![format!("PATH={}", std::env::var("PATH").unwrap())];
+        let req = held(&tree, &["true"], &["cargo", "build"], env);
+        let r = collect_within(send(&f.socket, req));
+        assert_eq!(r.code, 0, "{name}: {r:?}");
+    }
 }
 
 /// The target directory a gated job builds into goes with it through a
