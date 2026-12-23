@@ -774,7 +774,8 @@ impl Orders {
     /// the id is saved, and the row before the job. git is asked about the
     /// tree first ([`Self::ask_git`]), by one order of that tree at a time;
     /// an order of another tree does not wait for it. What follows is done
-    /// for one order at a time and waits for nothing.
+    /// for one order at a time and waits for no process and no caller, only
+    /// for the write of a row.
     async fn admit(self: &Arc<Self>, server: &Arc<Server>, id: &str, check: &Check) -> Admitted {
         let refuse =
             |refusal: &str| Admitted::Answer(frame::refusal(Some(frame::CHECK), Some(id), refusal));

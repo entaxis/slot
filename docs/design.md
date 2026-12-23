@@ -2425,11 +2425,12 @@ form of each field; a known id (the first answer again, `running`, or `id-has-ot
 git names no commit in it; `check-unknown`; `commit-not-held`, which is saved for an id without a
 job; `pool-cannot-take`; then the row of the id is saved and the job is made. git is asked which
 commit the tree holds by one order of that tree at a time, and an order of another tree does not
-wait for it; the steps after it are done for one order at a time and wait for nothing. The
-question of a tree and one of 16 places belong to the git process that asks, which runs on a
-thread of its own outside the runtime: a caller that goes away frees neither before that git has
-ended, and with the 16 places taken an order is `pool-cannot-take`. The end of a job of the pool
-shares no thread and no lock with these processes.
+wait for it; the steps after it are done for one order at a time and wait for no process and no
+caller, only for the write of a row. The question of a tree and one of 16 places belong to the
+git process that asks, which runs on a thread of its own outside the runtime: a caller that goes
+away frees neither before that git has ended, and with the 16 places taken an order is
+`pool-cannot-take`. The end of a job of the pool shares no thread and no lock with these
+processes.
 
 **The rows.** `<state-dir>/orders-1.jsonl`, one write and one `fdatasync` per line, never
 trimmed. A row is saved with the job number kept for its check before the job is made; a second
