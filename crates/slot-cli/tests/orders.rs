@@ -2722,3 +2722,43 @@ fn a_daemon_with_a_test_variable_says_its_name_and_the_limit_that_results() {
     ];
     assert_eq!(said, want, "{log}");
 }
+
+#[test]
+fn a_copy_that_is_a_link_is_refused_and_nothing_is_removed_where_it_leads() {
+    let s = Service::start_wrapped(&[("noted", NOTED)], Options::default());
+    // A repository of the test with a commit and a file that no commit
+    // holds. The copy of `t1` is a link to it.
+    let other = s.root().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "main"]);
+    std::fs::write(other.join("a.txt"), "1\n").unwrap();
+    git(&other, &["add", "a.txt"]);
+    git(&other, &["commit", "-q", "-m", "one"]);
+    let kept = git(&other, &["rev-parse", "HEAD"]);
+    std::fs::write(other.join("left.txt"), "left\n").unwrap();
+    let home = s.root().join("state/orders-1/trees/t1");
+    std::fs::create_dir_all(&home).unwrap();
+    let link = home.join("copy");
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    let before = s.git_calls().len();
+    let answer = s.ask(&check("o-1", "t1", &s.commit, "noted"));
+    // That repository has its `.git`, its commit and that file.
+    assert!(other.join(".git").is_dir(), "{}", s.log());
+    assert_eq!(git(&other, &["rev-parse", "HEAD"]), kept);
+    let left = std::fs::read_to_string(other.join("left.txt"));
+    assert_eq!(left.ok().as_deref(), Some("left\n"));
+    // The order is refused, and the daemon's log names the id and the link.
+    let want = refused("check", "o-1", "service-failed");
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    let said = said_of(&s, "o-1");
+    assert!(said.contains(link.to_str().unwrap()), "{said}");
+    // git was asked about the tree and started for nothing else, and no
+    // command ran.
+    let calls = s.git_calls();
+    let more = calls.iter().skip(before);
+    let more: Vec<_> = more.map(|(dir, args, _)| (dir, args)).collect();
+    let asked = more.iter().all(|(_, args)| args.contains("rev-parse"));
+    assert!(asked, "{more:?}");
+    assert_eq!(s.lines("runs"), 0, "a command ran");
+    assert!(s.job_log().is_empty(), "{:?}", s.job_log());
+}

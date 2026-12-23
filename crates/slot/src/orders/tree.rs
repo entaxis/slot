@@ -715,6 +715,80 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_that_is_a_link_is_refused_and_nothing_is_removed_where_it_leads() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let (repo, commit) = repository(&root);
+        let held = held(&repo, Limits::default()).unwrap();
+        // The copy is a link to a repository with a commit and a file that
+        // no commit holds.
+        std::fs::write(repo.join("left.txt"), "left\n").unwrap();
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let link = copy(&home);
+        std::os::unix::fs::symlink(&repo, &link).unwrap();
+        let refused = renewed(&home, &held, &commit);
+        // That repository has its `.git`, its commit and that file.
+        assert!(repo.join(".git").is_dir(), "{refused:?}");
+        assert_eq!(fixture(&repo, &["rev-parse", "HEAD"]), commit);
+        let left = std::fs::read_to_string(repo.join("left.txt"));
+        assert_eq!(left.ok().as_deref(), Some("left\n"));
+        // The reason names the link, and nothing was made beside it.
+        let refused = refused.unwrap_err();
+        assert!(refused.contains(link.to_str().unwrap()), "{refused}");
+        assert!(!home.join("git").exists());
+        // The changed files are not counted where it leads either.
+        let counted = counted(&home).unwrap_err();
+        assert!(counted.contains(link.to_str().unwrap()), "{counted}");
+    }
+
+    #[test]
+    fn a_home_of_a_tree_that_is_a_link_is_refused_and_nothing_is_removed_where_it_leads() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let (repo, commit) = repository(&root);
+        let held = held(&repo, Limits::default()).unwrap();
+        // The home is a link to a directory with a `git` and a `copy` of
+        // its own, each with a file.
+        let place = root.join("place");
+        for kept in ["git", "copy"] {
+            std::fs::create_dir_all(place.join(kept)).unwrap();
+            std::fs::write(place.join(kept).join("kept"), "kept\n").unwrap();
+        }
+        let home = root.join("home");
+        std::os::unix::fs::symlink(&place, &home).unwrap();
+        let refused = renewed(&home, &held, &commit);
+        for kept in ["git", "copy"] {
+            let found = std::fs::read_to_string(place.join(kept).join("kept"));
+            assert_eq!(found.ok().as_deref(), Some("kept\n"), "{kept}");
+        }
+        // The reason names the link, and the changed files are not counted
+        // where it leads either.
+        let refused = refused.unwrap_err();
+        assert!(refused.contains(home.to_str().unwrap()), "{refused}");
+        let counted = counted(&home).unwrap_err();
+        assert!(counted.contains(home.to_str().unwrap()), "{counted}");
+    }
+
+    #[test]
+    fn a_file_in_the_place_of_the_copy_is_refused_before_anything_is_made() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let (repo, commit) = repository(&root);
+        let held = held(&repo, Limits::default()).unwrap();
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let file = copy(&home);
+        std::fs::write(&file, "a file\n").unwrap();
+        // The reason names the file. It stays, and nothing is made beside
+        // it.
+        let refused = renewed(&home, &held, &commit).unwrap_err();
+        assert!(refused.contains(file.to_str().unwrap()), "{refused}");
+        assert!(!home.join("git").exists());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a file\n");
+    }
+
+    #[test]
     fn a_program_that_does_not_start_or_does_not_end_gives_no_answer() {
         let limit = Duration::from_millis(200);
         let gone = run(&mut Command::new("/no/such/program"), "a test", limit);
