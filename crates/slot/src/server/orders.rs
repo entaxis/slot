@@ -154,7 +154,7 @@ impl Orders {
             eprintln!("slot: orders: {why}; no order is taken");
             return None;
         }
-        match Self::open(path, &cfg.state_dir) {
+        match Self::open(path, cfg) {
             Ok(orders) => Some(Arc::new(orders)),
             Err(why) => {
                 let path = path.display();
@@ -164,8 +164,19 @@ impl Orders {
         }
     }
 
-    fn open(path: &Path, state_dir: &Path) -> Result<Self, String> {
+    fn open(path: &Path, cfg: &Config) -> Result<Self, String> {
+        let state_dir = &cfg.state_dir;
         let settings = Settings::load(path)?;
+        // A check that asks for a sandbox runs under a daemon that runs
+        // every job in one, and under no other.
+        if cfg.sandbox.is_none()
+            && let Some(check) = settings.wants_sandbox()
+        {
+            let how = "`slot serve --sandbox`";
+            return Err(format!(
+                "{check}: sandbox = true, and the daemon has no sandbox ({how})"
+            ));
+        }
         let config = tls::server_config(&settings)?;
         let dir = state_dir.join("orders-1");
         for sub in ["locks", "trees"] {

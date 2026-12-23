@@ -172,6 +172,7 @@ trees = "/srv/trees/app"
 
 [repository.app.check.clippy]
 argv = ["cargo", "clippy", "--workspace", "--locked", "--", "-D", "warnings"]
+sandbox = true
 env = ["PATH", "HOME"]
 timeout = "45m"
 priority = "low"
@@ -198,6 +199,11 @@ priority = "low"
   `NEXTEST_TEST_THREADS` and `GOMAXPROCS`, for a go command `GOFLAGS`, and under `slot serve
   --sandbox` `SLOT_SANDBOX` and `TMPDIR`. `timeout`, `priority` and `needs` are those of a job
   (`slot --timeout`, `--priority`, `--needs`).
+- A check runs the commit's own code: its build scripts, its tests, whatever the command starts.
+  So each check says `sandbox = true` or `sandbox = false`; the key has no default. `true` is for
+  a daemon that [runs every job in a sandbox](remote-builds.md#run-every-job-in-a-sandbox): under
+  a daemon without one the service stays off. `false` lets the check run as the daemon's user
+  where the daemon has no sandbox.
 - With `slot serve --memory-max`, `systemd-run --user` starts the command of a check in its
   scope. It gets the daemon's `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` to find the user
   bus; the command starts without them unless `env` names them.

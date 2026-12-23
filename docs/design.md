@@ -2464,6 +2464,12 @@ the service stays off: git and a check's command are found by it in the director
 a copy. The daemon runs no other git command in a copy: the job of a check has no project, so
 none is asked of git there.
 
+**The sandbox.** A check runs the code of the commit. Each check of the settings says `sandbox =
+true` or `false`, and a file with a check that says neither does not load. With one check that
+says `true` under a daemon started without `--sandbox` (§ 27) the service stays off, so such a
+check never runs outside a sandbox. `false` is the owner's word that the check may run as the
+daemon's user; under a daemon with a sandbox it runs in it like every job.
+
 **The job.** A request of the daemon's own with the check's `argv`, the copy as its directory,
 the variables the check's `env` names and no other of the daemon's, and a reason that keeps it on
 this host. The daemon's user may cancel it. Under `--memory-max` the launcher `systemd-run

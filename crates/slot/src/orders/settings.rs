@@ -13,6 +13,7 @@
 //!
 //! [repository.app.check.clippy]
 //! argv = ["cargo", "clippy", "--workspace", "--locked", "--", "-D", "warnings"]
+//! sandbox = true
 //! env = ["PATH", "HOME"]
 //! timeout = "45m"
 //! priority = "low"
@@ -59,6 +60,8 @@ struct RepositoryTable {
 #[serde(deny_unknown_fields)]
 struct CheckTable {
     argv: Vec<String>,
+    /// Said by every check: the key has no default.
+    sandbox: bool,
     #[serde(default)]
     env: Vec<String>,
     #[serde(default)]
@@ -103,6 +106,9 @@ pub struct Repository {
 pub struct Check {
     /// The command, started without a shell.
     pub argv: Vec<String>,
+    /// Whether the check runs under a daemon that runs every job in a
+    /// sandbox, and under no other.
+    pub sandbox: bool,
     /// The names of the variables the command takes over from the
     /// daemon's environment. It gets no other of them.
     pub env: Vec<String>,
@@ -123,6 +129,14 @@ pub fn default_path() -> PathBuf {
 }
 
 impl Settings {
+    /// The first check that asks for a sandbox, as the key of its table.
+    pub fn wants_sandbox(&self) -> Option<String> {
+        self.repositories.iter().find_map(|(name, repository)| {
+            let wants = repository.checks.iter().find(|(_, check)| check.sandbox);
+            wants.map(|(check, _)| format!("repository.{name}.check.{check}"))
+        })
+    }
+
     /// Reads the settings file `path`.
     pub fn load(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
@@ -208,6 +222,7 @@ impl CheckTable {
         let needs = crate::devices::parse_needs(&self.needs);
         Ok(Check {
             argv: self.argv,
+            sandbox: self.sandbox,
             env: self.env,
             timeout_s,
             priority: self.priority.unwrap_or_default(),
@@ -255,9 +270,14 @@ mod tests {
             "{HEAD}\n[repository.app]\ntrees = \"/srv/trees/app\"\n\n\
              [repository.app.check.clippy]\nargv = [\"cargo\", \"clippy\"]\n\
              env = [\"PATH\", \"HOME\"]\ntimeout = \"45m\"\npriority = \"low\"\n\
-             needs = [\"gpu\"]\n\n[repository.app.check.unit]\nargv = [\"cargo\", \"test\"]\n"
+             needs = [\"gpu\"]\nsandbox = true\n\n\
+             [repository.app.check.unit]\nargv = [\"cargo\", \"test\"]\nsandbox = false\n"
         );
         let s = Settings::parse(&text).unwrap();
+        assert_eq!(
+            s.wants_sandbox().as_deref(),
+            Some("repository.app.check.clippy")
+        );
         assert_eq!(s.listen, "127.0.0.1:7412".parse().unwrap());
         assert_eq!(s.client_name, "caller.test");
         let app = &s.repositories["app"];
@@ -268,11 +288,30 @@ mod tests {
         assert_eq!(clippy.timeout_s, Some(45 * 60));
         assert_eq!(clippy.priority, Priority::Low);
         assert_eq!(clippy.needs, ["gpu"]);
+        assert!(clippy.sandbox);
         // A check without them takes over no variable and has the job's
         // defaults.
         let unit = &app.checks["unit"];
         assert_eq!(unit.env, [""; 0]);
         assert_eq!((unit.timeout_s, unit.priority), (None, Priority::Normal));
+        assert!(!unit.sandbox);
+    }
+
+    #[test]
+    fn a_check_says_whether_it_needs_a_sandbox() {
+        let check = |body: &str| {
+            let text = format!(
+                "{HEAD}[repository.app]\ntrees = \"/t\"\n[repository.app.check.unit]\n\
+                 argv = [\"true\"]\n{body}"
+            );
+            Settings::parse(&text)
+        };
+        let why = check("").unwrap_err();
+        assert!(why.contains("missing field `sandbox`"), "{why}");
+        assert!(check("sandbox = \"yes\"\n").is_err());
+        assert_eq!(check("sandbox = false\n").unwrap().wants_sandbox(), None);
+        let wants = check("sandbox = true\n").unwrap().wants_sandbox();
+        assert_eq!(wants.as_deref(), Some("repository.app.check.unit"));
     }
 
     #[test]
@@ -307,6 +346,7 @@ mod tests {
             );
             Settings::parse(&text)
         };
+        let check = |name: &str, body: &str| check(name, &format!("sandbox = false\n{body}"));
         assert!(check("unit", "argv = [\"true\"]").is_ok());
         // A name that no order could carry.
         assert!(check("Unit", "argv = [\"true\"]").is_err());

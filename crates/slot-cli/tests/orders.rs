@@ -441,7 +441,8 @@ const NOT_TAKEN: &str = "SLOT_TEST_NOT_TAKEN";
 /// The settings of the service: its listener, its certificates and the
 /// name of the caller, and the repository `demo` with the folder of its
 /// trees and its checks, each a name and a shell command. A check takes
-/// over `PATH` and [`TAKEN`] from the daemon's environment.
+/// over `PATH` and [`TAKEN`] from the daemon's environment and says that it
+/// runs without a sandbox.
 fn settings(
     root: &Path,
     addr: SocketAddr,
@@ -469,7 +470,11 @@ fn settings(
                 .check_lines
                 .iter()
                 .filter(|(check, _)| check == name);
-            let more: String = more.map(|(_, lines)| lines.as_str()).collect();
+            let mut more: String = more.map(|(_, lines)| lines.as_str()).collect();
+            // A check runs without a sandbox unless its lines say otherwise.
+            if !more.contains("sandbox") {
+                more.push_str("sandbox = false\n");
+            }
             format!(
                 "\n[repository.demo.check.{name}]\nargv = {argv}\n\
                  env = [\"PATH\", \"{TAKEN}\"]\n{more}"
@@ -1691,4 +1696,21 @@ fn the_launcher_of_a_memory_limit_has_the_bus_of_the_daemon_and_the_command_has_
         let start = format!("{name}=");
         assert!(!command.lines().any(|l| l.starts_with(&start)), "{command}");
     }
+}
+
+/// Lines for the table of a check that say nothing on its sandbox.
+const NOT_SAID: &str = "# sandbox: not said\n";
+
+#[test]
+fn a_check_that_does_not_say_whether_it_runs_in_a_sandbox_leaves_the_listener_off() {
+    let silent = Options::default().check("noted", NOT_SAID);
+    let s = Service::start_with(&[("noted", NOTED)], silent, |_, _| {});
+    s.assert_no_order_is_taken("missing field `sandbox`");
+}
+
+#[test]
+fn a_check_for_a_sandbox_under_a_daemon_without_one_leaves_the_listener_off() {
+    let wanted = Options::default().check("noted", "sandbox = true\n");
+    let s = Service::start_with(&[("noted", NOTED)], wanted, |_, _| {});
+    s.assert_no_order_is_taken("the daemon has no sandbox");
 }
