@@ -50,6 +50,13 @@ pub fn cached(cwd: &Path) -> Option<String> {
     CACHE.lock().expect("project cache").get(cwd).cloned()
 }
 
+/// Names the project of the directory `cwd` without running git: [`cached`]
+/// and [`resolve`] return `project` for it from then on.
+pub fn set(cwd: &Path, project: &str) {
+    let mut known = CACHE.lock().expect("project cache");
+    known.insert(cwd.to_path_buf(), project.to_string());
+}
+
 /// The project of the directory `cwd`, from git and `.slot.toml`; cached per
 /// directory for the life of the process. Empty when `cwd` is not in a git
 /// repository with a remote.
@@ -94,6 +101,16 @@ fn lookup(cwd: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_directory_whose_project_is_named_is_not_asked_of_git() {
+        // A directory that is not there: git could say nothing about it.
+        let dir = Path::new("/nonexistent/a-directory-of-a-test");
+        assert_eq!(cached(dir), None);
+        set(dir, "named");
+        assert_eq!(cached(dir).as_deref(), Some("named"));
+        assert_eq!(resolve(dir), "named");
+    }
 
     #[test]
     fn the_namespace_is_every_segment_but_the_repository() {

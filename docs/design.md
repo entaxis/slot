@@ -2452,7 +2452,8 @@ time to end in, 30 s for a question about a tree and 10 min for a command on the
 the group is stopped and the order is `service-failed`, as it is when git does not start; a tree
 in which git names no commit is `tree-unknown`. The daemon's `PATH` has absolute entries alone, or
 the service stays off: git and a check's command are found by it in the directory of a tree and of
-a copy.
+a copy. The daemon runs no other git command in a copy: the job of a check has no project, so
+none is asked of git there.
 
 **The job.** A request of the daemon's own with the check's `argv`, the copy as its directory,
 the variables the check's `env` names and no other of the daemon's, and a reason that keeps it on

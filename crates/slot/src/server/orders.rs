@@ -625,6 +625,9 @@ impl Orders {
             Ok::<_, String>(at_start)
         });
         let changed_at_start = renewed.await.map_err(|e| e.to_string())??;
+        // The copy is no repository: the project of its job is not asked
+        // of git, and no git command but the service's own runs there.
+        crate::project::set(&tree::copy(&w.home), "");
         // The names the check takes over from the daemon's environment,
         // and nothing else of it.
         let taken = w.named.env.iter().filter_map(|name| {
