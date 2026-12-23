@@ -322,7 +322,8 @@ fn own_settings(hex: usize) -> String {
 /// Runs a git command on the copy in `home`, read through slot's own git
 /// directory beside it. git holds `lock`, the lock file of the order, as
 /// its standard input: while it works on the copy, the order reads
-/// `running`. A lock that cannot be handed to git fails the command.
+/// `running`. A lock that cannot be handed to git fails the command. The
+/// reason of a git that gave no answer names the directory of the copy.
 fn on_copy(
     home: &Path,
     lock: &File,
@@ -332,11 +333,14 @@ fn on_copy(
 ) -> Result<Vec<u8>, String> {
     let lock = lock.try_clone();
     let lock = lock.map_err(|e| format!("{what}: the lock of the order for git: {e}"))?;
-    let mut c = git(&copy(home));
+    let copy = copy(home);
+    let mut c = git(&copy);
     c.args(["--git-dir=../git", "--work-tree=."])
         .args(args)
         .stdin(Stdio::from(lock));
-    run(&mut c, what, limit).map_err(|e| e.why().to_string())
+    let answer = run(&mut c, what, limit);
+    let at = copy.display();
+    answer.map_err(|e| format!("{} (the copy is `{at}`)", e.why()))
 }
 
 /// Removes `path`, whatever it is; nothing to remove is no error.

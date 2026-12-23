@@ -243,7 +243,9 @@ sends, for at most 10 min, drops it and closes.
   other change is undone. The copy has no `.git`. The changed files are counted there. One
   check runs in a tree at a time. A directory that a check left without the right to write or
   read is emptied all the same: the daemon gives its user the rights on it first, and follows
-  no link for that.
+  no link for that. When git cannot bring the copy back to the commit, the order is refused with
+  `service-failed` and the daemon's standard error names the directory of the copy: whoever
+  runs the daemon deletes that directory, and the next order makes it new.
 - Files that a `.gitignore` in the copy ignores stay from one check to the next, also when an
   earlier check wrote that `.gitignore`. So does the content of a submodule's directory. What
   the `.gitignore` files of the commit ignore is not counted: `changed_at_start` is 0 over the
