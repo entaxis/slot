@@ -554,6 +554,12 @@ impl Options {
         self
     }
 
+    /// Without the variable `name` in the daemon's environment.
+    fn without(mut self, name: &str) -> Self {
+        self.env.push((name.to_string(), None));
+        self
+    }
+
     /// With `lines` in the table of the check `name`.
     fn check(mut self, name: &str, lines: &str) -> Self {
         self.check_lines.push((name.to_string(), lines.to_string()));
@@ -1869,6 +1875,38 @@ fn a_check_for_a_sandbox_under_a_daemon_without_one_leaves_the_listener_off() {
     let wanted = Options::default().check("noted", "sandbox = true\n");
     let s = Service::start_with(&[("noted", NOTED)], wanted, |_, _| {});
     s.assert_no_order_is_taken("the daemon has no sandbox");
+}
+
+/// The command of a check that notes in the file `sandbox` of its working
+/// directory what `SLOT_SANDBOX` says, and tries to write the file
+/// `outside` in the test's directory.
+const CONFINED: &str = r#"echo "$SLOT_SANDBOX" > sandbox
+echo x > "$d/outside" 2>/dev/null
+true"#;
+
+#[test]
+fn a_check_for_a_sandbox_under_a_daemon_with_one_runs_in_it() {
+    // Where no sandbox can be made, a daemon does not start with one.
+    if let Err(e) = slot::sandbox::Sandbox::find(Vec::new(), false) {
+        eprintln!("a_check_for_a_sandbox_under_a_daemon_with_one_runs_in_it: skipped: {e:#}");
+        return;
+    }
+    // `--sandbox` and a view of trees do not go together.
+    let wanted = Options::default()
+        .arg("--sandbox")
+        .check("in", "sandbox = true\n")
+        .without("SLOT_TREE_VIEW");
+    let s = Service::start_with(&[("in", CONFINED)], wanted, |_, _| {});
+    s.ready();
+    // The file the command left in its copy is one changed file.
+    let answer = s.ask(&check("o-1", "t1", &s.commit, "in"));
+    let want = ended("check", "o-1", 1, &s.commit, 0, 1, 0);
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    let copy = s.root().join("state/orders-1/trees/t1/copy");
+    let said = std::fs::read_to_string(copy.join("sandbox")).unwrap();
+    assert_eq!(said.trim(), "bwrap", "{}", s.log());
+    // What it wrote outside its copy is not in the test's directory.
+    assert!(!s.root().join("outside").exists(), "{}", s.log());
 }
 
 /// A program named `git` for the daemon of a test that says it is git
