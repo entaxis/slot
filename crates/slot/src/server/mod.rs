@@ -583,6 +583,9 @@ enum Output {
 
 struct Inner {
     next_id: i64,
+    /// The file of the state directory that holds `next_id`
+    /// ([`LAST_JOB_ID`]).
+    numbers: File,
     active: BTreeMap<i64, Live>,
     done: VecDeque<Done>,
     /// Jobs this node ended over the last 25 hours, from the whole job log.
@@ -648,6 +651,20 @@ struct Inner {
     psi_cpu: f64,
 }
 
+impl Inner {
+    /// Gives the next job number, written to the state directory before a
+    /// job uses it: the daemon that starts next gives numbers above it,
+    /// whether this one ended or was killed.
+    fn give_id(&mut self) -> i64 {
+        self.next_id += 1;
+        write_last_id(&self.numbers, self.next_id);
+        self.next_id
+    }
+}
+
+/// The file of the state directory with the highest job number given.
+const LAST_JOB_ID: &str = "last-job-id";
+
 /// How long the daemon waits before it takes a connection again, after one
 /// it had no room for.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
@@ -658,6 +675,24 @@ fn no_room(e: &std::io::Error) -> bool {
     use nix::errno::Errno;
     let room = [Errno::EMFILE, Errno::ENFILE, Errno::ENOBUFS, Errno::ENOMEM];
     room.iter().any(|no| e.raw_os_error() == Some(*no as i32))
+}
+
+/// The highest job number written to `path`; 0 without one.
+fn read_last_id(path: &Path) -> i64 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Writes `id` as the highest job number given: 20 digits and a line feed
+/// in one write at the start of the file, so the file holds the old number
+/// or the new one whenever the daemon ends.
+fn write_last_id(file: &File, id: i64) {
+    use std::os::unix::fs::FileExt as _;
+    if let Err(e) = file.write_all_at(format!("{id:020}\n").as_bytes(), 0) {
+        eprintln!("slot: {LAST_JOB_ID}: {e}");
+    }
 }
 
 /// The daemon.
@@ -937,6 +972,17 @@ impl Server {
             }
             h.state.done_output.clear();
         }
+        // Above every number a daemon gave before: the job log has only the
+        // jobs that ended.
+        let numbers_path = cfg.state_dir.join(LAST_JOB_ID);
+        next_id = next_id.max(read_last_id(&numbers_path));
+        let numbers = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&numbers_path)
+            .with_context(|| format!("open {}", numbers_path.display()))?;
+        write_last_id(&numbers, next_id);
         let cores = cfg
             .host_cpus
             .unwrap_or_else(|| procstat::host_cpus() as u32);
@@ -952,6 +998,7 @@ impl Server {
             pool,
             inner: Mutex::new(Inner {
                 next_id,
+                numbers,
                 active: BTreeMap::new(),
                 done,
                 tally,
@@ -2434,8 +2481,7 @@ impl Server {
                 g.resuming.remove(&r.0);
                 r
             } else {
-                g.next_id += 1;
-                (g.next_id, now_ms(), Vec::new())
+                (g.give_id(), now_ms(), Vec::new())
             };
             let expect = g.memory.estimate(&req.repo, &shown, tc.name());
             let expect_cores = self.expected_cores(&g.memory, &req.repo, &shown);

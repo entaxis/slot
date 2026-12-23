@@ -771,6 +771,10 @@ waited for a slot and exited with 3; the directory and client are shortened:
 `peak_rss` are measured from `/proc` for the job's processes. `session` is the agent session that
 started the job, when the client runs inside a Claude Code session (`CLAUDE_CODE_SESSION_ID`).
 
+`id` is the job's number. A number is given once in a state directory: the daemon writes the
+highest number it gave to `<state-dir>/last-job-id` before the job uses it, and a daemon that
+starts gives numbers above it and above every number in the job log.
+
 `compile_server_cpu_s` is CPU time spent for this job inside an sccache server, which runs outside
 the job's process tree. Every job's environment carries `SLOT_JOB=<id>`; sccache passes the
 caller's environment to its compiler processes, so the daemon can attribute them to the job. A

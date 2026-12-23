@@ -326,8 +326,7 @@ impl Server {
                 l.job.phase.clone_from(&t.phase);
                 id
             } else {
-                g.next_id += 1;
-                let id = g.next_id;
+                let id = g.give_id();
                 g.tracked.insert(id, row(id, &req, &t, now_ms()));
                 g.tracked_clients.insert(
                     id,

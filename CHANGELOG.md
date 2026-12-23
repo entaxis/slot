@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A job's number is given once in a state directory. The daemon writes the highest number it gave
+  to `<state-dir>/last-job-id` before the job uses it, and a daemon that starts gives numbers above
+  it and above every number in the job log.
 - A connection that arrives while the daemon has no free file descriptor waits at the socket
   until one is free.
 - The pool hands out its slots and the daemon reads the output of its jobs also while the system
