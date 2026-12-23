@@ -718,6 +718,26 @@ mod tests {
     }
 
     #[test]
+    fn the_record_of_the_check_of_an_order_is_looked_up_in_no_directory() {
+        let line = job(1, "demo", "", "", 1, (0, 1, 2), 0.0);
+        let mut check: Job = serde_json::from_str(&line).unwrap();
+        // What the record of such a job says: the order and its id.
+        check.client = "order o-1".into();
+        let asked = std::cell::Cell::new(0);
+        let mut from_dir = |_: &str| {
+            asked.set(asked.get() + 1);
+            "team-c".to_string()
+        };
+        // Without a project the key is the repository of the record.
+        assert_eq!(key_of(&check, By::Project, &mut from_dir), "demo");
+        assert_eq!(asked.get(), 0);
+        // With one the key is that project.
+        check.project = "group".into();
+        assert_eq!(key_of(&check, By::Project, &mut from_dir), "group");
+        assert_eq!(asked.get(), 0);
+    }
+
+    #[test]
     fn grouping_parses_and_an_older_log_line_has_no_project() {
         assert_eq!("session".parse::<By>(), Ok(By::Session));
         assert!("team".parse::<By>().is_err());

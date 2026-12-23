@@ -2400,3 +2400,24 @@ fn a_check_after_one_that_left_directories_without_rights_runs_in_a_copy_of_the_
     assert!(!closed.exists() && !dark.exists());
     assert_eq!(s.lines("runs"), 2);
 }
+
+#[test]
+fn a_daemon_that_started_after_a_check_runs_no_git_for_the_usage_by_project() {
+    let web = Options::default().web();
+    let mut s = Service::start_with(&[("noted", NOTED)], web, |root, _| wrap_git(root));
+    s.ready();
+    let first = s.ask(&check("o-1", "t1", &s.commit, "noted"));
+    assert_eq!(state_of(&first), "ended", "{}", s.log());
+    s.kill_and_start_again();
+    s.until("the web view", || s.web("/api/jobs").is_some());
+    // The daemon that started asked git for its version. From here on
+    // [`GIT`] notes no call.
+    let before = s.git_calls().len();
+    let usage = s.web("/api/usage?by=project");
+    let usage = usage.expect("the usage of the web view");
+    // One row: the job of the check, under the repository of the settings.
+    assert_eq!(usage["rows"].as_array().map(Vec::len), Some(1), "{usage}");
+    assert_eq!(usage["rows"][0]["key"], "demo", "{usage}");
+    let calls = s.git_calls();
+    assert_eq!(calls.len(), before, "{:?}", &calls[before..]);
+}
