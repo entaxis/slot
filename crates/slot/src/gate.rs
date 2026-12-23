@@ -14,27 +14,38 @@
 //!   client's command, and copies the daemon's frames to `<dir>/<id>.reply`.
 //!
 //! The daemon queues the job, takes its slots and starts the hold process,
-//! which writes the job's environment to `<dir>/<id>.env` and waits on the
-//! hold FIFO. The client then runs its command in the sandbox with that
-//! environment, the jobserver pointed at the linked FIFO. When the command
+//! which writes the job's variables to `<dir>/<id>.env` and waits on the
+//! hold FIFO. The client then runs its command in the sandbox with those
+//! variables, the jobserver pointed at the linked FIFO. When the command
 //! exits the client writes `exit <code>` to the hold FIFO and closes it;
 //! the hold process exits with that code and the daemon frees the slots. If
 //! the client dies, the hold FIFO loses its last writer and the hold
 //! process exits too. Nothing of the client's command runs on the host.
+//!
+//! The hold process starts with variables of the daemon's choice
+//! ([`process_env`]); the client's reach it as data on its standard input
+//! ([`as_input`]). The gate and the hold process hold the directory open and
+//! reach every file in it from there ([`Folder`]): a request, a reply and a
+//! hold are of the kind the protocol names, and the file with the variables
+//! is new.
 
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use nix::errno::Errno;
+use nix::fcntl::{AT_FDCWD, AtFlags, OFlag, openat, renameat};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::sys::stat::{Mode, fstatat};
+use nix::unistd::{UnlinkatFlags, linkat, mkfifoat, unlinkat};
 
 use crate::proto::{Frame, Request};
 
@@ -45,10 +56,12 @@ pub const REQUESTS: &str = "requests.fifo";
 /// Hard link to the pool's jobserver FIFO.
 pub const JOBSERVER: &str = "jobserver.fifo";
 /// How long a client waits for the gate to take its request, and for the
-/// hold process to write the job's environment.
+/// hold process to write the job's variables.
 const TAKE_WAIT: Duration = Duration::from_secs(10);
 /// How often the gate checks the pool FIFO link and whether clients left.
 const TICK: Duration = Duration::from_secs(1);
+/// How often a client looks for the job's variables.
+const ENV_POLL: Duration = Duration::from_millis(10);
 /// Variables that carry `--jobserver-auth`.
 const AUTH_VARS: &[&str] = &["MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS"];
 
@@ -58,6 +71,21 @@ pub fn dir_from_env() -> Option<PathBuf> {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }
+
+/// The largest request the gate reads: a process has at most 6 MiB of
+/// arguments and variables, up to six times that as JSON.
+const REQUEST_MAX: u64 = 64 << 20;
+/// The daemon's own variables that the process of a gated job starts with:
+/// what a program on the host needs to find its files and the user bus.
+const HOST_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+];
 
 /// Whether `id` is a request id the gate accepts: a file name of letters,
 /// digits, `-`, `_` and `.`, not starting with `.`.
@@ -71,61 +99,216 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 fn mkfifo(path: &Path) -> Result<()> {
-    nix::unistd::mkfifo(path, nix::sys::stat::Mode::from_bits_truncate(0o600))
+    nix::unistd::mkfifo(path, Mode::from_bits_truncate(0o600))
         .with_context(|| format!("mkfifo {}", path.display()))
 }
 
 fn is_fifo(path: &Path) -> bool {
-    use std::os::unix::fs::FileTypeExt;
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_fifo())
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
-        _ => false,
+/// Which directory a path leads to: `<device>:<inode>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FolderId {
+    dev: u64,
+    ino: u64,
+}
+
+impl FolderId {
+    fn of(m: &Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+        }
     }
 }
 
-/// Points `<dir>/jobserver.fifo` at the pool FIFO `pool`. Returns whether
-/// it changed the link.
-pub fn link_pool(dir: &Path, pool: &Path) -> Result<bool> {
-    let link = dir.join(JOBSERVER);
-    if same_file(&link, pool) {
-        return Ok(false);
+impl std::fmt::Display for FolderId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.dev, self.ino)
     }
-    if !is_fifo(pool) {
-        bail!("{} is not the pool's FIFO", pool.display());
+}
+
+impl std::str::FromStr for FolderId {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        s.split_once(':')
+            .and_then(|(dev, ino)| {
+                Some(Self {
+                    dev: dev.parse().ok()?,
+                    ino: ino.parse().ok()?,
+                })
+            })
+            .ok_or_else(|| format!("{s}: not <device>:<inode>"))
     }
-    let tmp = dir.join(format!(".{JOBSERVER}.{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    std::fs::hard_link(pool, &tmp).with_context(|| {
-        format!(
-            "link {} to {} (they must be on one filesystem)",
-            tmp.display(),
-            pool.display()
-        )
-    })?;
-    std::fs::rename(&tmp, &link).with_context(|| format!("rename to {}", link.display()))?;
-    Ok(true)
+}
+
+/// What a file of a gate directory has to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Plain,
+    Fifo,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Plain => "plain file",
+            Self::Fifo => "FIFO",
+        }
+    }
+}
+
+/// A gate directory, held open. Every file in it is reached from this
+/// descriptor and by one name, so the gate and the hold process use files
+/// of this directory and no other.
+#[derive(Debug)]
+pub struct Folder {
+    dir: File,
+    path: PathBuf,
+    id: FolderId,
+    uid: u32,
+}
+
+impl Folder {
+    /// Opens the directory at `path`, which has to be this user's.
+    pub fn open(path: &Path) -> Result<Self> {
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_DIRECTORY)
+            .open(path)
+            .with_context(|| format!("open {}", path.display()))?;
+        let m = dir.metadata()?;
+        let uid = nix::unistd::geteuid().as_raw();
+        if m.uid() != uid {
+            bail!("{} belongs to another user", path.display());
+        }
+        Ok(Self {
+            dir,
+            path: path.to_path_buf(),
+            id: FolderId::of(&m),
+            uid,
+        })
+    }
+
+    /// Which directory this is.
+    pub fn id(&self) -> FolderId {
+        self.id
+    }
+
+    /// Whether the path still leads to this directory.
+    pub fn is_current(&self) -> bool {
+        std::fs::metadata(&self.path).is_ok_and(|m| FolderId::of(&m) == self.id)
+    }
+
+    /// Opens the file `name`: a `kind` of this user with this one name, not
+    /// a link. Never waits for the other end of a FIFO.
+    fn file(&self, name: &str, kind: Kind, access: OFlag) -> std::io::Result<File> {
+        let other = || std::io::Error::other(format!("not a {} of this directory", kind.name()));
+        let flags = access | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+        let f = match openat(&self.dir, name, flags, Mode::empty()) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::ELOOP) => return Err(other()),
+            Err(e) => return Err(e.into()),
+        };
+        let m = f.metadata()?;
+        let fits = match kind {
+            Kind::Plain => m.is_file(),
+            Kind::Fifo => m.file_type().is_fifo(),
+        };
+        if fits && m.uid() == self.uid && m.nlink() == 1 {
+            Ok(f)
+        } else {
+            Err(other())
+        }
+    }
+
+    /// Makes the file `name` with `bytes`; an entry of that name is an error.
+    fn write_new(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        let flags =
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let fd = openat(&self.dir, name, flags, Mode::from_bits_truncate(0o600))?;
+        File::from(fd)
+            .write_all(bytes)
+            .inspect_err(|_| self.remove(name))
+    }
+
+    /// Removes the entry `name`, if there is one that is no directory.
+    fn remove(&self, name: &str) {
+        let _ = unlinkat(&self.dir, name, UnlinkatFlags::NoRemoveDir);
+    }
+
+    /// Points `jobserver.fifo` at the pool FIFO `pool`. Returns whether it
+    /// changed the link.
+    pub fn link_pool(&self, pool: &Path) -> Result<bool> {
+        if let Ok(link) = fstatat(&self.dir, JOBSERVER, AtFlags::AT_SYMLINK_NOFOLLOW)
+            && let Ok(p) = std::fs::metadata(pool)
+            && (link.st_dev, link.st_ino) == (p.dev(), p.ino())
+        {
+            return Ok(false);
+        }
+        if !is_fifo(pool) {
+            bail!("{} is not the pool's FIFO", pool.display());
+        }
+        let tmp = format!(".{JOBSERVER}.{}", std::process::id());
+        self.remove(&tmp);
+        linkat(AT_FDCWD, pool, &self.dir, tmp.as_str(), AtFlags::empty()).with_context(|| {
+            format!(
+                "link {tmp} in {} to {} (they must be on one filesystem)",
+                self.path.display(),
+                pool.display()
+            )
+        })?;
+        renameat(&self.dir, tmp.as_str(), &self.dir, JOBSERVER)
+            .with_context(|| format!("rename to {JOBSERVER} in {}", self.path.display()))?;
+        Ok(true)
+    }
+
+    /// The request FIFO, open for reading and writing, so it never reads
+    /// end-of-file. Makes a new one unless there is one the gate made.
+    fn requests(&self) -> Result<File> {
+        let open = || self.file(REQUESTS, Kind::Fifo, OFlag::O_RDWR);
+        let f = open()
+            .or_else(|_| {
+                self.remove(REQUESTS);
+                mkfifoat(&self.dir, REQUESTS, Mode::from_bits_truncate(0o600))?;
+                open()
+            })
+            .with_context(|| format!("make {REQUESTS} in {}", self.path.display()))?;
+        set_blocking(&f)?;
+        Ok(f)
+    }
+
+    /// Reads the request file `name`.
+    fn request(&self, name: &str) -> Result<Request> {
+        let mut body = Vec::new();
+        self.file(name, Kind::Plain, OFlag::O_RDONLY)
+            .and_then(|f| f.take(REQUEST_MAX + 1).read_to_end(&mut body))
+            .with_context(|| format!("read {name}"))?;
+        if body.len() as u64 > REQUEST_MAX {
+            bail!("{name} is larger than {REQUEST_MAX} bytes");
+        }
+        let request = serde_json::from_slice(&body).context("parse request")?;
+        if !self.is_current() {
+            bail!("the gate's directory was replaced");
+        }
+        Ok(request)
+    }
 }
 
 /// Makes `dir`, links the pool FIFO into it and opens its request FIFO for
-/// reading and writing, so it never reads end-of-file.
-pub fn prepare(dir: &Path, pool: &Path) -> Result<File> {
+/// reading and writing.
+pub fn prepare(dir: &Path, pool: &Path) -> Result<(Folder, File)> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    link_pool(dir, pool)?;
-    let req = dir.join(REQUESTS);
-    if !is_fifo(&req) {
-        let _ = std::fs::remove_file(&req);
-        mkfifo(&req)?;
-    }
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&req)
-        .with_context(|| format!("open {}", req.display()))
+    // The hold process runs in another working directory.
+    let folder = Folder::open(&std::path::absolute(dir)?)?;
+    folder
+        .dir
+        .set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    folder.link_pool(pool)?;
+    let requests = folder.requests()?;
+    Ok((folder, requests))
 }
 
 /// `slot gate`: serves every directory in `dirs` until killed. `exe` is
@@ -134,48 +317,72 @@ pub fn serve(dirs: &[PathBuf], socket: &Path, pool: &Path, exe: &Path) -> Result
     if dirs.is_empty() {
         bail!("no --dir to serve");
     }
+    let mut folders = Vec::new();
     for dir in dirs {
-        let file = prepare(dir, pool)?;
+        let (folder, file) = prepare(dir, pool)?;
         eprintln!(
             "slot gate: serving {} for the pool at {}",
             dir.display(),
             pool.display()
         );
-        let (dir, socket, exe) = (dir.clone(), socket.to_path_buf(), exe.to_path_buf());
-        std::thread::spawn(move || listen(&dir, file, &socket, &exe));
+        let folder = Arc::new(folder);
+        folders.push((Arc::clone(&folder), true));
+        let (socket, exe) = (socket.to_path_buf(), exe.to_path_buf());
+        std::thread::spawn(move || listen(&folder, file, &socket, &exe));
     }
     // The daemon recreates the FIFO only at a full restart; follow it.
     loop {
         std::thread::sleep(TICK * 5);
-        for dir in dirs {
-            match link_pool(dir, pool) {
-                Ok(true) => eprintln!("slot gate: {} relinked to the pool", dir.display()),
+        for (folder, served) in &mut folders {
+            let dir = folder.path.display();
+            if !folder.is_current() {
+                if std::mem::take(served) {
+                    eprintln!(
+                        "slot gate: {dir}: the directory was replaced; the new one is served \
+                         after a restart of the gate"
+                    );
+                }
+                continue;
+            }
+            *served = true;
+            match folder.link_pool(pool) {
+                Ok(true) => eprintln!("slot gate: {dir} relinked to the pool"),
                 Ok(false) => {}
-                Err(e) => eprintln!("slot gate: {}: {e:#}", dir.display()),
+                Err(e) => eprintln!("slot gate: {dir}: {e:#}"),
             }
         }
     }
 }
 
-fn listen(dir: &Path, file: File, socket: &Path, exe: &Path) {
+fn listen(folder: &Arc<Folder>, file: File, socket: &Path, exe: &Path) {
     for line in BufReader::new(file).lines() {
         let Ok(line) = line else { continue };
         let id = line.trim().to_string();
+        let dir = folder.path.display();
         if !valid_id(&id) {
-            eprintln!("slot gate: {}: ignored request {id:?}", dir.display());
+            eprintln!("slot gate: {dir}: ignored request {id:?}");
             continue;
         }
-        let (dir, socket, exe) = (dir.to_path_buf(), socket.to_path_buf(), exe.to_path_buf());
+        let folder = Arc::clone(folder);
+        let (socket, exe) = (socket.to_path_buf(), exe.to_path_buf());
         std::thread::spawn(move || {
-            if let Err(e) = relay(&dir, &id, &socket, &exe) {
-                eprintln!("slot gate: {}: {id}: {e:#}", dir.display());
+            if let Err(e) = relay(&folder, &id, &socket, &exe) {
+                eprintln!("slot gate: {}: {id}: {e:#}", folder.path.display());
             }
         });
     }
 }
 
-/// The request the gate sends the daemon for a client's request.
-pub fn daemon_request(dir: &Path, id: &str, client: Request, exe: &Path) -> Request {
+/// The request the gate sends the daemon for a client's request in the
+/// directory `dir`, which is `folder`. The client's variables go along as
+/// data: the daemon hands them to the hold process on its standard input.
+pub fn daemon_request(
+    dir: &Path,
+    folder: FolderId,
+    id: &str,
+    client: Request,
+    exe: &Path,
+) -> Request {
     let hold = dir.join(format!("{id}.hold"));
     let cwd = if Path::new(&client.cwd).is_absolute() && Path::new(&client.cwd).is_dir() {
         client.cwd
@@ -186,6 +393,8 @@ pub fn daemon_request(dir: &Path, id: &str, client: Request, exe: &Path) -> Requ
         argv: vec![
             exe.to_string_lossy().into_owned(),
             "hold".into(),
+            "--folder".into(),
+            folder.to_string(),
             hold.to_string_lossy().into_owned(),
         ],
         hold_for: Some(client.argv),
@@ -224,6 +433,25 @@ pub fn daemon_request(dir: &Path, id: &str, client: Request, exe: &Path) -> Requ
     }
 }
 
+/// The variables the process of a gated job starts with.
+pub fn process_env() -> Vec<String> {
+    HOST_VARS
+        .iter()
+        .filter_map(|k| Some(format!("{k}={}", std::env::var(k).ok()?)))
+        .collect()
+}
+
+/// `env` as the standard input of the hold process ([`hold`]).
+pub fn as_input(env: &[String]) -> Result<File> {
+    let mut f = File::from(rustix::fs::memfd_create(
+        "slot-gate-variables",
+        rustix::fs::MemfdFlags::CLOEXEC,
+    )?);
+    f.write_all(&serde_json::to_vec(env)?)?;
+    f.rewind()?;
+    Ok(f)
+}
+
 /// Whether the reader of a FIFO we write to has gone.
 fn reader_gone(f: &File) -> bool {
     let mut fds = [PollFd::new(f.as_fd(), PollFlags::empty())];
@@ -233,23 +461,31 @@ fn reader_gone(f: &File) -> bool {
             .is_some_and(|r| r.intersects(PollFlags::POLLERR | PollFlags::POLLHUP))
 }
 
-fn relay(dir: &Path, id: &str, socket: &Path, exe: &Path) -> Result<()> {
-    let json = dir.join(format!("{id}.json"));
-    let body = std::fs::read(&json).with_context(|| format!("read {}", json.display()))?;
-    let _ = std::fs::remove_file(&json);
-    let client: Request = serde_json::from_slice(&body).context("parse request")?;
-    let reply_path = dir.join(format!("{id}.reply"));
-    let mut reply = match OpenOptions::new()
-        .write(true)
-        .custom_flags(nix::libc::O_NONBLOCK)
-        .open(&reply_path)
-    {
+fn relay(folder: &Folder, id: &str, socket: &Path, exe: &Path) -> Result<()> {
+    let json = format!("{id}.json");
+    let client = folder.request(&json);
+    folder.remove(&json);
+    let reply = format!("{id}.reply");
+    let mut reply = match folder.file(&reply, Kind::Fifo, OFlag::O_WRONLY) {
         Ok(f) => f,
         // ENXIO: no reader, the client is gone.
         Err(e) if e.raw_os_error() == Some(nix::libc::ENXIO) => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("open {}", reply_path.display())),
+        Err(e) => {
+            client?;
+            return Err(e).with_context(|| format!("open {reply}"));
+        }
     };
     set_blocking(&reply)?;
+    let client = match client {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("slot: the gate refused the request: {e:#}; not run");
+            send(&mut reply, &Frame::Info { msg })?;
+            let code = crate::client::NOT_RUN;
+            send(&mut reply, &Frame::Exit { code })?;
+            return Err(e);
+        }
+    };
     if client.argv.is_empty() {
         send(
             &mut reply,
@@ -259,7 +495,7 @@ fn relay(dir: &Path, id: &str, socket: &Path, exe: &Path) -> Result<()> {
         )?;
         return send(&mut reply, &Frame::Exit { code: 2 });
     }
-    let req = daemon_request(dir, id, client, exe);
+    let req = daemon_request(&folder.path, folder.id, id, client, exe);
     let conn = match UnixStream::connect(socket) {
         Ok(c) => c,
         Err(e) => {
@@ -301,7 +537,7 @@ fn relay(dir: &Path, id: &str, socket: &Path, exe: &Path) -> Result<()> {
                 if reader_gone(&reply) {
                     let _ = conn.shutdown(std::net::Shutdown::Both);
                     for ext in ["reply", "hold", "env"] {
-                        let _ = std::fs::remove_file(dir.join(format!("{id}.{ext}")));
+                        folder.remove(&format!("{id}.{ext}"));
                     }
                     return Ok(());
                 }
@@ -312,7 +548,7 @@ fn relay(dir: &Path, id: &str, socket: &Path, exe: &Path) -> Result<()> {
 }
 
 fn set_blocking(f: &File) -> Result<()> {
-    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    use nix::fcntl::{FcntlArg, fcntl};
     let flags = OFlag::from_bits_truncate(fcntl(f, FcntlArg::F_GETFL)?);
     fcntl(f, FcntlArg::F_SETFL(flags - OFlag::O_NONBLOCK))?;
     Ok(())
@@ -325,66 +561,64 @@ fn send(w: &mut File, f: &Frame) -> Result<()> {
     Ok(())
 }
 
-/// `slot hold <fifo>`: the process the daemon runs for a gated job. Writes
-/// its environment (the job's: jobserver, `SLOT_JOB`, toolchain settings)
-/// to `<id>.env` beside the FIFO, then waits for the client to close the
-/// FIFO and exits with the code it wrote there (130 when it wrote none).
-pub fn hold(fifo: &Path) -> i32 {
-    let Some(stem) = fifo
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| n.strip_suffix(".hold"))
-        .filter(|s| valid_id(s))
-    else {
-        eprintln!("slot hold: {} is not a gate hold FIFO", fifo.display());
-        return 2;
+/// `slot hold [--folder <id>] <fifo>`: the process the daemon runs for a
+/// gated job. Copies the job's variables (the client's, the jobserver,
+/// `SLOT_JOB`, toolchain settings) from its standard input to a new file
+/// `<id>.env` beside the FIFO, then waits for the client to close the FIFO
+/// and exits with the code it wrote there (130 when it wrote none). Exits
+/// with 2 when the directory is not `folder`, the one the gate serves, or
+/// a file in it is not what the client or this process made.
+pub fn hold(fifo: &Path, folder: Option<FolderId>) -> i32 {
+    hold_inner(fifo, folder).unwrap_or_else(|e| {
+        eprintln!("slot hold: {e:#}");
+        2
+    })
+}
+
+fn hold_inner(fifo: &Path, served: Option<FolderId>) -> Result<i32> {
+    let name = fifo.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let Some(id) = name.strip_suffix(".hold").filter(|s| valid_id(s)) else {
+        bail!("{} is not a gate hold FIFO", fifo.display());
     };
-    if !is_fifo(fifo) {
-        eprintln!("slot hold: {} is not a FIFO", fifo.display());
-        return 2;
+    let dir = fifo
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let folder = Folder::open(dir)?;
+    // Without a named directory it is the one of the FIFO.
+    if served.is_some_and(|s| s != folder.id) {
+        bail!("{}: the gate's directory was replaced", dir.display());
     }
-    let dir = fifo.parent().unwrap_or_else(|| Path::new("."));
-    // Opened before the environment is published: a client that already
+    // Opened before the variables are published: a client that already
     // left leaves no writer, and the read below ends at once.
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NONBLOCK)
-        .open(fifo)
-    {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("slot hold: open {}: {e}", fifo.display());
-            return 2;
-        }
-    };
-    let env: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
-    let out = dir.join(format!("{stem}.env"));
-    let tmp = dir.join(format!(".{stem}.env"));
-    let wrote = serde_json::to_vec(&env)
-        .map_err(std::io::Error::other)
-        .and_then(|b| {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            f.write_all(&b)
-        })
-        .and_then(|()| std::fs::rename(&tmp, &out));
-    if let Err(e) = wrote {
-        eprintln!("slot hold: write {}: {e}", out.display());
-        return 2;
-    }
-    if set_blocking(&file).is_err() {
-        return 2;
-    }
+    let file = folder
+        .file(name, Kind::Fifo, OFlag::O_RDONLY)
+        .with_context(|| format!("open {}", fifo.display()))?;
+    let out = format!("{id}.env");
+    folder
+        .write_new(&out, &job_env()?)
+        .with_context(|| format!("write {}", dir.join(&out).display()))?;
+    set_blocking(&file)?;
     let mut text = String::new();
     let _ = BufReader::new(file).read_to_string(&mut text);
-    exit_code(&text).unwrap_or_else(|| {
+    Ok(exit_code(&text).unwrap_or_else(|| {
         eprintln!("slot hold: the client left without an exit code");
         130
-    })
+    }))
+}
+
+/// The job's variables as JSON, from this process's standard input; with
+/// none there, this process's own.
+fn job_env() -> Result<Vec<u8>> {
+    let mut b = Vec::new();
+    std::io::stdin()
+        .read_to_end(&mut b)
+        .context("read the job's variables")?;
+    if b.is_empty() {
+        let env: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
+        b = serde_json::to_vec(&env)?;
+    }
+    Ok(b)
 }
 
 /// The code of the last `exit <code>` line in `text`.
@@ -457,6 +691,11 @@ impl<E: std::fmt::Display> From<E> for Fallback {
     fn from(e: E) -> Self {
         Self(e.to_string())
     }
+}
+
+/// What a client says once when its gate ends before its job.
+fn gone_note(job: i64) -> String {
+    format!("slot: job {job}: the gate went away; the build goes on outside the pool")
 }
 
 fn request_id() -> String {
@@ -587,7 +826,9 @@ fn submit_inner(dir: &Path, req: &Request) -> std::result::Result<i32, Fallback>
         }
     };
 
-    // The hold process writes the job's environment as it starts.
+    // The hold process writes the job's variables as it starts, or ends
+    // without them when it refuses the directory or a file in it.
+    let mut gate_gone = false;
     let deadline = Instant::now() + TAKE_WAIT;
     let env: Vec<String> = loop {
         if let Ok(b) = std::fs::read(&env_path)
@@ -598,9 +839,33 @@ fn submit_inner(dir: &Path, req: &Request) -> std::result::Result<i32, Fallback>
         if Instant::now() > deadline {
             let _ = hold.write_all(b"exit 125\n");
             eprintln!("slot: job {job}: the hold process wrote no environment; not run");
-            return Ok(125);
+            return Ok(crate::client::NOT_RUN);
         }
-        std::thread::sleep(Duration::from_millis(10));
+        match rx.recv_timeout(ENV_POLL) {
+            Ok(Event::Frame(Frame::Exit { code })) => {
+                return Ok(match code {
+                    // Cancelled, or ended at its run-time limit.
+                    130 => {
+                        eprintln!("slot: job {job} cancelled");
+                        code
+                    }
+                    crate::run_limit::EXIT => code,
+                    _ => {
+                        eprintln!("slot: job {job} ended before its command started; not run");
+                        crate::client::NOT_RUN
+                    }
+                });
+            }
+            Ok(Event::Frame(Frame::Info { msg })) => eprintln!("{msg}"),
+            Ok(Event::Frame(Frame::Out { b })) => print!("{b}"),
+            Ok(Event::Frame(Frame::Err { b })) => eprint!("{b}"),
+            Ok(Event::Closed) => {
+                gate_gone = true;
+                eprintln!("{}", gone_note(job));
+            }
+            Ok(Event::Frame(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(ENV_POLL),
+        }
     };
     let env = rewrite_auth(env, &dir.join(JOBSERVER));
     let mut cmd = Command::new(&req.argv[0]);
@@ -622,7 +887,6 @@ fn submit_inner(dir: &Path, req: &Request) -> std::result::Result<i32, Fallback>
     // What this client exits with when the daemon ends the job: 130 for a
     // cancel, 124 for a job ended at its run-time limit.
     let mut stopped_code = 130;
-    let mut gate_gone = false;
     let code = loop {
         if let Ok(Some(st)) = child.try_wait() {
             break st.code().unwrap_or_else(|| 128 + st.signal().unwrap_or(0));
@@ -644,9 +908,7 @@ fn submit_inner(dir: &Path, req: &Request) -> std::result::Result<i32, Fallback>
             Ok(Event::Frame(Frame::Info { msg })) => eprintln!("{msg}"),
             Ok(Event::Closed) if !gate_gone => {
                 gate_gone = true;
-                eprintln!(
-                    "slot: job {job}: the gate went away; the build goes on outside the pool"
-                );
+                eprintln!("{}", gone_note(job));
             }
             _ => {}
         }
@@ -731,8 +993,13 @@ mod tests {
             }),
             ..Request::default()
         };
-        let r = daemon_request(Path::new("/g"), "c1-2", client, Path::new("/bin/slot"));
-        assert_eq!(r.argv, vec!["/bin/slot", "hold", "/g/c1-2.hold"]);
+        let folder = "1:2".parse().unwrap();
+        let slot = Path::new("/bin/slot");
+        let r = daemon_request(Path::new("/g"), folder, "c1-2", client, slot);
+        assert_eq!(
+            r.argv,
+            vec!["/bin/slot", "hold", "--folder", "1:2", "/g/c1-2.hold"]
+        );
         assert_eq!(r.hold_for, Some(vec!["cargo".into(), "build".into()]));
         assert_eq!(r.cwd, "/g");
         assert_eq!(r.tokens, Some(3));
@@ -750,19 +1017,100 @@ mod tests {
         );
     }
 
+    fn same_file(a: &Path, b: &Path) -> bool {
+        let id = |p: &Path| FolderId::of(&std::fs::symlink_metadata(p).unwrap());
+        id(a) == id(b)
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+
     #[test]
     fn the_pool_fifo_is_linked_and_relinked() {
         let t = tempfile::tempdir().unwrap();
         let pool = t.path().join("pool.fifo");
         mkfifo(&pool).unwrap();
         let dir = t.path().join("gate");
-        let _f = prepare(&dir, &pool).unwrap();
+        let (folder, _f) = prepare(&dir, &pool).unwrap();
         assert!(same_file(&dir.join(JOBSERVER), &pool));
         assert!(is_fifo(&dir.join(REQUESTS)));
-        assert!(!link_pool(&dir, &pool).unwrap());
+        assert!(!folder.link_pool(&pool).unwrap());
         std::fs::remove_file(&pool).unwrap();
         mkfifo(&pool).unwrap();
-        assert!(link_pool(&dir, &pool).unwrap());
+        assert!(folder.link_pool(&pool).unwrap());
         assert!(same_file(&dir.join(JOBSERVER), &pool));
+        assert_eq!(names(&dir), [JOBSERVER, REQUESTS]);
+    }
+
+    /// A gate that starts again keeps the FIFO it made, and makes one when it
+    /// finds none of its own.
+    #[test]
+    fn the_request_fifo_is_the_one_the_gate_made() {
+        let t = tempfile::tempdir().unwrap();
+        let pool = t.path().join("pool.fifo");
+        mkfifo(&pool).unwrap();
+        let dir = t.path().join("gate");
+        let requests = dir.join(REQUESTS);
+        drop(prepare(&dir, &pool).unwrap());
+        let made = std::fs::metadata(&requests).unwrap().ino();
+        drop(prepare(&dir, &pool).unwrap());
+        assert_eq!(std::fs::metadata(&requests).unwrap().ino(), made);
+
+        let other = t.path().join("other");
+        mkfifo(&other).unwrap();
+        for link in [true, false] {
+            std::fs::remove_file(&requests).unwrap();
+            if link {
+                std::os::unix::fs::symlink(&other, &requests).unwrap();
+            } else {
+                std::fs::hard_link(&other, &requests).unwrap();
+            }
+            drop(prepare(&dir, &pool).unwrap());
+            assert!(is_fifo(&requests));
+            assert!(!same_file(&requests, &other), "link: {link}");
+        }
+    }
+
+    /// The gate works in the directory it opened, wherever that is moved.
+    #[test]
+    fn the_gate_works_in_the_directory_it_opened() {
+        let t = tempfile::tempdir().unwrap();
+        let pool = t.path().join("pool.fifo");
+        mkfifo(&pool).unwrap();
+        let dir = t.path().join("gate");
+        let (folder, _f) = prepare(&dir, &pool).unwrap();
+        assert!(folder.is_current());
+        let before = t.path().join("before");
+        std::fs::rename(&dir, &before).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        assert!(!folder.is_current());
+        std::fs::remove_file(before.join(JOBSERVER)).unwrap();
+        assert!(folder.link_pool(&pool).unwrap());
+        folder.write_new("c1.env", b"[]").unwrap();
+        assert_eq!(names(&dir), Vec::<String>::new());
+        assert_eq!(names(&before), ["c1.env", JOBSERVER, REQUESTS]);
+        // Read back, the id a hold process compares.
+        let id: FolderId = folder.id().to_string().parse().unwrap();
+        assert_eq!(id, folder.id());
+        assert_ne!(id, Folder::open(&dir).unwrap().id());
+        assert!("12".parse::<FolderId>().is_err());
+    }
+
+    /// The process of a gated job gets the host's own variables only.
+    #[test]
+    fn the_process_of_a_gated_job_starts_with_the_hosts_variables() {
+        let env = process_env();
+        let path = format!("PATH={}", std::env::var("PATH").unwrap());
+        assert!(env.contains(&path), "{env:?}");
+        for e in &env {
+            let name = e.split_once('=').unwrap().0;
+            assert!(HOST_VARS.contains(&name), "{name}");
+        }
     }
 }

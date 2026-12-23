@@ -506,6 +506,10 @@ pub struct GateArgs {
 /// `slot hold` arguments.
 #[derive(Debug, Clone, Args)]
 pub struct HoldArgs {
+    /// The gate directory the gate serves, `<device>:<inode>`; the hold
+    /// FIFO is refused in any other.
+    #[arg(long)]
+    pub folder: Option<crate::gate::FolderId>,
     /// The job's hold FIFO in a gate directory.
     pub fifo: PathBuf,
 }

@@ -11,7 +11,10 @@ pub struct Request {
     /// Absolute working directory (local mode).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cwd: String,
-    /// Environment as `KEY=VALUE`.
+    /// Environment as `KEY=VALUE`. With `hold_for` it is data: the daemon
+    /// adds the job's own to it and writes the whole, as a JSON array, to
+    /// the standard input of `argv`, which starts with the daemon's `PATH`,
+    /// `HOME` and the like (`crate::gate::process_env`).
     #[serde(default)]
     pub env: Vec<String>,
     /// Set when the source was synced to the server's workspace root.
@@ -52,7 +55,8 @@ pub struct Request {
     pub timeout_s: Option<u64>,
     /// Set by `slot gate` for a client in a sandbox: the command the
     /// client runs there. `argv` is then `slot hold <fifo>`, which keeps
-    /// the job's slots while the sandboxed command runs. The daemon shows,
+    /// the job's slots while the sandboxed command runs, and starts in `/`
+    /// with none of `env`. The daemon shows,
     /// counts and sizes the job by this command and starts `argv`. A daemon
     /// that predates it shows and sizes the job as `slot hold`, but still
     /// runs nothing but the hold process.

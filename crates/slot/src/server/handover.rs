@@ -126,6 +126,10 @@ pub struct Running {
     /// ([`super::ring::Ring::tests_at`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tests_at: Option<i64>,
+    /// The target directory the job's variables name. Without it the
+    /// variables of `pid` tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_target: Option<PathBuf>,
 }
 
 /// Exit of a job the old process reaped.

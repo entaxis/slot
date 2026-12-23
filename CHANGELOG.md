@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The hold process of a gated build (`slot hold`) has the daemon's own environment. The client's
+  variables go through it as data to the command in the sandbox.
+- `slot gate` and `slot hold` use the files slot makes in the directory the gate opened. A request
+  that does not fit ends with `not run` and exit 125, and the gate's journal or the client's output
+  says why. After you replace the directory, restart the gate.
+- A gated client ends as soon as its job does, also before its command started.
+
 ## 0.66.0 — 2026-12-22
 
 - Fixed a node that deleted a checkout while a job used a linked worktree of it: the job's git

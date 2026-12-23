@@ -16,7 +16,7 @@ fn main() -> ExitCode {
         Cmd::Proxy(args) => proxy(&args.socket),
         Cmd::Shell(args) => Ok(shell(&args)),
         Cmd::Gate(args) => gate(&args),
-        Cmd::Hold(args) => Ok(slot::gate::hold(&args.fifo)),
+        Cmd::Hold(args) => Ok(slot::gate::hold(&args.fifo, args.folder)),
         Cmd::Siblings(args) => Ok(siblings(&args.ws_root, &args.id, &args.key)),
         Cmd::CargoGit(args) => Ok(slot::git_deps::parse_words(&args.wanted).map_or_else(
             || {

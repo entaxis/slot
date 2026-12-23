@@ -8423,3 +8423,128 @@ fn a_job_without_a_reason_is_told_nothing_about_this_machine() {
     assert_eq!(seen.last().map(String::as_str), Some("exit 0"), "{seen:?}");
     assert_eq!(last_logged(&f).local_reason, "");
 }
+
+/// A request as `slot gate` sends it: the daemon starts `argv` and counts
+/// the job as `held`.
+fn held(cwd: &Path, argv: &[&str], held: &[&str], env: Vec<String>) -> Request {
+    let s = |a: &[&str]| a.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    Request {
+        argv: s(argv),
+        hold_for: Some(s(held)),
+        cwd: cwd.to_string_lossy().into_owned(),
+        env,
+        ..Request::default()
+    }
+}
+
+/// The variables of a gated job are data for its client: the process the
+/// daemon starts reads them from its standard input and has none of them.
+#[test]
+fn a_gated_jobs_variables_are_data_for_the_process_the_daemon_starts() {
+    let f = start(1);
+    let req = held(
+        &f.root,
+        &["sh", "-c", "echo \"a=[$A] job=[$SLOT_JOB]\"; pwd; cat"],
+        &["cargo", "build"],
+        vec!["A=1".into(), "PATH=/of/the/client".into()],
+    );
+    let r = run(&f, req);
+    assert_eq!(r.code, 0, "{r:?}");
+    let mut lines = r.out.lines();
+    assert_eq!(lines.next(), Some("a=[] job=[1]"), "{r:?}");
+    assert_eq!(lines.next(), Some("/"), "{r:?}");
+    let env: Vec<String> = serde_json::from_str(lines.next().unwrap()).unwrap();
+    for v in ["A=1", "PATH=/of/the/client", "SLOT_JOB=1"] {
+        assert!(env.contains(&v.to_string()), "{v} in {env:?}");
+    }
+    assert!(
+        env.iter().any(|v| v.starts_with("CARGO_MAKEFLAGS=")),
+        "the pool's own beside them: {env:?}"
+    );
+}
+
+/// The daemon finds the program that sets a job's memory limit by its own
+/// `PATH`.
+#[test]
+fn a_gated_jobs_memory_limit_is_set_by_the_hosts_program() {
+    let f = start_cfg(1, |c| c.memory_max = Some("1G".into()));
+    let bin = f.root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let ran = f.root.join("ran");
+    let program = bin.join("systemd-run");
+    std::fs::write(&program, format!("#!/bin/sh\n: > {}\n", ran.display())).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = vec![format!("PATH={}:/usr/bin:/bin", bin.display())];
+    let r = run(&f, held(&f.root, &["/bin/true"], &["cargo", "build"], env));
+    assert!(!ran.exists(), "{r:?}");
+}
+
+/// The directories a gated client's variables name are the client's to
+/// make, under `--sandbox` too.
+#[test]
+fn a_gated_client_makes_its_own_directories() {
+    let Some(sandbox) = sandbox_or_skip("a_gated_client_makes_its_own_directories") else {
+        return;
+    };
+    let f = start_cfg(1, |c| c.sandbox = Some(sandbox));
+    let tree = f.root.join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    let named = f.root.join("named");
+    let env = vec![
+        format!("PATH={}", std::env::var("PATH").unwrap()),
+        format!("CARGO_TARGET_DIR={}", named.join("target").display()),
+        format!("GOCACHE={}", named.join("go").display()),
+    ];
+    let r = run(&f, held(&tree, &["true"], &["cargo", "build"], env));
+    assert_eq!(r.code, 0, "{r:?}");
+    assert!(!named.exists());
+}
+
+/// The target directory a gated job builds into goes with it through a
+/// reload: the process of the job does not name it.
+#[test]
+fn a_reload_keeps_the_target_directory_of_a_gated_job() {
+    let f = start(1);
+    let wait = f.root.join("wait");
+    nix::unistd::mkfifo(&wait, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let env = vec![
+        format!("PATH={}", std::env::var("PATH").unwrap()),
+        "CARGO_TARGET_DIR=/a/b/target".to_string(),
+    ];
+    let argv = ["cat", wait.to_str().unwrap()];
+    let c = send(&f.socket, held(&f.root, &argv, &["cargo", "build"], env));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let kept = loop {
+        let mut g = f.server.inner.lock().unwrap();
+        if g.active.values().any(|l| l.pid.is_some()) {
+            let r = f.server.take_table(&mut g).running.remove(0).0;
+            g.active.clear();
+            break r;
+        }
+        drop(g);
+        assert!(Instant::now() < deadline, "the job started");
+        // The poll interval of a bounded wait.
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let kept: handover::Running =
+        serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _in = rt.enter();
+    let _kept = f
+        .server
+        .adopt_running(kept, None, None, None, &Snapshot::scan());
+    let target = f
+        .server
+        .inner
+        .lock()
+        .unwrap()
+        .active
+        .values()
+        .next()
+        .unwrap()
+        .env_target
+        .clone();
+    assert_eq!(target, Some(PathBuf::from("/a/b/target")));
+    std::fs::write(&wait, "").unwrap();
+    drop(c);
+}

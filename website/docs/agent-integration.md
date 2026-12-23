@@ -142,7 +142,10 @@ pool's jobserver FIFO into it. In the sandbox, set `SLOT_GATE` to the directory 
 the shim on `PATH`; `slot <command…>` then queues through the gate's FIFOs, waits for its slots,
 and runs the command itself with `MAKEFLAGS` and `CARGO_MAKEFLAGS` pointed at the linked FIFO.
 On the host the daemon runs only `slot hold`, which keeps the job's slots until the sandboxed
-command exits and then exits with its code; nothing of the command runs on the host. A cancelled
+command exits and then exits with its code; nothing of the command runs on the host. `slot hold`
+starts with the host's own variables, and the command gets those of the sandbox and the pool.
+The gate and `slot hold` use the files slot makes in the directory the gate opened; after you
+replace the directory, restart the gate. A cancelled
 job ends the command in the sandbox; a client that dies frees its slots. Without a gate serving
 the directory, the command runs in the sandbox outside the pool, with one line on stderr.
 [`contrib/slot-gate.service`](https://github.com/entaxis/slot/blob/main/contrib/slot-gate.service)

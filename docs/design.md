@@ -1153,25 +1153,41 @@ jobserver: a cargo in the sandbox draws and returns the same tokens as every oth
   `<state-dir>/jobserver.fifo` to `<dir>/jobserver.fifo` (and again whenever the daemon recreated
   the FIFO at a full restart), creates `<dir>/requests.fifo` and keeps it open read-write, so it
   never sees end-of-file.
+- **Files of the directory**: the gate and the hold process keep the directory open and reach each
+  file in it from that descriptor (`gate::Folder`). `<id>.json` is a plain file, `<id>.reply` and
+  `<id>.hold` are FIFOs, each of the daemon's user and with one name; `<id>.env` is created new. A
+  request that does not fit gets an `info` line and `exit` 125 (`not run`); a hold or a variables
+  file that does not fit ends the hold process with 2 before the command starts. A gate serves the
+  directory it opened; it says in its journal when its path leads to another one, which it serves
+  after a restart.
 - **Client** (`SLOT_GATE=<dir>`): makes `<id>.reply` and `<id>.hold` FIFOs, opens the hold FIFO
   read-write (it stays that FIFO's only writer), writes the request to `<id>.json` and the id as
   one line to `requests.fifo` (under `PIPE_BUF`, so lines of concurrent clients do not mix). No
   reader on `requests.fifo` (`ENXIO`) means no gate: the command runs in the sandbox outside the
   pool, with one stderr line, as with a daemon that is down.
 - **Gate → daemon**: one ordinary socket connection per request, with `argv` =
-  `slot hold <dir>/<id>.hold` and `hold_for` = the client's command. The daemon queues, books and
+  `slot hold --folder <device>:<inode> <dir>/<id>.hold` (the directory the gate opened) and
+  `hold_for` = the client's command. The daemon queues, books and
   shows the job by `hold_for` (toolchain, slots, memory estimate, target directory) and starts only
   `argv`. A daemon older than 0.18.0 ignores `hold_for` and still starts only the hold process.
   The gate copies the daemon's frames to `<id>.reply`; when the client's reader is gone (`POLLERR`
   on the reply FIFO) it closes the connection, which cancels the job.
-- **`slot hold`**: writes its environment, which is the job's (jobserver, `SLOT_JOB`, the
-  toolchain's settings), to `<id>.env`, then reads the hold FIFO to end-of-file and exits with
-  the code of its last `exit <code>` line, 130 without one.
+- **Variables**: with `hold_for`, the request's `env` is data. The daemon adds the job's own
+  (jobserver, `SLOT_JOB`, the toolchain's settings) and puts the whole, as a JSON array, on the
+  standard input of the process it starts (a `memfd`, so no size blocks the daemon). That process
+  runs in `/` with `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `XDG_RUNTIME_DIR` and
+  `DBUS_SESSION_BUS_ADDRESS` of the daemon and `SLOT_JOB`; `systemd-run` (`--memory-max`) and
+  `bwrap` (`--sandbox`) are looked up and set up by these too.
+- **`slot hold`**: writes the variables to `<id>.env`, then reads the hold FIFO to end-of-file and
+  exits with the code of its last `exit <code>` line, 130 without one. With an empty standard
+  input it writes its own variables.
 - **Client after `start`**: reads `<id>.env`, points `--jobserver-auth` at `<dir>/jobserver.fifo`
   and runs the command as its own child. When it exits, the client writes `exit <code>` and closes
   the hold FIFO, waits up to 5 s for the daemon's `exit` frame and exits with the command's code.
-  An `exit` frame while the command runs is a cancel: SIGTERM, SIGKILL after 5 s. A client killed
-  outright closes the hold FIFO with it, so the hold process ends and the slots go back.
+  An `exit` frame while the command runs is a cancel: SIGTERM, SIGKILL after 5 s; one before
+  `<id>.env` is there means the command does not run (125; 130 for a cancel, 124 for the run-time
+  limit). A client killed outright closes the hold FIFO with it, so the hold process ends and the
+  slots go back.
 - **Lost tokens**: a compiler in the sandbox holds the FIFO through the link, and its `/proc` fd
   link names the sandbox's path. `jobserver::holders` therefore compares device and inode, not
   the path, so the 15 s lost-token watch (§ 21) does not write back tokens a sandboxed compiler

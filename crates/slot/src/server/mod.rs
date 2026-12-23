@@ -1555,6 +1555,7 @@ impl Server {
                         exited: l.exited,
                         conn: None,
                         tests_at: l.out.tests_at(),
+                        env_target: l.env_target.clone(),
                     },
                     l.conn,
                     Arc::clone(&l.out),
@@ -1728,7 +1729,9 @@ impl Server {
                     claimed: true,
                     spillable: false,
                     device_line: false,
-                    env_target: crate::evict::pid_env_target(r.pid, Path::new(&r.job.cwd)),
+                    env_target: r
+                        .env_target
+                        .or_else(|| crate::evict::pid_env_target(r.pid, Path::new(&r.job.cwd))),
                     job: r.job,
                     pid: Some(r.pid),
                     held: r.held,
@@ -2306,8 +2309,10 @@ impl Server {
         // A mistyped subcommand (`slot cancle 12`) would otherwise wait in
         // the queue for slots and fail only when it starts.
         let base = Self::base_env(&req);
+        let gated = req.hold_for.is_some();
+        let own = gated.then(crate::gate::process_env);
         if !req.argv[0].contains('/')
-            && let Err(e) = look_path(&req.argv[0], &base)
+            && let Err(e) = look_path(&req.argv[0], own.as_ref().unwrap_or(&base))
         {
             return self.reply(conn, &tx, 127, Some(format!("slot: {e}; not queued")));
         }
@@ -2895,6 +2900,18 @@ impl Server {
             env = toolchain::own_jobserver(env, p);
         }
         env.push(format!("{JOB_ENV}={id}"));
+        // A gated job's variables are data for its client. The process
+        // started here, and every program it is started through, has the
+        // daemon's own.
+        let mut data = None;
+        if gated {
+            if self.cfg.sandbox.is_some() {
+                env = crate::sandbox::Sandbox::env(env);
+            }
+            let mut own = crate::gate::process_env();
+            own.push(format!("{JOB_ENV}={id}"));
+            data = Some(std::mem::replace(&mut env, own));
+        }
 
         let mut argv = req.argv.clone();
         // A `cargo install --git` builds into no target directory of the
@@ -2907,7 +2924,8 @@ impl Server {
             env = crate::sandbox::Sandbox::env(env);
             let workspace = req.workspace.as_ref().and_then(|w| self.tree(w).ok());
             let target_dir = match &req.workspace {
-                _ if install => None,
+                // The hold process of a gated job builds nothing.
+                _ if install || gated => None,
                 Some(w) => Some(self.job_target(w)),
                 None => crate::evict::target_dir(&shown, &env, &cwd),
             };
@@ -3036,6 +3054,14 @@ impl Server {
         // executes the program in its place: the job has the limit from its
         // first instruction, and nothing runs between fork and exec here.
         let nofile = job_file_limit(&req, &tx);
+        let input = match data.as_deref().map(crate::gate::as_input) {
+            None => Stdio::null(),
+            Some(Ok(f)) => Stdio::from(f),
+            Some(Err(e)) => {
+                let msg = format!("slot: the job's variables: {e:#}");
+                return self.finish(id, &tx, failed(msg)).ok();
+            }
+        };
         let mut cmd = if let (Some(limit), Some(shim)) = (nofile, &self.cfg.exec_shim) {
             let mut c = Command::new(shim);
             c.arg0("slot")
@@ -3053,10 +3079,10 @@ impl Server {
             c.arg0(&argv[0]).args(&argv[1..]);
             c
         };
-        cmd.current_dir(&cwd)
+        cmd.current_dir(if gated { Path::new("/") } else { &cwd })
             .env_clear()
             .envs(env.iter().filter_map(|e| e.split_once('=')))
-            .stdin(Stdio::null())
+            .stdin(input)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
@@ -3093,6 +3119,8 @@ impl Server {
                     .ok();
             }
         };
+        // With it goes the daemon's end of the job's standard input.
+        drop(cmd);
         let pid = child.id() as i32;
         let pipes = [
             child.stdout.take().map(OwnedFd::from),
