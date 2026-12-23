@@ -502,6 +502,8 @@ struct Options {
     env: Vec<(String, Option<String>)>,
     /// More arguments of `slot serve`.
     args: Vec<String>,
+    /// Where the daemon's web view listens; `None` is a daemon without it.
+    http: Option<SocketAddr>,
 }
 
 impl Options {
@@ -534,6 +536,13 @@ impl Options {
     /// With one more argument of `slot serve`.
     fn arg(mut self, arg: &str) -> Self {
         self.args.push(arg.to_string());
+        self
+    }
+
+    /// With the daemon's web view, on a port of this machine that is free.
+    fn web(mut self) -> Self {
+        let bind = TcpListener::bind("127.0.0.1:0").unwrap();
+        self.http = Some(bind.local_addr().unwrap());
         self
     }
 }
@@ -599,13 +608,17 @@ fn serve_with(root: &Path, options: &Options) -> Child {
     let own = std::env::var_os("PATH").unwrap_or_default();
     let own = std::env::split_paths(&own).filter(|dir| dir.is_absolute());
     let path: Vec<PathBuf> = std::iter::once(root.join("bin")).chain(own).collect();
+    let http = match options.http {
+        Some(addr) => addr.to_string(),
+        None => "off".to_string(),
+    };
     daemon
         .env("PATH", std::env::join_paths(path).unwrap())
         .env("SLOT_CLUSTER_FILE", "off")
         .env("SLOT_ORDERS_FILE", root.join("orders.toml"))
         .env(TAKEN, "taken")
         .env(NOT_TAKEN, "not taken")
-        .args(["serve", "--http", "off", "--cpu-quota", "false"])
+        .args(["serve", "--http", http.as_str(), "--cpu-quota", "false"])
         .args(["--tokens", "2"])
         .args(["--cpu-weight", "0", "--evict-below", "0"])
         .args(["--call-headroom", "0", "--sccache-watch", "false"])
@@ -922,6 +935,47 @@ impl Service {
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .filter(|job| job.get("argv").is_some())
             .collect()
+    }
+
+    /// What the daemon's web view answers to `GET path`, as JSON; `None`
+    /// without such an answer.
+    fn web(&self, path: &str) -> Option<Value> {
+        let addr = self.options.http?;
+        let timeout = Duration::from_secs(5);
+        let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+        stream.set_read_timeout(Some(timeout)).ok()?;
+        stream.set_write_timeout(Some(timeout)).ok()?;
+        let get = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        stream.write_all(get.as_bytes()).ok()?;
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).ok()?;
+        let answer = String::from_utf8_lossy(&answer);
+        let (head, body) = answer.split_once("\r\n\r\n")?;
+        if !head.starts_with("HTTP/1.1 200 ") {
+            return None;
+        }
+        serde_json::from_str(body).ok()
+    }
+
+    /// The open files the daemon may have: the limit in force, and the one
+    /// it may raise that to.
+    fn open_files(&self) -> (u64, u64) {
+        let limits = format!("/proc/{}/limits", self.daemon.id());
+        let limits = std::fs::read_to_string(limits).unwrap();
+        let line = limits.lines().find(|l| l.starts_with("Max open files"));
+        let mut numbers = line.unwrap().split_whitespace().skip(3);
+        let mut number = || numbers.next().unwrap().parse::<u64>().unwrap();
+        (number(), number())
+    }
+
+    /// Sets the open files the running daemon may have from now on, with
+    /// the program `prlimit`.
+    fn limit_open_files(&self, soft: u64, hard: u64) {
+        let pid = self.daemon.id().to_string();
+        let limit = format!("--nofile={soft}:{hard}");
+        let mut set = Command::new("prlimit");
+        set.args(["--pid", &pid, &limit]);
+        assert!(set.status().unwrap().success(), "prlimit {limit} of {pid}");
     }
 
     /// The lines of the file `name` in the test's directory; 0 without it.
@@ -2198,5 +2252,116 @@ fn an_order_beyond_the_sixteen_questions_about_trees_is_refused_by_name() {
     s.until("a place among the questions", || {
         state_of(&served(&s, &ask)) == "ended"
     });
+    assert_eq!(s.lines("runs"), 1);
+}
+
+/// A program named `systemd-run` for the daemon of a test that becomes the
+/// command behind its `--` and starts no other program.
+const BARE_LAUNCHER: &str = r#"#!/bin/sh
+while [ "$1" != "--" ]; do shift; done
+shift
+exec "$@"
+"#;
+
+/// Makes the directory `bin` of the test in `root` one that can be the
+/// whole `PATH` of a daemon: it gets `git` and `sh`, each a link to the
+/// program of that name on the `PATH` of the test.
+fn own_programs(root: &Path) {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["git", "sh"] {
+        let mut found = std::env::split_paths(&path).map(|dir| dir.join(name));
+        let real = found.find(|program| program.is_file()).expect(name);
+        std::os::unix::fs::symlink(real, bin.join(name)).unwrap();
+    }
+}
+
+/// The line of the daemon's log that names the order `id`.
+fn said_of(s: &Service, id: &str) -> String {
+    let log = s.log();
+    let named = format!("order {id}:");
+    let said = log.lines().find(|line| line.contains(&named));
+    let said = said.unwrap_or_else(|| panic!("no line for {id}:\n{log}"));
+    said.to_string()
+}
+
+#[test]
+fn a_check_whose_launcher_is_not_there_is_refused_and_the_same_order_runs_it() {
+    // A daemon that starts each command through `systemd-run`, with a
+    // `PATH` of one directory that has no such program.
+    let limit = Options::default()
+        .arg("--memory-max")
+        .arg("1G")
+        .env("PATH", "{root}/bin");
+    let s = Service::start_with(&[("noted", NOTED)], limit, |root, _| own_programs(root));
+    s.ready();
+    let ask = check("o-1", "t1", &s.commit, "noted");
+    // The job ends before its command started: the order has no result,
+    // and nothing is saved but its row.
+    let want = refused("check", "o-1", "service-failed");
+    assert_eq!(parsed(&s.ask(&ask)), want, "{}", s.log());
+    let looked = interrupted("look", "o-1", 1);
+    assert_eq!(parsed(&s.ask(&look("o-1"))), looked, "{}", s.log());
+    assert_eq!(s.lines("runs"), 0, "a command ran");
+    // The daemon's log names the id and the reason.
+    let said = said_of(&s, "o-1");
+    assert!(said.contains("systemd-run: not found in PATH"), "{said}");
+    // With the launcher there, the same order runs the check as the same
+    // job.
+    let launcher = s.root().join("bin").join("systemd-run");
+    std::fs::write(&launcher, BARE_LAUNCHER).unwrap();
+    let mode = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(&launcher, mode).unwrap();
+    let want = ended("check", "o-1", 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&s.ask(&ask)), want, "{}", s.log());
+    assert_eq!(s.lines("runs"), 1);
+}
+
+#[test]
+fn a_check_without_a_free_descriptor_at_its_start_is_refused_and_the_same_order_runs_it() {
+    let web = Options::default().web();
+    let s = Service::start_with(&[("noted", NOTED)], web, |_, _| {});
+    s.ready();
+    // Two jobs hold the two slots of the pool, and the job of the check
+    // waits for one.
+    let (a, b) = (held("held-a"), held("held-b"));
+    let mut jobs = [s.job(&a), s.job(&b)];
+    s.until("the two jobs to run", || {
+        s.lines("held-a") == 1 && s.lines("held-b") == 1
+    });
+    let ask = check("o-1", "t1", &s.commit, "noted");
+    let mut caller = s.caller();
+    caller.send(&ask);
+    s.await_state("o-1", "running");
+    let job = job_of(&s.ask(&look("o-1")));
+    let queued = format!("/api/jobs/{job}");
+    s.until("the job of the check to wait for its slots", || {
+        let found = s.web(&queued);
+        found.is_some_and(|row| row["state"] == "queued")
+    });
+    // From now on the daemon gets no descriptor: none for the lock of the
+    // order, which the command has as its standard input.
+    let (soft, hard) = s.open_files();
+    s.limit_open_files(0, hard);
+    s.release();
+    let answer = caller.line();
+    s.limit_open_files(soft, hard);
+    let want = refused("check", "o-1", "service-failed");
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    for held in &mut jobs {
+        assert!(s.exit_of("a job of the pool", held).success());
+    }
+    // The daemon's log names the id and the reason: the job ended before
+    // its command started, for the lock that could not be handed to it.
+    let said = said_of(&s, "o-1");
+    assert!(said.contains("ended before its command started"), "{said}");
+    assert!(said.contains("the lock of the order"), "{said}");
+    let looked = interrupted("look", "o-1", job);
+    assert_eq!(parsed(&s.ask(&look("o-1"))), looked, "{}", s.log());
+    assert_eq!(s.lines("runs"), 0, "a command ran");
+    // The same order runs the check as the same job.
+    let want = ended("check", "o-1", job, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&s.ask(&ask)), want, "{}", s.log());
     assert_eq!(s.lines("runs"), 1);
 }
