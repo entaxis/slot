@@ -2473,3 +2473,33 @@ fn an_order_whose_tree_is_kept_by_a_process_that_a_check_left_is_refused_in_its_
     assert_eq!(parsed(&s.ask(&ask)), want, "{}", s.log());
     assert_eq!(s.lines("runs"), 2);
 }
+
+#[test]
+fn a_daemon_with_a_test_variable_says_its_name_and_the_limit_that_results() {
+    // Without one of the three the daemon says no such line.
+    let s = Service::start(&[("noted", NOTED)]);
+    assert!(!s.log().contains("SLOT_TEST_ORDERS_"), "{}", s.log());
+    drop(s);
+    // With the three it says one line each before the service listens. A
+    // shorter time is the limit; a longer one leaves the limit as it is.
+    let set = Options::default()
+        .env("SLOT_TEST_ORDERS_GIT_MS", "10000")
+        .env("SLOT_TEST_ORDERS_HANDSHAKE_MS", "2500")
+        .env("SLOT_TEST_ORDERS_SILENCE_MS", "86400000");
+    let s = Service::start_with(&[("noted", NOTED)], set, |_, _| {});
+    s.ready();
+    let log = s.log();
+    let head = log.split("slot: orders: listening on").next();
+    let named = head.unwrap_or_default().lines();
+    let named = named.filter(|line| line.contains("SLOT_TEST_ORDERS_"));
+    let said: Vec<&str> = named.collect();
+    let git = "git has 10000 ms for a question about a tree and 10000 ms on the copy";
+    let handshake = "a handshake has 2500 ms";
+    let silence = "a line of an order and the taking of an answer have 600000 ms each";
+    let want = [
+        format!("slot: orders: SLOT_TEST_ORDERS_GIT_MS is set: {git}"),
+        format!("slot: orders: SLOT_TEST_ORDERS_HANDSHAKE_MS is set: {handshake}"),
+        format!("slot: orders: SLOT_TEST_ORDERS_SILENCE_MS is set: {silence}"),
+    ];
+    assert_eq!(said, want, "{log}");
+}
