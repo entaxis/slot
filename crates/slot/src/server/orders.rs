@@ -928,7 +928,9 @@ impl Orders {
                     let (s, open) = (self.limits.copy.as_secs(), self.holders(&other).await);
                     let kept = format!("the lock of the order {other} has kept the tree {tree}");
                     let why = "and this daemon sees no check run there";
-                    return Err(format!("{kept} for {s} s, {why}; its file is open in {open}"));
+                    return Err(format!(
+                        "{kept} for {s} s, {why}; its file is open in {open}"
+                    ));
                 }
             }
         }
@@ -1020,7 +1022,9 @@ impl Orders {
             // launcher that is not found, a job cancelled in the queue.
             Some(JobEnd::NotStarted) => {
                 let job = w.job;
-                return Err(format!("job {job} ended before its command started: {said}"));
+                return Err(format!(
+                    "job {job} ended before its command started: {said}"
+                ));
             }
             // Neither has a request the daemon answered without a job of
             // the pool, as for a program that is not there.
