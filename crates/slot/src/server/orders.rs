@@ -193,11 +193,12 @@ impl Orders {
     }
 
     /// The standard input of the command of job `job`: the lock file of
-    /// its order. `None` for a job that is no check of an order.
-    pub(super) fn input(&self, job: i64) -> Option<File> {
+    /// its order, or why it cannot be handed on. `None` for a job that is
+    /// no check of an order.
+    pub(super) fn input(&self, job: i64) -> Option<std::io::Result<File>> {
         let g = self.store.lock().expect("orders lock");
         let live = g.live.values().find(|l| l.job == job)?;
-        live.lock.try_clone().ok()
+        Some(live.lock.try_clone())
     }
 
     /// The pool ended job `job` with `exit`. For the check of an order
@@ -234,10 +235,14 @@ impl Orders {
         let limits = self.limits;
         let at_start = std::fs::read_to_string(home.join(AT_START));
         let at_start = at_start.map_err(|e| format!("{AT_START}: {e}"));
+        // The command ended and gave the lock of the order back: git that
+        // counts the changed files holds it now.
+        let lock = self.lock(id);
         let counted = at_start.and_then(|text| {
             let at_start = text.trim().parse::<u64>();
             let at_start = at_start.map_err(|e| format!("{AT_START}: {e}"))?;
-            Ok::<_, String>((at_start, tree::changed(&home, limits)?))
+            let lock = lock.map_err(|e| format!("the lock of the order: {e}"))?;
+            Ok::<_, String>((at_start, tree::changed(&home, &lock, limits)?))
         });
         let mut g = self.store.lock().expect("orders lock");
         let saved = counted.and_then(|(changed_at_start, changed_at_end)| {
@@ -581,10 +586,22 @@ impl Orders {
         while self.busy(&w.check.tree, &w.id) {
             tokio::time::sleep(TREE_POLL).await;
         }
+        // git works on the copy as a part of the order: it holds the lock
+        // of the order, as the command of the check does after it.
+        let lock = {
+            let g = self.store.lock().expect("orders lock");
+            g.live.get(&w.id).map(|live| live.lock.try_clone())
+        };
+        let lock = match lock {
+            Some(Ok(lock)) => Arc::new(lock),
+            Some(Err(e)) => return Err(format!("the lock of the order: {e}")),
+            None => return Err("the order is not carried out by this daemon".into()),
+        };
         let (home, objects, commit) = (w.home.clone(), w.objects.clone(), w.check.commit.clone());
         let limits = self.limits;
+        let held = Arc::clone(&lock);
         let renewed = tokio::task::spawn_blocking(move || {
-            let at_start = tree::renew(&home, &objects, &commit, limits)?;
+            let at_start = tree::renew(&home, &objects, &commit, &held, limits)?;
             let kept = std::fs::write(home.join(AT_START), format!("{at_start}\n"));
             kept.map_err(|e| format!("{AT_START}: {e}"))?;
             Ok::<_, String>(at_start)
@@ -647,7 +664,7 @@ impl Orders {
         };
         let exit = ended.or(told).unwrap_or(127);
         let home = w.home.clone();
-        let counted = tokio::task::spawn_blocking(move || tree::changed(&home, limits));
+        let counted = tokio::task::spawn_blocking(move || tree::changed(&home, &lock, limits));
         let changed_at_end = counted.await.map_err(|e| e.to_string())??;
         let ended = State::Ended {
             job: w.job,

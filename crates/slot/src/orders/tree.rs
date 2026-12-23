@@ -21,9 +21,12 @@
 //! commands that make the copy read slot's own git directory, whose
 //! settings slot writes each time. Every git command gets an environment
 //! of its own with the user's and the system's git settings switched off,
-//! and a time to end in: one that takes longer is stopped.
+//! and a time to end in: one that takes longer is stopped. A git command
+//! that makes or reads the copy holds the lock file of its order as its
+//! standard input, as the command of the check does.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
@@ -253,10 +256,22 @@ fn own_settings(hex: usize) -> String {
 }
 
 /// Runs a git command on the copy in `home`, read through slot's own git
-/// directory beside it.
-fn on_copy(home: &Path, args: &[&str], what: &str, limit: Duration) -> Result<Vec<u8>, String> {
+/// directory beside it. git holds `lock`, the lock file of the order, as
+/// its standard input: while it works on the copy, the order reads
+/// `running`. A lock that cannot be handed to git fails the command.
+fn on_copy(
+    home: &Path,
+    lock: &File,
+    args: &[&str],
+    what: &str,
+    limit: Duration,
+) -> Result<Vec<u8>, String> {
+    let lock = lock.try_clone();
+    let lock = lock.map_err(|e| format!("{what}: the lock of the order for git: {e}"))?;
     let mut c = git(&copy(home));
-    c.args(["--git-dir=../git", "--work-tree=."]).args(args);
+    c.args(["--git-dir=../git", "--work-tree=."])
+        .args(args)
+        .stdin(Stdio::from(lock));
     run(&mut c, what, limit).map_err(|e| e.why().to_string())
 }
 
@@ -276,8 +291,14 @@ fn remove(path: &Path) -> std::io::Result<()> {
 /// Brings the copy in `home` to `commit`, whose objects are in `objects`:
 /// every file of the commit as it is in it, what the commit ignores kept,
 /// every other file removed. Returns the changed files it then counts
-/// ([`changed`]).
-pub fn renew(home: &Path, objects: &Path, commit: &str, limits: Limits) -> Result<u64, String> {
+/// ([`changed`]). Each git command holds `lock`.
+pub fn renew(
+    home: &Path,
+    objects: &Path,
+    commit: &str,
+    lock: &File,
+    limits: Limits,
+) -> Result<u64, String> {
     let failed = |e: std::io::Error| format!("the copy of the commit: {e}");
     let own = home.join("git");
     // Slot's own git directory is made new for each check: it names the
@@ -293,7 +314,7 @@ pub fn renew(home: &Path, objects: &Path, commit: &str, limits: Limits) -> Resul
     std::fs::write(own.join("HEAD"), format!("{commit}\n")).map_err(failed)?;
     // The copy has no `.git` of its own.
     remove(&copy(home).join(".git")).map_err(failed)?;
-    let step = |args: &[&str], what: &str| on_copy(home, args, what, limits.copy);
+    let step = |args: &[&str], what: &str| on_copy(home, lock, args, what, limits.copy);
     // The index of the commit, then the files of the copy that already
     // are the commit's: such a file is not written again and keeps its
     // time. A file that cannot be compared is written by the next step.
@@ -310,13 +331,13 @@ pub fn renew(home: &Path, objects: &Path, commit: &str, limits: Limits) -> Resul
         &["clean", "-f", "-f", "-d", "-q"],
         "the files that are not the commit's",
     )?;
-    changed(home, limits)
+    changed(home, lock, limits)
 }
 
 /// The changed files of the copy in `home`: the files of its commit that
 /// differ or are gone, and the files that are neither the commit's nor
-/// ignored by it.
-pub fn changed(home: &Path, limits: Limits) -> Result<u64, String> {
+/// ignored by it. git holds `lock` while it counts.
+pub fn changed(home: &Path, lock: &File, limits: Limits) -> Result<u64, String> {
     let args = [
         "status",
         "--porcelain",
@@ -325,7 +346,7 @@ pub fn changed(home: &Path, limits: Limits) -> Result<u64, String> {
         "--untracked-files=all",
         "--ignore-submodules=all",
     ];
-    let listed = on_copy(home, &args, "the changed files", limits.copy)?;
+    let listed = on_copy(home, lock, &args, "the changed files", limits.copy)?;
     Ok(listed.iter().fold(0, |n, b| n + u64::from(*b == 0)))
 }
 
@@ -363,14 +384,21 @@ mod tests {
         (repo, commit)
     }
 
+    /// A file beside the home `home` that stands for the lock of an order.
+    fn lock(home: &Path) -> File {
+        let path = home.with_extension("lock");
+        std::fs::write(&path, "").unwrap();
+        File::open(path).unwrap()
+    }
+
     /// Brings the copy in `home` to `commit`, as a check does.
     fn renewed(home: &Path, held: &Held, commit: &str) -> Result<u64, String> {
-        renew(home, &held.objects, commit, Limits::default())
+        renew(home, &held.objects, commit, &lock(home), Limits::default())
     }
 
     /// The changed files of the copy in `home`.
     fn counted(home: &Path) -> Result<u64, String> {
-        changed(home, Limits::default())
+        changed(home, &lock(home), Limits::default())
     }
 
     fn settings(trees: &[(&str, &Path)]) -> Settings {

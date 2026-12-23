@@ -3149,11 +3149,16 @@ impl Server {
         let nofile = job_file_limit(&req, &tx);
         let input = match data.as_deref().map(crate::gate::as_input) {
             // The command of an order's check holds the lock file of its
-            // order as its standard input.
-            None => {
-                let lock = self.orders.as_ref().and_then(|o| o.input(id));
-                lock.map_or_else(Stdio::null, Stdio::from)
-            }
+            // order as its standard input. A lock that cannot be handed to
+            // it fails the start.
+            None => match self.orders.as_ref().and_then(|o| o.input(id)) {
+                Some(Ok(lock)) => Stdio::from(lock),
+                Some(Err(e)) => {
+                    let msg = format!("slot: the lock of the order: {e}");
+                    return self.finish(id, &tx, failed(msg)).ok();
+                }
+                None => Stdio::null(),
+            },
             Some(Ok(f)) => Stdio::from(f),
             Some(Err(e)) => {
                 let msg = format!("slot: the job's variables: {e:#}");
