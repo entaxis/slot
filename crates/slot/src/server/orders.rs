@@ -1256,6 +1256,9 @@ mod tests {
         assert_eq!(orders.found("t1", "o-2", later), Found::Free);
         let _lock = orders.lock("o-1").unwrap();
         assert_eq!(orders.found("t1", "o-2", later), Found::Wait);
+        // The whole time again, counted from that look.
+        let nearly = later + limit.saturating_sub(second);
+        assert_eq!(orders.found("t1", "o-2", nearly), Found::Wait);
         assert_eq!(orders.found("t1", "o-2", later + limit), over);
     }
 
