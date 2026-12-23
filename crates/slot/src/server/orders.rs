@@ -42,6 +42,9 @@ const SILENCE: Duration = Duration::from_secs(600);
 /// The connections the service has at a time.
 const CONNECTIONS: usize = 16;
 
+/// The git processes that ask what a tree holds, at a time.
+const QUESTIONS: usize = 16;
+
 /// How often a check that waits for its tree looks whether a command of
 /// an earlier daemon still runs in it.
 const TREE_POLL: Duration = Duration::from_secs(1);
@@ -101,6 +104,9 @@ pub(super) struct Orders {
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// git is asked about a tree by one order at a time.
     asks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The places among the questions: one for each git process that asks
+    /// what a tree holds.
+    questions: Arc<Semaphore>,
     /// The time a git command has.
     limits: tree::Limits,
     /// The time a handshake has.
@@ -241,6 +247,7 @@ impl Orders {
             admission: tokio::sync::Mutex::new(()),
             turns: Mutex::new(HashMap::new()),
             asks: Mutex::new(HashMap::new()),
+            questions: Arc::new(Semaphore::new(QUESTIONS)),
             limits: limits(),
             // Test seams, as above: the two times of a connection.
             handshake: test_ms("SLOT_TEST_ORDERS_HANDSHAKE_MS", HANDSHAKE),
@@ -460,6 +467,52 @@ impl Orders {
         Arc::clone(g.entry(tree.to_string()).or_default())
     }
 
+    /// What the tree `tree` in `dir` holds, as git says, or the name of the
+    /// refusal. One order of a tree asks at a time, and [`QUESTIONS`] of all
+    /// trees: one more is `pool-cannot-take`. git is asked on a thread of
+    /// its own, which has the question of the tree and a place among the
+    /// questions and gives both back when git has ended: a caller that goes
+    /// away meanwhile frees neither. That thread is none of the runtime's,
+    /// which waits for the end of each job of the pool on its own, and it
+    /// takes no lock of the pool or of the rows.
+    async fn ask_git(&self, tree: &str, dir: PathBuf) -> Result<tree::Held, &'static str> {
+        let ask = self.ask(tree);
+        // The wait for the question of the tree is the caller's, and holds
+        // nothing.
+        let asking = ask.lock_owned().await;
+        let Ok(place) = Arc::clone(&self.questions).try_acquire_owned() else {
+            return Err(frame::POOL_CANNOT_TAKE);
+        };
+        let limits = self.limits;
+        let (said, answer) = tokio::sync::oneshot::channel();
+        let git = std::thread::Builder::new().name("slot-orders-git".into());
+        let started = git.spawn(move || {
+            let held = tree::held(&dir, limits);
+            // git has ended: the next order of the tree may ask.
+            drop(asking);
+            drop(place);
+            let _ = said.send(held);
+        });
+        if let Err(e) = started {
+            eprintln!("slot: orders: tree {tree}: no thread to ask git on: {e}");
+            return Err(frame::SERVICE_FAILED);
+        }
+        match answer.await {
+            Ok(Ok(held)) => Ok(held),
+            // git ran and named no commit in that directory.
+            Ok(Err(tree::NoAnswer::Refused(why))) => {
+                eprintln!("slot: orders: tree {tree}: {why}");
+                Err(frame::TREE_UNKNOWN)
+            }
+            Ok(Err(tree::NoAnswer::Failed(why))) => {
+                eprintln!("slot: orders: tree {tree}: {why}");
+                Err(frame::SERVICE_FAILED)
+            }
+            // The thread ended without a word.
+            Err(_) => Err(frame::SERVICE_FAILED),
+        }
+    }
+
     /// The turn of the tree `tree`: who holds it runs a check there.
     fn turn(&self, tree: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut g = self.turns.lock().expect("turns lock");
@@ -548,9 +601,9 @@ impl Orders {
 
     /// Admits the order of a check: every refusal comes before the row of
     /// the id is saved, and the row before the job. git is asked about the
-    /// tree first, by one order of that tree at a time; an order of another
-    /// tree does not wait for it. What follows is done for one order at a
-    /// time and waits for nothing.
+    /// tree first ([`Self::ask_git`]), by one order of that tree at a time;
+    /// an order of another tree does not wait for it. What follows is done
+    /// for one order at a time and waits for nothing.
     async fn admit(self: &Arc<Self>, server: &Arc<Server>, id: &str, check: &Check) -> Admitted {
         let refuse =
             |refusal: &str| Admitted::Answer(frame::refusal(Some(frame::CHECK), Some(id), refusal));
@@ -574,24 +627,9 @@ impl Orders {
         let Some(named) = repository.and_then(|r| r.checks.get(&check.name)) else {
             return refuse(frame::CHECK_UNKNOWN);
         };
-        let held = {
-            let ask = self.ask(&check.tree);
-            let _ask = ask.lock().await;
-            let (dir, limits) = (found.dir.clone(), self.limits);
-            tokio::task::spawn_blocking(move || tree::held(&dir, limits)).await
-        };
-        let held = match held {
-            Ok(Ok(held)) => held,
-            // git ran and named no commit in that directory.
-            Ok(Err(tree::NoAnswer::Refused(why))) => {
-                eprintln!("slot: orders: tree {}: {why}", check.tree);
-                return refuse(frame::TREE_UNKNOWN);
-            }
-            Ok(Err(tree::NoAnswer::Failed(why))) => {
-                eprintln!("slot: orders: tree {}: {why}", check.tree);
-                return refuse(frame::SERVICE_FAILED);
-            }
-            Err(_) => return refuse(frame::SERVICE_FAILED),
+        let held = match self.ask_git(&check.tree, found.dir.clone()).await {
+            Ok(held) => held,
+            Err(refusal) => return refuse(refusal),
         };
         let _one = self.admission.lock().await;
         // The id again: the same order may have been admitted meanwhile.

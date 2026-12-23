@@ -246,7 +246,9 @@ sends, for at most 10 min, drops it and closes.
 - Finding the tree, reading its commit and making the copy start no program that the tree's own
   git settings or files name: no hook, no filter, no file-system monitor. git has 30 s for a
   question about a tree and 10 min for a step of the copy; after that it is stopped and the order
-  is refused with `service-failed`.
+  is refused with `service-failed`. One git asks about a tree at a time, and 16 about all trees:
+  a caller that goes away while git is asked leaves that git to its end, and one more order is
+  refused with `pool-cannot-take`.
 - The id is the key of an order and is saved before the daemon acts. The same order again reads
   the first answer, octet for octet, or `running` with the job while the check runs. The same id
   with another tree, commit or name is refused. An id is never free again.
@@ -276,7 +278,7 @@ saves nothing, and the question about the id reads `interrupted` as before.
 | `tree-unknown` | no repository of the settings has that tree, more than one has, or git names no commit in it; for the last two the daemon's standard error says which |
 | `check-unknown` | the tree's repository has no check of that name |
 | `commit-not-held` | the tree holds another commit |
-| `pool-cannot-take` | the daemon is stopping, the check needs a device this host has not, or `open_orders` orders are open; a full pool queues the job instead |
+| `pool-cannot-take` | the daemon is stopping, the check needs a device this host has not, `open_orders` orders are open, or 16 git processes ask about trees; a full pool queues the job instead |
 | `service-failed` | the daemon could not carry the order out: git did not start or did not end in its time, the copy could not be made, a row could not be saved |
 
 While it stops, the daemon keeps answering: an order for a check is refused with
