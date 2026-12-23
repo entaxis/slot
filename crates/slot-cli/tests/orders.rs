@@ -1768,3 +1768,103 @@ fn a_settings_file_that_cannot_be_looked_at_is_said_with_its_reason() {
     });
     s.assert_no_order_is_taken("symbolic links");
 }
+
+/// What a new caller reads first after it sent the line `order`: nothing
+/// when the service closed its connection unread.
+fn first_read(s: &Service, order: &str) -> String {
+    let read = tls::connect(s.addr, &s.tls).and_then(|mut stream| {
+        stream.write_all(order.as_bytes())?;
+        stream.flush()?;
+        let mut buf = [0u8; 512];
+        let n = stream.read(&mut buf)?;
+        Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
+    });
+    read.unwrap_or_default()
+}
+
+/// Whether a read on `stream` finds the connection closed by the service,
+/// and not open and silent.
+fn closed(stream: &mut dyn Read) -> bool {
+    let mut buf = [0u8; 16];
+    match stream.read(&mut buf) {
+        Ok(n) => n == 0,
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+    }
+}
+
+#[test]
+fn a_line_of_4096_octets_is_an_order_and_a_longer_one_is_refused_with_its_rest_read() {
+    let s = Service::start(&[("noted", NOTED)]);
+    // 4096 octets with the line feed: spaces behind the object fill it.
+    let order = look("o-1");
+    let order = order.trim_end();
+    let full = format!("{order}{}\n", " ".repeat(4095 - order.len()));
+    assert_eq!(full.len(), 4096);
+    let unknown = refused("look", "o-1", "id-unknown");
+    assert_eq!(parsed(&s.ask(&full)), unknown, "{}", s.log());
+    // One octet more is no order, and neither is what follows it. The
+    // caller sends every octet before it reads: the service reads them to
+    // their end, and its answer arrives.
+    let long = format!("{order}{}\n", " ".repeat(4096 - order.len()));
+    let mut caller = s.caller();
+    caller.send(&long);
+    caller.send(&"x".repeat(8 << 20));
+    let want = serde_json::json!({
+        "version": 1,
+        "service": "slot",
+        "ok": false,
+        "refusal": "order-not-readable",
+    });
+    assert_eq!(parsed(&caller.line()), want, "{}", s.log());
+}
+
+#[test]
+fn a_connection_beyond_the_sixteen_of_the_service_reads_no_line() {
+    let s = Service::start(&[("noted", NOTED)]);
+    // Sixteen callers, each with an answer read: their connections stand.
+    let mut callers: Vec<Caller> = (0..16).map(|_| s.caller()).collect();
+    let unknown = refused("look", "o-1", "id-unknown");
+    for caller in &mut callers {
+        assert_eq!(parsed(&caller.ask(&look("o-1"))), unknown, "{}", s.log());
+    }
+    // One more is closed unread.
+    assert_eq!(first_read(&s, &look("o-1")), "", "{}", s.log());
+    // When one of the sixteen goes, the next caller is served.
+    drop(callers.pop());
+    s.until("a place for one more connection", || {
+        !first_read(&s, &look("o-1")).is_empty()
+    });
+    // The fifteen read on.
+    for caller in &mut callers {
+        assert_eq!(parsed(&caller.ask(&look("o-1"))), unknown, "{}", s.log());
+    }
+}
+
+#[test]
+fn a_connection_without_a_handshake_and_a_caller_without_a_line_are_closed_in_their_time() {
+    // The time of a handshake and the time the service waits for a line
+    // are 500 ms each in this test.
+    let short = Options::default()
+        .env("SLOT_TEST_ORDERS_HANDSHAKE_MS", "500")
+        .env("SLOT_TEST_ORDERS_SILENCE_MS", "500");
+    let s = Service::start_with(&[("noted", NOTED)], short, |_, _| {});
+    s.ready();
+    // A connection that sends nothing.
+    let mut plain = TcpStream::connect_timeout(&s.addr, Duration::from_secs(5)).unwrap();
+    plain.set_read_timeout(Some(WAIT)).unwrap();
+    assert!(
+        closed(&mut plain),
+        "no handshake, and it stays:\n{}",
+        s.log()
+    );
+    // A caller that shows its certificate and sends no line. Its first
+    // read makes the handshake.
+    let mut silent = tls::connect(s.addr, &s.tls).expect("TLS to the service");
+    assert!(closed(&mut silent), "no line, and it stays:\n{}", s.log());
+    // A caller that sends its line is served as before.
+    let unknown = refused("look", "o-1", "id-unknown");
+    assert_eq!(parsed(&s.ask(&look("o-1"))), unknown, "{}", s.log());
+}

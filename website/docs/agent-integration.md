@@ -214,8 +214,10 @@ priority = "low"
   stays off. The daemon says why on its standard error (`slot: orders: …; no order is taken`) and
   runs builds as before.
 
-An order is one JSON object on one line of at most 4096 octets, and so is its answer. The
-answer's fields come in one order and without a space.
+An order is one JSON object on one line of at most 4096 octets with its line feed, and so is its
+answer. The answer's fields come in one order and without a space. A longer line is answered with
+`order-not-readable`, the last line of that connection: the service reads what the caller still
+sends, for at most 10 min, drops it and closes.
 
 ```text
 {"version":1,"order":"check","id":"c-7f3a","tree":"wt-1f2e3d4c5b6a","commit":"921c02b5673b6fad05031ec80548cdbb8ca9efbe","name":"clippy"}

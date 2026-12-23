@@ -834,8 +834,15 @@ impl Orders {
                 return;
             };
             if !whole {
-                // Where the next line starts is not known.
+                // Where the next line starts is not known: the answer is
+                // the last line of the service. What the caller still sends
+                // is read to its end and dropped, in the time the service
+                // waits for a line, so that the answer reaches a caller
+                // that reads after it has sent.
                 let _ = stream.shutdown().await;
+                let mut dropped = tokio::io::sink();
+                let rest = tokio::io::copy(&mut stream, &mut dropped);
+                let _ = tokio::time::timeout(self.silence, rest).await;
                 return;
             }
         }

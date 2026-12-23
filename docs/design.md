@@ -2406,6 +2406,13 @@ settings file and the file of the authorities are regular files that others than
 their group cannot write: who writes the first names the commands, who writes the second names
 the callers. The key file is also closed to the reading of others.
 
+**The connection.** At most 16 at a time; one more is closed unread. A handshake has 10 s, the
+service waits 10 min for a line and gives a caller 10 min to take an answer. A line is read up to
+4096 octets. A longer one is answered with `order-not-readable` and ends the connection: the
+service closes its sending side, reads the caller's octets to their end for at most 10 min and
+drops them, so that a caller that sends everything before it reads gets the answer and not a
+reset.
+
 **What an order can name.** An id, a tree, a commit and a check, each in a closed form (`a-z0-9-`
 for three of them, hex digits for the commit). The tree selects a directory under a folder of the
 settings and the check a table of the settings; the commit is only compared with what git says
