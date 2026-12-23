@@ -2499,5 +2499,4 @@ pool, as for a program that is not found, has no result: the order is `service-f
 stays without an answer, and the reason is in the daemon's log. The listener stays up while the
 daemon drains and refuses checks by name.
 
-**Not built.** An order that cancels a check; a bound on the number of rows; more than one
-listener.
+**Not built.** An order that cancels a check; more than one listener.

@@ -145,9 +145,7 @@ pub fn read_key(path: &Path) -> Result<Vec<u8>, String> {
     Ok(octets)
 }
 
-/// The cryptography of the service: rustls with *ring*. rustls marks this
-/// provider deprecated since 0.23.48, as one without post-quantum key
-/// exchange.
+/// The cryptography of the service: rustls with *ring*.
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
