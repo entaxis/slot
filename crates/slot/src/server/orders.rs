@@ -90,6 +90,9 @@ struct Store {
     /// The ids whose check an earlier daemon made and this one saw end,
     /// while their result is saved.
     closing: HashSet<String>,
+    /// The ids whose check an earlier daemon made and handed to this one
+    /// while it ran, until this one sees it end.
+    adopted: HashSet<String>,
 }
 
 /// An order this daemon carries out.
@@ -184,6 +187,7 @@ impl Orders {
                 rows,
                 live: HashMap::new(),
                 closing: HashSet::new(),
+                adopted: HashSet::new(),
             }),
             changed: watch::Sender::new(0),
             admission: tokio::sync::Mutex::new(()),
@@ -217,26 +221,56 @@ impl Orders {
         Some(live.lock.try_clone())
     }
 
+    /// The orders whose check ended and whose answer is not saved yet.
+    pub(super) fn ending(&self) -> usize {
+        let g = self.store.lock().expect("orders lock");
+        let ended = g.live.values().filter(|live| live.exit.is_some());
+        ended.count() + g.closing.len()
+    }
+
+    /// Waits until no order is between the end of its check and its saved
+    /// answer.
+    pub(super) async fn answered(&self) {
+        let mut changed = self.changed.subscribe();
+        while self.ending() > 0 {
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// The jobs `jobs` ran when the daemon before handed them to this
+    /// one. The id of each that is the check of an order reads `running`
+    /// until this daemon saw the job end and saved its result.
+    pub(super) fn adopt(&self, jobs: &[i64]) {
+        let mut g = self.store.lock().expect("orders lock");
+        let open = g.rows.open_rows().filter(|(_, _, job)| jobs.contains(job));
+        let ids: Vec<String> = open.map(|(id, _, _)| id.to_string()).collect();
+        g.adopted.extend(ids);
+    }
+
     /// The pool ended job `job` with `exit`. For the check of an order
-    /// this daemon carries out, the code is kept for its result. A check
-    /// an earlier daemon made and handed over gets its result here.
-    pub(super) fn job_ended(self: &Arc<Self>, job: i64, exit: i32) {
-        let (id, check) = {
-            let mut g = self.store.lock().expect("orders lock");
-            if let Some(live) = g.live.values_mut().find(|l| l.job == job) {
-                live.exit = Some(exit);
-                return;
-            }
-            let open = g.rows.open_rows().find(|(_, _, kept)| *kept == job);
-            let Some((id, check)) = open.map(|(id, check, _)| (id.to_string(), check.clone()))
-            else {
-                return;
-            };
-            if !g.closing.insert(id.clone()) {
-                return;
-            }
-            (id, check)
-        };
+    /// this daemon carries out, the code is kept for its result. For a
+    /// check an earlier daemon made and handed over, the id and what it
+    /// named come back: [`Self::save_adopted`] saves its result. Called
+    /// while the job leaves the table of the pool, so that an order is
+    /// never without its job and without the mark of its end.
+    pub(super) fn job_ended(&self, job: i64, exit: i32) -> Option<(String, Check)> {
+        let mut g = self.store.lock().expect("orders lock");
+        if let Some(live) = g.live.values_mut().find(|l| l.job == job) {
+            live.exit = Some(exit);
+            return None;
+        }
+        let open = g.rows.open_rows().find(|(_, _, kept)| *kept == job);
+        let (id, check) = open.map(|(id, check, _)| (id.to_string(), check.clone()))?;
+        g.adopted.remove(&id);
+        g.closing.insert(id.clone()).then_some((id, check))
+    }
+
+    /// Saves the result of the check `order` an earlier daemon made, whose
+    /// job `job` ended with `exit`, off the path of the pool.
+    pub(super) fn save_adopted(self: &Arc<Self>, order: (String, Check), job: i64, exit: i32) {
+        let (id, check) = order;
         let orders = Arc::clone(self);
         let close = move || orders.close(&id, &check, job, exit);
         match tokio::runtime::Handle::try_current() {
@@ -337,7 +371,8 @@ impl Orders {
             return Status::First(first.clone());
         }
         let job = row.job.unwrap_or_default();
-        if g.live.contains_key(id) || g.closing.contains(id) || self.held(id) {
+        let ours = g.live.contains_key(id) || g.closing.contains(id) || g.adopted.contains(id);
+        if ours || self.held(id) {
             Status::Running(job)
         } else {
             Status::Interrupted(job)
@@ -346,14 +381,15 @@ impl Orders {
 
     /// Whether a check of another order runs in the tree `tree` that this
     /// daemon does not carry out: a command that outlived the daemon
-    /// before, or one whose result is being saved.
+    /// before, one that was handed to this daemon, or one whose result is
+    /// being saved.
     fn busy(&self, tree: &str, id: &str) -> bool {
         let g = self.store.lock().expect("orders lock");
         g.rows.open_rows().any(|(other, check, _)| {
             other != id
                 && check.tree == tree
                 && !g.live.contains_key(other)
-                && (g.closing.contains(other) || self.held(other))
+                && (g.closing.contains(other) || g.adopted.contains(other) || self.held(other))
         })
     }
 

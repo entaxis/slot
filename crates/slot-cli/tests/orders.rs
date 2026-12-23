@@ -808,6 +808,21 @@ impl Service {
         assert!(status.unwrap().success(), "kill -TERM {pid}");
     }
 
+    /// Tells the daemon to reload: it hands its jobs to a process that
+    /// takes its place.
+    fn reload(&self) {
+        let pid = self.daemon.id().to_string();
+        let status = Command::new("kill").arg("-HUP").arg(&pid).status();
+        assert!(status.unwrap().success(), "kill -HUP {pid}");
+    }
+
+    /// Waits until the process that takes the daemon's place said so and
+    /// listens for orders.
+    fn await_next(&self) {
+        self.until("the next process", || self.log().contains("took over"));
+        self.ready();
+    }
+
     /// Waits until the daemon ended by itself.
     fn await_end(&mut self) {
         let deadline = Instant::now() + WAIT;
@@ -1552,4 +1567,73 @@ fn a_check_that_needs_a_device_this_host_has_not_is_refused_by_name() {
     let unknown = refused("look", "o-1", "id-unknown");
     assert_eq!(parsed(&s.ask(&look("o-1"))), unknown);
     s.assert_nothing_ran();
+}
+
+#[test]
+fn a_reload_hands_over_when_the_answer_of_a_check_is_saved() {
+    let s = Service::start_wrapped(&[("last", LAST)], Options::default());
+    let mut caller = s.caller();
+    caller.send(&check("o-1", "t1", &s.commit, "last"));
+    // The command ended, and the changed files after it are being counted.
+    s.until("git to count the changed files", || {
+        s.lines("git-stalled") == 1
+    });
+    s.reload();
+    // The daemon says that the answer is saved first, or the next process
+    // says that it took over.
+    s.until("the daemon to act on the reload", || {
+        let log = s.log();
+        log.contains("saved first") || log.contains("took over")
+    });
+    s.release_git();
+    s.await_next();
+    // The next process reads the result: the command ran once.
+    let want = ended("look", "o-1", 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&s.ask(&look("o-1"))), want, "{}", s.log());
+    assert_eq!(s.lines("runs"), 1);
+}
+
+/// The command of a check that notes its process in the file `pid` and its
+/// run in the file `runs`, runs until the file `go` is there, and leaves a
+/// process behind that keeps its output open, and not its input, until the
+/// file `gone` is there. The `sleep 0.01` paces the loops; no assertion
+/// waits on it.
+const LEFT: &str = r#"echo $$ > "$d/pid"; echo run >> "$d/runs"
+until [ -e "$d/go" ] || [ ! -d "$d" ]; do sleep 0.01; done
+(until [ -e "$d/gone" ] || [ ! -d "$d" ]; do sleep 0.01; done) </dev/null &"#;
+
+#[test]
+fn an_id_whose_check_was_handed_over_is_held_until_its_answer_is_saved() {
+    let s = Service::start(&[("left", LEFT)]);
+    let ask = check("o-1", "t1", &s.commit, "left");
+    let mut caller = s.caller();
+    caller.send(&ask);
+    s.until("the check to start", || s.lines("runs") == 1);
+    s.reload();
+    s.await_next();
+    let looked = running("look", "o-1", 1);
+    assert_eq!(parsed(&s.ask(&look("o-1"))), looked, "{}", s.log());
+    // The command ends and gives the lock of its order back, while a
+    // process it left keeps its output open: the daemon has not ended the
+    // job yet.
+    let pid = std::fs::read_to_string(s.root().join("pid")).unwrap();
+    let pid = pid.trim().to_string();
+    s.release();
+    s.until("the command to end", || {
+        let mut alive = Command::new("kill");
+        alive.args(["-0", &pid]).stderr(Stdio::null());
+        !alive.status().unwrap().success()
+    });
+    // The same order starts nothing: it reads `running`, or the result.
+    let again = s.ask(&ask);
+    assert_eq!(job_of(&again), 1, "{}", s.log());
+    assert!(
+        ["running", "ended"].contains(&state_of(&again).as_str()),
+        "{again}"
+    );
+    s.await_state("o-1", "ended");
+    let want = ended("look", "o-1", 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&s.ask(&look("o-1"))), want, "{}", s.log());
+    assert_eq!(s.lines("runs"), 1);
+    std::fs::write(s.root().join("gone"), "").unwrap();
 }

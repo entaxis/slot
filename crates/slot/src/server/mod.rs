@@ -1194,10 +1194,12 @@ impl Server {
         }
     }
 
-    /// Whether no job holds slots or runs a process: the moment to re-execute.
+    /// Whether no job holds slots or runs a process, and no order waits
+    /// for its answer to be saved: the moment to re-execute.
     fn nothing_running(&self) -> bool {
         let g = self.inner.lock().expect("server lock");
-        g.active.values().all(|l| !l.started())
+        let ending = self.orders.as_ref().is_some_and(|o| o.ending() > 0);
+        !ending && g.active.values().all(|l| !l.started())
     }
 
     /// The jobserver pool.
@@ -1422,6 +1424,18 @@ impl Server {
                 handover::SINCE.2
             )));
         }
+        // An order whose check ended has its answer saved by this process:
+        // the next one would find the row without it.
+        if let Some(orders) = self.orders.as_ref().filter(|o| o.ending() > 0) {
+            eprintln!("slot: reload: the answer of an order is saved first");
+            let saved = tokio::time::timeout(ANSWER_WAIT, orders.answered()).await;
+            if saved.is_err() {
+                let s = ANSWER_WAIT.as_secs();
+                return Err(Abort::Retry(format!(
+                    "the answer of an order was not saved within {s} s"
+                )));
+            }
+        }
         let started = Instant::now();
         let was_held = *self.upgrading.borrow();
         self.hold_admission();
@@ -1446,20 +1460,26 @@ impl Server {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         // Jobs granted their slots before admission stopped are starting:
-        // wait until each has its process, at most 2 s.
+        // wait until each has its process, at most 2 s. A check of an order
+        // that ended meanwhile has its answer saved in that time too.
         let deadline = Instant::now() + Duration::from_secs(2);
         let taken = loop {
-            {
+            let ending = {
                 let mut g = self.inner.lock().expect("server lock");
-                if !g.active.values().any(|l| l.started() && l.pid.is_none()) {
+                let ending = self.orders.as_ref().is_some_and(|o| o.ending() > 0);
+                let starting = g.active.values().any(|l| l.started() && l.pid.is_none());
+                if !ending && !starting {
                     g.handing_over = true;
                     break self.take_table(&mut g);
                 }
-            }
+                ending
+            };
             if Instant::now() >= deadline {
-                return Err(undo(
-                    "a job that got its slots did not start within 2 s".into(),
-                ));
+                return Err(undo(if ending {
+                    "the answer of an order was not saved within 2 s".into()
+                } else {
+                    "a job that got its slots did not start within 2 s".into()
+                }));
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
@@ -1698,6 +1718,12 @@ impl Server {
             conns.push(a);
         }
         let n_running = state.running.len();
+        // Before a supervisor starts: the id of an order whose check runs
+        // is held until this process saved its result.
+        if let Some(orders) = &self.orders {
+            let jobs: Vec<i64> = state.running.iter().map(|r| r.job.id).collect();
+            orders.adopt(&jobs);
+        }
         let snap = Snapshot::scan();
         // Every running job goes into the table before any supervisor starts
         // and before the first client is accepted. A job that ended during
@@ -3986,7 +4012,7 @@ impl Server {
         end: End,
     ) -> Result<(), HandedOver> {
         let client_code = end.client_code;
-        let (job, idle) = {
+        let (job, idle, order) = {
             let mut g = self.inner.lock().expect("server lock");
             if g.handing_over {
                 return Err(HandedOver);
@@ -4096,12 +4122,15 @@ impl Server {
             let _ = tx.send(Frame::Exit {
                 code: end.client_code,
             });
-            (job, g.active.is_empty())
+            // After the job log has the job: the result of an order's check
+            // names a job that is there. Before the table is given back: a
+            // reload or a stop then sees an order whose answer is not saved.
+            let orders = self.orders.as_ref();
+            let order = orders.and_then(|o| o.job_ended(id, client_code));
+            (job, g.active.is_empty(), order)
         };
-        // After the job log has the job: the result of an order's check
-        // names a job that is there.
-        if let Some(orders) = &self.orders {
-            orders.job_ended(id, client_code);
+        if let (Some(orders), Some(order)) = (&self.orders, order) {
+            orders.save_adopted(order, id, client_code);
         }
         self.send(&Event::Job { job });
         if idle {
@@ -6552,6 +6581,10 @@ fn installed_exe() -> PathBuf {
         },
     )
 }
+
+/// How long a reload waits for the answer of an order to be saved before
+/// it falls back to the bounded hold.
+const ANSWER_WAIT: Duration = Duration::from_secs(30);
 
 /// Why a handover did not happen.
 enum Abort {

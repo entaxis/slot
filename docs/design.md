@@ -2430,8 +2430,17 @@ command, so the lock lives as long as the daemon or any of those processes. A lo
 handed on fails the start. After a kill of the daemon the command runs on and keeps the lock:
 the daemon that starts answers `running` and starts no second command for that id, and no other
 check in that tree. When the lock is free the order is `interrupted`; the same order runs the
-check again under the job number of its row. After a handover (§ 15.2) the next process sees the
-job end and saves the result.
+check again under the job number of its row.
+
+**A stop and a reload.** Between the end of a check's command and its saved answer the order has
+no job in the pool. The job leaves the table of the pool and the order gets the mark of its end
+under one lock, so a stop and a reload see such an order: a daemon that drains ends when the
+answer of each is saved, and a reload hands over (§ 15.2) when none is left, after at most 30 s,
+or falls back to the bounded hold, which re-executes when none is left. A check that runs goes
+over with its job. The next process holds its id from its first moment: the order reads `running`
+until that process saw the job end and saved the result, also in the time between the exit of the
+command and the end of its job, when the lock file is free. A check whose job is queued at a
+reload is not handed on; its order reads `interrupted`.
 
 **The copy.** The check runs in `<state-dir>/orders-1/trees/<tree>/copy`, not in the tree. In the
 tree the daemon runs `git rev-parse --verify HEAD^{commit}` and `git rev-parse
