@@ -42,6 +42,16 @@ use crate::types::Priority;
 /// How long the reader waits for a token before it looks at its flags again.
 const READ_POLL_MS: u16 = 100;
 
+/// The look of the reader at the FIFO: whether a token is there to read
+/// within [`READ_POLL_MS`].
+type Look = fn(&File) -> nix::Result<bool>;
+
+/// The look of every pool the daemon makes: `poll(2)` on the FIFO.
+fn polled(fifo: &File) -> nix::Result<bool> {
+    let mut fds = [PollFd::new(fifo.as_fd(), PollFlags::POLLIN)];
+    poll(&mut fds, READ_POLL_MS).map(|ready| ready > 0)
+}
+
 /// A live process that has the pool's FIFO open, as [`holders`] read it
 /// from `/proc`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +171,8 @@ pub struct Pool {
     path: PathBuf,
     size: usize,
     file: File,
+    /// How the reader looks at the FIFO.
+    look: Look,
     inner: Mutex<Inner>,
     wake: Condvar,
     parked: Condvar,
@@ -390,13 +402,18 @@ impl Waiter {
 impl Pool {
     /// Creates the FIFO at `path` holding `size` tokens and starts the reader.
     pub fn new(path: &Path, size: usize) -> Result<Arc<Self>> {
+        Self::with_look(path, size, polled)
+    }
+
+    /// [`Self::new`] with `look` as the reader's look at the FIFO.
+    fn with_look(path: &Path, size: usize, look: Look) -> Result<Arc<Self>> {
         if size < 1 {
             bail!("jobserver: size must be at least 1");
         }
         let _ = std::fs::remove_file(path);
         nix::unistd::mkfifo(path, Mode::from_bits_truncate(0o600))
             .with_context(|| format!("mkfifo {}", path.display()))?;
-        let pool = Self::open(path, size, Inner::default())?;
+        let pool = Self::open(path, size, Inner::default(), look)?;
         pool.write(size);
         Ok(pool)
     }
@@ -422,12 +439,13 @@ impl Pool {
                 held_back: state.held_back,
                 ..Inner::default()
             },
+            polled,
         );
         drop(inherited);
         pool
     }
 
-    fn open(path: &Path, size: usize, inner: Inner) -> Result<Arc<Self>> {
+    fn open(path: &Path, size: usize, inner: Inner, look: Look) -> Result<Arc<Self>> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -441,6 +459,7 @@ impl Pool {
             path: path.to_path_buf(),
             size,
             file,
+            look,
             inner: Mutex::new(inner),
             wake: Condvar::new(),
             parked: Condvar::new(),
@@ -1139,10 +1158,9 @@ impl Pool {
                     inner = self.wake.wait(inner).expect("jobserver wait");
                 }
             }
-            let mut fds = [PollFd::new(self.file.as_fd(), PollFlags::POLLIN)];
-            match poll(&mut fds, READ_POLL_MS) {
-                Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
-                Ok(_) => {}
+            match (self.look)(&self.file) {
+                Ok(false) | Err(nix::errno::Errno::EINTR) => continue,
+                Ok(true) => {}
                 Err(_) => return,
             }
             match (&self.file).read(&mut buf) {
@@ -2240,5 +2258,28 @@ mod tests {
         p.release(big.take_held());
         assert!(reaches(|| p.free() == 3).await);
         assert_eq!(p.reconcile(), 0);
+    }
+
+    /// A look the system refuses each time, as `poll(2)` is while the limit
+    /// of open files is under the descriptors it is given.
+    fn refused(_: &File) -> nix::Result<bool> {
+        Err(nix::errno::Errno::EINVAL)
+    }
+
+    /// The longest the test below waits for a request to be served.
+    const SERVED_MS: u64 = 10_000;
+
+    #[tokio::test]
+    async fn requests_are_served_while_the_look_at_the_fifo_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let p = Pool::with_look(&fifo, 2, refused).unwrap();
+        let mut first = p.acquire(2);
+        assert!(ready_within(&mut first, SERVED_MS).await, "the first");
+        // The reader goes on after it: the next request has its token once
+        // one comes back.
+        let mut next = p.acquire(1);
+        p.release(1);
+        assert!(ready_within(&mut next, SERVED_MS).await, "the next");
     }
 }
