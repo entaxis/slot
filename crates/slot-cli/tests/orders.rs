@@ -2584,6 +2584,64 @@ fn a_check_without_a_free_descriptor_at_its_start_is_refused_and_the_same_order_
     assert_eq!(s.lines("runs"), 1);
 }
 
+#[test]
+fn a_check_cancelled_in_the_queue_is_refused_and_the_same_order_runs_it() {
+    let web = Options::default().web();
+    let s = Service::start_with(&[("noted", NOTED)], web, |_, _| {});
+    s.ready();
+    // Two jobs hold the two slots of the pool, and the job of the check
+    // waits for one.
+    let (a, b) = (held("held-a"), held("held-b"));
+    let mut jobs = [s.job(&a), s.job(&b)];
+    s.until("the two jobs to run", || {
+        s.lines("held-a") == 1 && s.lines("held-b") == 1
+    });
+    let ask = check("o-1", "t1", &s.commit, "noted");
+    let mut caller = s.caller();
+    caller.send(&ask);
+    s.await_state("o-1", "running");
+    let job = job_of(&s.ask(&look("o-1")));
+    let queued = format!("/api/jobs/{job}");
+    s.until("the job of the check to wait for its slots", || {
+        let found = s.web(&queued);
+        found.is_some_and(|row| row["state"] == "queued")
+    });
+    // The daemon's user cancels the job there, with `slot cancel` at the
+    // socket and the web view of the daemon of the test.
+    let http = s.options.http.expect("the web view").to_string();
+    let mut cancel = Command::new(SLOT);
+    cancel
+        .args(["cancel", &job.to_string(), "--http", &http])
+        .env("SLOT_SOCKET", s.socket())
+        .env("SLOT_CLUSTER_FILE", "off")
+        .env_remove("SLOT_JOB")
+        .env_remove("SLOT_HOST")
+        .env_remove("SLOT_NODE")
+        .env_remove("SLOT_PLACED")
+        .stdin(Stdio::null());
+    let cancelled = cancel.output().unwrap();
+    assert_eq!(cancelled.status.code(), Some(0), "{cancelled:?}");
+    // The order has no result: it is refused, and nothing is saved but its
+    // row.
+    let want = refused("check", "o-1", "service-failed");
+    assert_eq!(parsed(&caller.line()), want, "{}", s.log());
+    let looked = interrupted("look", "o-1", job);
+    assert_eq!(parsed(&s.ask(&look("o-1"))), looked, "{}", s.log());
+    assert_eq!(s.lines("runs"), 0, "a command ran");
+    // The daemon's log names the id and the cancel.
+    let said = said_of(&s, "o-1");
+    let named = "was cancelled before its command started";
+    assert!(said.contains(named), "{said}");
+    // With a slot free, the same order runs the check as the same job.
+    s.release();
+    for held in &mut jobs {
+        assert!(s.exit_of("a job of the pool", held).success());
+    }
+    let want = ended("check", "o-1", job, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&s.ask(&ask)), want, "{}", s.log());
+    assert_eq!(s.lines("runs"), 1);
+}
+
 /// The command of a check that leaves in its copy a directory without the
 /// right to write and one without any right, each with a file in it.
 const CLOSED: &str = r#"echo run >> "$d/runs"
