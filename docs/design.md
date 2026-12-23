@@ -2439,7 +2439,11 @@ answer is `running` while a process holds the lock file of its id and `interrupt
 A line whose write failed is cut off again before the next one is written; if it cannot be cut
 off, no line is written any more and every order that saves is `service-failed`. A daemon that
 starts cuts off a last line without its end. A whole line that is no row keeps the service off,
-with the number of the line in the reason.
+with the number of the line in the reason. The rows have a lock of their own, which the order
+that saves holds across the write and the sync of its line. Under its own lock the pool does not
+take it: what it asks there (the end of a job, the orders between the end of a check and its
+saved answer, the lock file of a job) is answered from marks in memory under a second lock, which
+is held across no write, and the order of a job is found there by the number of the job.
 
 **The lock file.** `<state-dir>/orders-1/locks/<id>.lock`, locked by the daemon (`flock`) and
 given as its standard input to each git command that works on the copy and to the check's

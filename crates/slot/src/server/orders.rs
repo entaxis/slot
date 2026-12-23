@@ -95,7 +95,13 @@ pub(super) struct Orders {
     /// `orders-1` in the state directory: the lock file of each id and
     /// the home of each tree.
     dir: PathBuf,
-    store: Mutex<Store>,
+    /// The rows of the orders. An order holds them across the write and
+    /// the sync of a line. The pool does not take them under its own lock.
+    store: Mutex<Rows>,
+    /// What this daemon works on. Held for a look or a change in memory,
+    /// across no write, no sync and no wait: the pool takes them under its
+    /// own lock. Where both are held, the rows are taken first.
+    marks: Mutex<Marks>,
     /// Counts up whenever what the question about some id reads changed.
     changed: watch::Sender<u64>,
     /// One order for a check is admitted at a time.
@@ -117,21 +123,25 @@ pub(super) struct Orders {
     connections: Arc<Semaphore>,
 }
 
-struct Store {
-    rows: Rows,
+/// The marks of the orders this daemon works on, beside their rows.
+#[derive(Default)]
+struct Marks {
     /// The orders this daemon carries out, by id.
     live: HashMap<String, Live>,
+    /// The id of each of them, by the job of its check.
+    jobs: HashMap<i64, String>,
     /// The ids whose check an earlier daemon made and this one saw end,
     /// while their result is saved.
     closing: HashSet<String>,
     /// The ids whose check an earlier daemon made and handed to this one
     /// while it ran, until this one sees it end.
     adopted: HashSet<String>,
+    /// Those checks by their job: the id and what its order named.
+    handed: HashMap<i64, (String, Check)>,
 }
 
 /// An order this daemon carries out.
 struct Live {
-    job: i64,
     /// The lock file of the id, locked.
     lock: File,
     /// How the job ended, once the pool ended it.
@@ -256,12 +266,8 @@ impl Orders {
             settings,
             acceptor: TlsAcceptor::from(config),
             dir,
-            store: Mutex::new(Store {
-                rows,
-                live: HashMap::new(),
-                closing: HashSet::new(),
-                adopted: HashSet::new(),
-            }),
+            store: Mutex::new(rows),
+            marks: Mutex::new(Marks::default()),
             changed: watch::Sender::new(0),
             admission: tokio::sync::Mutex::new(()),
             turns: Mutex::new(HashMap::new()),
@@ -277,35 +283,35 @@ impl Orders {
 
     /// The highest job number a row keeps.
     pub(super) fn highest_job(&self) -> i64 {
-        self.store.lock().expect("orders lock").rows.highest_job()
+        self.store.lock().expect("rows lock").highest_job()
     }
 
     /// The orders this daemon carries out whose answer is not saved yet.
     pub(super) fn unanswered(&self) -> usize {
-        let g = self.store.lock().expect("orders lock");
-        g.live.len() + g.closing.len()
+        let m = self.marks.lock().expect("marks lock");
+        m.live.len() + m.closing.len()
     }
 
     /// Whether job `job` is the check of an order this daemon carries out.
     pub(super) fn runs(&self, job: i64) -> bool {
-        let g = self.store.lock().expect("orders lock");
-        g.live.values().any(|live| live.job == job)
+        let m = self.marks.lock().expect("marks lock");
+        m.jobs.contains_key(&job)
     }
 
     /// The standard input of the command of job `job`: the lock file of
     /// its order, or why it cannot be handed on. `None` for a job that is
     /// no check of an order.
     pub(super) fn input(&self, job: i64) -> Option<std::io::Result<File>> {
-        let g = self.store.lock().expect("orders lock");
-        let live = g.live.values().find(|l| l.job == job)?;
+        let m = self.marks.lock().expect("marks lock");
+        let live = m.jobs.get(&job).and_then(|id| m.live.get(id))?;
         Some(live.lock.try_clone())
     }
 
     /// The orders whose check ended and whose answer is not saved yet.
     pub(super) fn ending(&self) -> usize {
-        let g = self.store.lock().expect("orders lock");
-        let ended = g.live.values().filter(|live| live.end.is_some());
-        ended.count() + g.closing.len()
+        let m = self.marks.lock().expect("marks lock");
+        let ended = m.live.values().filter(|live| live.end.is_some());
+        ended.count() + m.closing.len()
     }
 
     /// Waits until no order is between the end of its check and its saved
@@ -323,10 +329,13 @@ impl Orders {
     /// one. The id of each that is the check of an order reads `running`
     /// until this daemon saw the job end and saved its result.
     pub(super) fn adopt(&self, jobs: &[i64]) {
-        let mut g = self.store.lock().expect("orders lock");
-        let open = g.rows.open_rows().filter(|(_, _, job)| jobs.contains(job));
-        let ids: Vec<String> = open.map(|(id, _, _)| id.to_string()).collect();
-        g.adopted.extend(ids);
+        let rows = self.store.lock().expect("rows lock");
+        let mut m = self.marks.lock().expect("marks lock");
+        let open = rows.open_rows().filter(|(_, _, job)| jobs.contains(job));
+        for (id, check, job) in open {
+            m.adopted.insert(id.to_string());
+            m.handed.insert(job, (id.to_string(), check.clone()));
+        }
     }
 
     /// The pool ended job `job` with `exit`; `started` says whether its
@@ -336,21 +345,25 @@ impl Orders {
     /// check an earlier daemon made and handed over, the id and what it
     /// named come back: [`Self::save_adopted`] saves its result. Called
     /// while the job leaves the table of the pool, so that an order is
-    /// never without its job and without the mark of its end.
+    /// never without its job and without the mark of its end. The order
+    /// is found by the number of the job, among the marks alone: no row
+    /// is read, and the rows are not waited for.
     pub(super) fn job_ended(&self, job: i64, exit: i32, started: bool) -> Option<(String, Check)> {
-        let mut g = self.store.lock().expect("orders lock");
-        if let Some(live) = g.live.values_mut().find(|l| l.job == job) {
-            live.end = Some(if started {
-                JobEnd::Ran(exit)
-            } else {
-                JobEnd::NotStarted
-            });
+        let mut marks = self.marks.lock().expect("marks lock");
+        let m = &mut *marks;
+        if let Some(id) = m.jobs.get(&job) {
+            if let Some(live) = m.live.get_mut(id) {
+                live.end = Some(if started {
+                    JobEnd::Ran(exit)
+                } else {
+                    JobEnd::NotStarted
+                });
+            }
             return None;
         }
-        let open = g.rows.open_rows().find(|(_, _, kept)| *kept == job);
-        let (id, check) = open.map(|(id, check, _)| (id.to_string(), check.clone()))?;
-        g.adopted.remove(&id);
-        g.closing.insert(id.clone()).then_some((id, check))
+        let (id, check) = m.handed.remove(&job)?;
+        m.adopted.remove(&id);
+        m.closing.insert(id.clone()).then_some((id, check))
     }
 
     /// Saves the result of the check `order` an earlier daemon made, whose
@@ -377,7 +390,7 @@ impl Orders {
         // still hold the lock: git then gets the file without it, and the
         // result is saved all the same.
         let lock = {
-            let _rows = self.store.lock().expect("orders lock");
+            let _rows = self.store.lock().expect("rows lock");
             self.lock(id).or_else(|_| File::open(self.lock_path(id)))
         };
         let counted = at_start.and_then(|text| {
@@ -386,7 +399,7 @@ impl Orders {
             let lock = lock.map_err(|e| format!("the lock of the order: {e}"))?;
             Ok::<_, String>((at_start, tree::changed(&home, &lock, limits)?))
         });
-        let mut g = self.store.lock().expect("orders lock");
+        let mut rows = self.store.lock().expect("rows lock");
         let saved = counted.and_then(|(changed_at_start, changed_at_end)| {
             let ended = State::Ended {
                 job,
@@ -396,11 +409,13 @@ impl Orders {
                 exit,
             };
             let first = frame::answer(frame::CHECK, id, &ended);
-            let saved = g.rows.save_first(id, &first, now_ms());
+            let saved = rows.save_first(id, &first, now_ms());
             saved.map_err(|e| format!("{}: {e}", rows::FILE))
         });
-        g.closing.remove(id);
-        drop(g);
+        // The mark goes while the rows are held: a look, which takes the
+        // rows first, finds the answer or the mark.
+        self.marks.lock().expect("marks lock").closing.remove(id);
+        drop(rows);
         if let Err(why) = saved {
             eprintln!("slot: orders: order {id}: {why}");
         }
@@ -456,15 +471,21 @@ impl Orders {
         }
     }
 
-    fn status(&self, g: &Store, id: &str) -> Status {
-        let Some(row) = g.rows.get(id) else {
+    /// What the question about the id `id` reads, with the rows held: an
+    /// answer is saved and the mark of its order taken away under them, so
+    /// a look finds one of the two.
+    fn status(&self, rows: &Rows, id: &str) -> Status {
+        let Some(row) = rows.get(id) else {
             return Status::Unknown;
         };
         if let Some(first) = &row.first {
             return Status::First(first.clone());
         }
         let job = row.job.unwrap_or_default();
-        let ours = g.live.contains_key(id) || g.closing.contains(id) || g.adopted.contains(id);
+        let ours = {
+            let m = self.marks.lock().expect("marks lock");
+            m.live.contains_key(id) || m.closing.contains(id) || m.adopted.contains(id)
+        };
         if ours || self.held(id) {
             Status::Running(job)
         } else {
@@ -477,12 +498,17 @@ impl Orders {
     /// before, one that was handed to this daemon, or one whose result is
     /// being saved.
     fn busy(&self, tree: &str, id: &str) -> bool {
-        let g = self.store.lock().expect("orders lock");
-        g.rows.open_rows().any(|(other, check, _)| {
-            other != id
-                && check.tree == tree
-                && !g.live.contains_key(other)
-                && (g.closing.contains(other) || g.adopted.contains(other) || self.held(other))
+        let rows = self.store.lock().expect("rows lock");
+        rows.open_rows().any(|(other, check, _)| {
+            if other == id || check.tree != tree {
+                return false;
+            }
+            let (live, kept) = {
+                let m = self.marks.lock().expect("marks lock");
+                let kept = m.closing.contains(other) || m.adopted.contains(other);
+                (m.live.contains_key(other), kept)
+            };
+            !live && (kept || self.held(other))
         })
     }
 
@@ -556,8 +582,8 @@ impl Orders {
     /// What became of the id `id`. Saves nothing.
     fn look(&self, id: &str) -> String {
         let status = {
-            let g = self.store.lock().expect("orders lock");
-            self.status(&g, id)
+            let rows = self.store.lock().expect("rows lock");
+            self.status(&rows, id)
         };
         let refuse = |refusal| frame::refusal(Some(frame::LOOK), Some(id), refusal);
         let state = match status {
@@ -586,8 +612,8 @@ impl Orders {
         let failed = || frame::refusal(Some(frame::CHECK), Some(id), frame::SERVICE_FAILED);
         loop {
             let status = {
-                let g = self.store.lock().expect("orders lock");
-                self.status(&g, id)
+                let rows = self.store.lock().expect("rows lock");
+                self.status(&rows, id)
             };
             match status {
                 Status::First(first) => return first,
@@ -605,15 +631,15 @@ impl Orders {
     /// refusal for another content, as the answer. Otherwise the job number
     /// kept for an order that was interrupted, or none for a new id.
     fn known(&self, id: &str, check: &Check) -> Result<Option<i64>, Admitted> {
-        let g = self.store.lock().expect("orders lock");
-        let Some(row) = g.rows.get(id) else {
+        let rows = self.store.lock().expect("rows lock");
+        let Some(row) = rows.get(id) else {
             return Ok(None);
         };
         if row.check != *check {
             let other = frame::refusal(Some(frame::CHECK), Some(id), frame::ID_HAS_OTHER_CONTENT);
             return Err(Admitted::Answer(other));
         }
-        match self.status(&g, id) {
+        match self.status(&rows, id) {
             Status::First(first) => Err(Admitted::Answer(first)),
             Status::Running(job) => {
                 let running = State::Running { job };
@@ -672,8 +698,8 @@ impl Orders {
             // answer of the id.
             let first = frame::refusal(Some(frame::CHECK), Some(id), frame::COMMIT_NOT_HELD);
             let saved = {
-                let mut g = self.store.lock().expect("orders lock");
-                g.rows.save_refused(id, check, &first, now_ms())
+                let mut rows = self.store.lock().expect("rows lock");
+                rows.save_refused(id, check, &first, now_ms())
             };
             if let Err(e) = saved {
                 eprintln!("slot: orders: {}: {e}", rows::FILE);
@@ -688,11 +714,7 @@ impl Orders {
             return refuse(frame::POOL_CANNOT_TAKE);
         }
         // The orders this daemon carries out at a time have a bound.
-        let open = {
-            let g = self.store.lock().expect("orders lock");
-            g.live.len() + g.closing.len()
-        };
-        if open >= self.settings.open_orders {
+        if self.unanswered() >= self.settings.open_orders {
             return refuse(frame::POOL_CANNOT_TAKE);
         }
         let job = {
@@ -706,7 +728,7 @@ impl Orders {
         // id is taken under the lock of the rows, as every look at it is:
         // no look finds it at the moment it is taken.
         {
-            let mut g = self.store.lock().expect("orders lock");
+            let mut rows = self.store.lock().expect("rows lock");
             let lock = match self.lock(id) {
                 Ok(lock) => lock,
                 Err(e) => {
@@ -715,17 +737,17 @@ impl Orders {
                 }
             };
             if kept.is_none()
-                && let Err(e) = g.rows.save(id, check, job, now_ms())
+                && let Err(e) = rows.save(id, check, job, now_ms())
             {
                 eprintln!("slot: orders: {}: {e}", rows::FILE);
                 return refuse(frame::SERVICE_FAILED);
             }
-            let live = Live {
-                job,
-                lock,
-                end: None,
-            };
-            g.live.insert(id.to_string(), live);
+            let live = Live { lock, end: None };
+            // The mark of the order, while its row is held: a look finds
+            // the row with it.
+            let mut m = self.marks.lock().expect("marks lock");
+            m.jobs.insert(job, id.to_string());
+            m.live.insert(id.to_string(), live);
         }
         let work = Work {
             id: id.to_string(),
@@ -748,12 +770,16 @@ impl Orders {
     async fn carry_out(self: &Arc<Self>, server: &Arc<Server>, w: &Work) {
         let result = self.run(server, w).await;
         let saved = {
-            let mut g = self.store.lock().expect("orders lock");
+            let mut rows = self.store.lock().expect("rows lock");
             let saved = result.and_then(|first| {
-                let saved = g.rows.save_first(&w.id, &first, now_ms());
+                let saved = rows.save_first(&w.id, &first, now_ms());
                 saved.map_err(|e| format!("{}: {e}", rows::FILE))
             });
-            g.live.remove(&w.id);
+            // The mark goes while the rows are held: a look finds the
+            // answer or the mark.
+            let mut m = self.marks.lock().expect("marks lock");
+            m.live.remove(&w.id);
+            m.jobs.remove(&w.job);
             saved
         };
         if let Err(why) = saved
@@ -776,8 +802,8 @@ impl Orders {
         // git works on the copy as a part of the order: it holds the lock
         // of the order, as the command of the check does after it.
         let lock = {
-            let g = self.store.lock().expect("orders lock");
-            g.live.get(&w.id).map(|live| live.lock.try_clone())
+            let m = self.marks.lock().expect("marks lock");
+            m.live.get(&w.id).map(|live| live.lock.try_clone())
         };
         let lock = match lock {
             Some(Ok(lock)) => Arc::new(lock),
@@ -851,8 +877,8 @@ impl Orders {
             }
         }
         let ended = {
-            let g = self.store.lock().expect("orders lock");
-            g.live.get(&w.id).and_then(|live| live.end)
+            let m = self.marks.lock().expect("marks lock");
+            m.live.get(&w.id).and_then(|live| live.end)
         };
         let exit = match ended {
             Some(JobEnd::Ran(exit)) => exit,
