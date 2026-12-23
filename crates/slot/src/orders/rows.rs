@@ -8,7 +8,9 @@
 //!
 //! The file only grows: no order and no command deletes a row, so an id is
 //! never free again. Each line is written in one write and synced to disk
-//! before the service goes on.
+//! before the service goes on. A line that was not written to its end is
+//! cut off again, at once or by the daemon that starts next; a whole line
+//! that is no row stops the start.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -58,12 +60,28 @@ struct Line {
 #[derive(Debug)]
 pub struct Rows {
     file: File,
-    rows: BTreeMap<String, Row>,
+    by_id: BTreeMap<String, Row>,
+    /// The octets of the file: where the next line starts.
+    len: u64,
+    /// A part of a line is in the file and could not be cut off: nothing
+    /// is written behind it.
+    broken: bool,
+    /// A test seam: the next line is written up to this octet, and its
+    /// write fails.
+    #[cfg(test)]
+    fail_after: Option<usize>,
+}
+
+fn no_row(n: usize, why: &str) -> io::Error {
+    let why = format!("line {n} is no row: {why}");
+    io::Error::new(io::ErrorKind::InvalidData, why)
 }
 
 impl Rows {
     /// Opens the file of `state_dir` and reads every line of it. A last
-    /// line that was not written to its end is no row.
+    /// line that was not written to its end is no row and is cut off. A
+    /// whole line that is no row is an error: the file is not what the
+    /// service wrote.
     pub fn open(state_dir: &Path) -> io::Result<Self> {
         let mut file = OpenOptions::new()
             .create(true)
@@ -73,52 +91,61 @@ impl Rows {
             .open(state_dir.join(FILE))?;
         let mut text = Vec::new();
         file.read_to_end(&mut text)?;
+        let whole = text
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |at| at + 1);
+        if whole < text.len() {
+            text.truncate(whole);
+            file.set_len(whole as u64)?;
+            file.sync_data()?;
+        }
         let mut rows = BTreeMap::new();
-        for line in text.split(|b| *b == b'\n') {
-            let Ok(l) = serde_json::from_slice::<Line>(line) else {
-                continue;
-            };
-            match (l.tree, l.commit, l.name) {
-                (Some(tree), Some(commit), Some(name)) => {
-                    let row = Row {
-                        check: Check { tree, commit, name },
-                        job: l.job,
-                        first: l.answer,
-                    };
-                    rows.entry(l.id).or_insert(row);
-                }
-                _ => {
-                    if let Some(row) = rows.get_mut(&l.id)
-                        && row.first.is_none()
-                    {
-                        row.first = l.answer;
-                    }
+        for (n, line) in text.split_inclusive(|b| *b == b'\n').enumerate() {
+            let line = &line[..line.len() - 1];
+            let l = serde_json::from_slice::<Line>(line);
+            let l = l.map_err(|e| no_row(n + 1, &e.to_string()))?;
+            if let (Some(tree), Some(commit), Some(name)) = (l.tree, l.commit, l.name) {
+                let row = Row {
+                    check: Check { tree, commit, name },
+                    job: l.job,
+                    first: l.answer,
+                };
+                rows.entry(l.id).or_insert(row);
+            } else {
+                let Some(row) = rows.get_mut(&l.id) else {
+                    return Err(no_row(n + 1, "an answer for an id without a row"));
+                };
+                if row.first.is_none() {
+                    row.first = l.answer;
                 }
             }
         }
-        // The next line starts a line of its own.
-        if text.last().is_some_and(|b| *b != b'\n') {
-            file.write_all(b"\n")?;
-            file.sync_data()?;
-        }
-        Ok(Self { file, rows })
+        Ok(Self {
+            file,
+            by_id: rows,
+            len: whole as u64,
+            broken: false,
+            #[cfg(test)]
+            fail_after: None,
+        })
     }
 
     /// The row of the id `id`.
     pub fn get(&self, id: &str) -> Option<&Row> {
-        self.rows.get(id)
+        self.by_id.get(id)
     }
 
     /// The highest job number a row keeps; 0 without one.
     pub fn highest_job(&self) -> i64 {
-        let jobs = self.rows.values().filter_map(|r| r.job);
+        let jobs = self.by_id.values().filter_map(|r| r.job);
         jobs.max().unwrap_or(0)
     }
 
     /// The ids of the rows without a first answer, with what each named
     /// and the job number kept for it.
     pub fn open_rows(&self) -> impl Iterator<Item = (&str, &Check, i64)> {
-        let open = self.rows.iter().filter(|(_, r)| r.first.is_none());
+        let open = self.by_id.iter().filter(|(_, r)| r.first.is_none());
         open.filter_map(|(id, r)| Some((id.as_str(), &r.check, r.job?)))
     }
 
@@ -148,7 +175,7 @@ impl Rows {
         first: Option<&str>,
         at_ms: i64,
     ) -> io::Result<()> {
-        if self.rows.contains_key(id) {
+        if self.by_id.contains_key(id) {
             return Err(io::Error::other("the id has a row"));
         }
         self.append(&Line {
@@ -165,14 +192,14 @@ impl Rows {
             job,
             first: first.map(str::to_string),
         };
-        self.rows.insert(id.to_string(), row);
+        self.by_id.insert(id.to_string(), row);
         Ok(())
     }
 
     /// Saves the first answer `first` of the id `id`, whose row is there
     /// and has none.
     pub fn save_first(&mut self, id: &str, first: &str, at_ms: i64) -> io::Result<()> {
-        if self.rows.get(id).is_none_or(|r| r.first.is_some()) {
+        if self.by_id.get(id).is_none_or(|r| r.first.is_some()) {
             return Err(io::Error::other("the id has no row without an answer"));
         }
         self.append(&Line {
@@ -184,18 +211,39 @@ impl Rows {
             at_ms,
             answer: Some(first.to_string()),
         })?;
-        if let Some(row) = self.rows.get_mut(id) {
+        if let Some(row) = self.by_id.get_mut(id) {
             row.first = Some(first.to_string());
         }
         Ok(())
     }
 
-    /// Writes one line in one write and syncs it to disk.
+    /// Writes one line in one write and syncs it to disk. What a write
+    /// that failed left of the line is cut off, so that the next line
+    /// starts a line of its own; if that fails too, no line is written any
+    /// more.
     fn append(&mut self, line: &Line) -> io::Result<()> {
+        if self.broken {
+            return Err(io::Error::other("a part of a line could not be cut off"));
+        }
         let mut octets = serde_json::to_vec(line).map_err(io::Error::other)?;
         octets.push(b'\n');
-        self.file.write_all(&octets)?;
-        self.file.sync_data()
+        let written = self.write(&octets).and_then(|()| self.file.sync_data());
+        if let Err(e) = written {
+            let cut = self.file.set_len(self.len);
+            self.broken = cut.and_then(|()| self.file.sync_data()).is_err();
+            return Err(e);
+        }
+        self.len += octets.len() as u64;
+        Ok(())
+    }
+
+    fn write(&mut self, octets: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(part) = self.fail_after.take() {
+            self.file.write_all(&octets[..part.min(octets.len())])?;
+            return Err(io::Error::other("a write that fails, for a test"));
+        }
+        self.file.write_all(octets)
     }
 }
 
@@ -225,6 +273,37 @@ mod tests {
         text.push_str(r#"{"id":"o-3","tree":"t1","commit":"0","name":"a","job":3,"at_ms":1}"#);
         text.push('\n');
         std::fs::write(&path, text).unwrap();
+        assert!(Rows::open(d.path()).is_err());
+    }
+
+    #[test]
+    fn a_line_whose_write_fails_is_cut_off_and_the_next_row_is_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let mut rows = Rows::open(d.path()).unwrap();
+        rows.save("o-1", &check("a"), 1, 10).unwrap();
+        rows.fail_after = Some(12);
+        assert!(rows.save("o-2", &check("a"), 2, 11).is_err());
+        assert_eq!(rows.get("o-2"), None);
+        rows.save("o-3", &check("a"), 3, 12).unwrap();
+        rows.fail_after = Some(5);
+        assert!(rows.save_first("o-1", "{}", 13).is_err());
+        assert_eq!(rows.get("o-1").unwrap().first, None);
+        rows.save_first("o-1", "{\"ok\":true}", 14).unwrap();
+        drop(rows);
+        let text = std::fs::read_to_string(d.path().join(FILE)).unwrap();
+        assert_eq!(text.lines().count(), 3, "{text}");
+        let rows = Rows::open(d.path()).unwrap();
+        assert_eq!(rows.get("o-2"), None);
+        assert_eq!(rows.get("o-3").and_then(|r| r.job), Some(3));
+        let first = rows.get("o-1").and_then(|r| r.first.as_deref());
+        assert_eq!(first, Some("{\"ok\":true}"));
+    }
+
+    #[test]
+    fn an_answer_for_an_id_without_a_row_stops_the_start() {
+        let d = tempfile::tempdir().unwrap();
+        let line = "{\"id\":\"o-9\",\"at_ms\":1,\"answer\":\"{}\"}\n";
+        std::fs::write(d.path().join(FILE), line).unwrap();
         assert!(Rows::open(d.path()).is_err());
     }
 
@@ -269,6 +348,9 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         let mut rows = Rows::open(d.path()).unwrap();
         assert_eq!(rows.get("o-2"), None);
+        // The half line is cut off.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with("\"at_ms\":1}\n"), "{text}");
         // The next row is on a line of its own.
         rows.save("o-3", &check("unit"), 8, 2).unwrap();
         drop(rows);

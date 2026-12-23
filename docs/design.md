@@ -2418,6 +2418,10 @@ trimmed. A row is saved with the job number kept for its check before the job is
 line has the octets of the first answer. A daemon that starts reads every line and gives job
 numbers above every number in the rows, in `last-job-id` and in the job log. A row without an
 answer is `running` while a process holds the lock file of its id and `interrupted` otherwise.
+A line whose write failed is cut off again before the next one is written; if it cannot be cut
+off, no line is written any more and every order that saves is `service-failed`. A daemon that
+starts cuts off a last line without its end. A whole line that is no row keeps the service off,
+with the number of the line in the reason.
 
 **The lock file.** `<state-dir>/orders-1/locks/<id>.lock`, locked by the daemon (`flock`) and
 given as its standard input to each git command that works on the copy and to the check's
