@@ -980,6 +980,8 @@ impl Orders {
             ..Request::default()
         };
         let (gone_tx, gone_rx) = watch::channel(false);
+        // Whether the job was cancelled, read after its end.
+        let stopped = gone_rx.clone();
         let (tx, mut rx) = mpsc::unbounded_channel();
         // The user of the daemon may cancel the job.
         let stop = Stop {
@@ -1022,6 +1024,13 @@ impl Orders {
             // launcher that is not found, a job cancelled in the queue.
             Some(JobEnd::NotStarted) => {
                 let job = w.job;
+                let cancelled = *stopped.borrow();
+                // The daemon's user took the job back: the reason says so.
+                if cancelled {
+                    return Err(format!(
+                        "job {job} was cancelled before its command started: {said}"
+                    ));
+                }
                 return Err(format!(
                     "job {job} ended before its command started: {said}"
                 ));

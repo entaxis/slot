@@ -2545,7 +2545,9 @@ request the daemon answers without a job of the pool, as for a program that is n
 result: the order is `service-failed`, its row stays without an answer, and the reason is in the
 daemon's log. Neither has a job that ended before its command started, which the pool says as it
 ends the job: no descriptor for the lock or the pipes, no process, a launcher that is not found,
-a cancel in the queue. `ended` stands for a command that started, and the same order starts such
+a cancel in the queue. Of a job that the daemon's user cancelled the reason in the log says that
+it was cancelled, read from the job's own stop signal and not from what the pool said last.
+`ended` stands for a command that started, and the same order starts such
 a check again under its job number. The pool has no sign that the command behind a launcher
 began: under `--memory-max` or `--sandbox` the exit code of a result can be the launcher's. The
 listener stays up while the daemon drains and refuses checks by name.
