@@ -19,6 +19,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -31,7 +32,7 @@ const SLOT: &str = env!("CARGO_BIN_EXE_slot");
 const WAIT: Duration = Duration::from_secs(10);
 
 /// The DNS name the caller's certificate carries and the settings ask for.
-const CALLER: &str = "caller.test";
+const CALLER: &str = "caller.orders.test";
 
 /// The command of a check that notes its run in the file `runs`.
 const NOTED: &str = r#"echo run >> "$d/runs""#;
@@ -86,6 +87,16 @@ mod tls {
         pub other_certificate: PathBuf,
         /// Its key.
         pub other_key: PathBuf,
+        /// A certificate of the same authority with a wildcard that stands
+        /// for the caller's name.
+        pub wildcard_certificate: PathBuf,
+        /// Its key.
+        pub wildcard_key: PathBuf,
+        /// A certificate with the caller's name that another authority
+        /// signed.
+        pub foreign_certificate: PathBuf,
+        /// Its key.
+        pub foreign_key: PathBuf,
     }
 
     impl Files {
@@ -99,6 +110,10 @@ mod tls {
                 caller_key: dir.join("caller.key"),
                 other_certificate: dir.join("other.pem"),
                 other_key: dir.join("other.key"),
+                wildcard_certificate: dir.join("wildcard.pem"),
+                wildcard_key: dir.join("wildcard.key"),
+                foreign_certificate: dir.join("foreign.pem"),
+                foreign_key: dir.join("foreign.key"),
             }
         }
     }
@@ -173,6 +188,32 @@ mod tls {
             dns(OTHER).map_err(failed)?,
             ExtendedKeyUsagePurpose::ClientAuth,
             (&files.other_certificate, &files.other_key),
+        )?;
+        // A wildcard in the place of the first label of the caller's name.
+        let rest = caller.split_once('.').map_or(caller, |(_, rest)| rest);
+        certificate(
+            &issuer,
+            dns(&format!("*.{rest}")).map_err(failed)?,
+            ExtendedKeyUsagePurpose::ClientAuth,
+            (&files.wildcard_certificate, &files.wildcard_key),
+        )?;
+        // An authority the settings do not name signs the caller's name.
+        let key = KeyPair::generate().map_err(failed)?;
+        let mut foreign = CertificateParams::new(Vec::<String>::new()).map_err(failed)?;
+        foreign.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        foreign.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        foreign
+            .distinguished_name
+            .push(DnType::CommonName, "another authority");
+        let issuer = Issuer::new(foreign, key);
+        certificate(
+            &issuer,
+            dns(caller).map_err(failed)?,
+            ExtendedKeyUsagePurpose::ClientAuth,
+            (&files.foreign_certificate, &files.foreign_key),
         )
     }
 
@@ -426,12 +467,27 @@ fn settings(root: &Path, addr: SocketAddr, files: &tls::Files, checks: &[(&str, 
 /// Starts `slot serve` in the test's directory `root`, with the settings of
 /// the service there.
 fn serve(root: &Path) -> Child {
+    serve_with(root, None)
+}
+
+/// Starts such a daemon that may have `open_files` open files: a shell
+/// sets the limit and then becomes the daemon.
+fn serve_with(root: &Path, open_files: Option<u32>) -> Child {
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(root.join("daemon.log"))
         .unwrap();
-    Command::new(SLOT)
+    let mut daemon = match open_files {
+        Some(limit) => {
+            let mut shell = Command::new("sh");
+            let script = format!("ulimit -n {limit} && exec \"$0\" \"$@\"");
+            shell.arg("-c").arg(script).arg(SLOT);
+            shell
+        }
+        None => Command::new(SLOT),
+    };
+    daemon
         .env("SLOT_CLUSTER_FILE", "off")
         .env("SLOT_ORDERS_FILE", root.join("orders.toml"))
         .env(TAKEN, "taken")
@@ -478,6 +534,17 @@ impl Service {
     /// Starts such a daemon after `arrange` changed the files of the
     /// certificates, and waits for its socket alone.
     fn start_after(checks: &[(&str, &str)], arrange: impl FnOnce(&tls::Files)) -> Self {
+        Self::start_from(checks, "", None, arrange)
+    }
+
+    /// Starts such a daemon whose settings begin with the lines `first`,
+    /// and that may have `open_files` open files.
+    fn start_from(
+        checks: &[(&str, &str)],
+        first: &str,
+        open_files: Option<u32>,
+        arrange: impl FnOnce(&tls::Files),
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (parent, commit) = tree(&root);
@@ -486,10 +553,10 @@ impl Service {
         let bind = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = bind.local_addr().unwrap();
         drop(bind);
-        let text = settings(&root, addr, &files, checks);
+        let text = first.to_string() + &settings(&root, addr, &files, checks);
         std::fs::write(root.join("orders.toml"), text).unwrap();
         arrange(&files);
-        let daemon = serve(&root);
+        let daemon = serve_with(&root, open_files);
         let s = Self {
             daemon,
             dir,
@@ -981,4 +1048,100 @@ fn a_tree_whose_settings_and_files_name_programs_starts_none_of_them() {
     assert_eq!(started, "", "a program of the tree was started");
     // The check read the file of the commit.
     assert_eq!(std::fs::read_to_string(root.join("seen")).unwrap(), "2\n");
+}
+
+#[test]
+fn an_order_beyond_the_open_orders_of_the_settings_is_refused_by_name() {
+    let script = held("held");
+    let checks = [("held", script.as_str()), ("noted", NOTED)];
+    let s = Service::start_from(&checks, "open_orders = 2\n", None, |_| {});
+    s.ready();
+    // Two orders whose callers went away: each is open until its check
+    // ended, the second behind the first in their tree.
+    for id in ["o-1", "o-2"] {
+        let mut caller = s.caller();
+        caller.send(&check(id, "t1", &s.commit, "held"));
+        s.await_state(id, "running");
+        drop(caller);
+    }
+    // A third is refused by name, and nothing is saved under its id.
+    let third = check("o-3", "t1", &s.commit, "noted");
+    let want = refused("check", "o-3", "pool-cannot-take");
+    assert_eq!(parsed(&s.ask(&third)), want, "{}", s.log());
+    let unknown = refused("look", "o-3", "id-unknown");
+    assert_eq!(parsed(&s.ask(&look("o-3"))), unknown);
+    // An order that is open is answered as before.
+    let first = s.ask(&check("o-1", "t1", &s.commit, "held"));
+    assert_eq!(state_of(&first), "running", "{}", s.log());
+    // When the open orders ended, the same third order is taken.
+    s.release();
+    s.await_state("o-1", "ended");
+    s.await_state("o-2", "ended");
+    assert_eq!(state_of(&s.ask(&third)), "ended", "{}", s.log());
+    assert_eq!(s.lines("held"), 2);
+    assert_eq!(s.lines("runs"), 1);
+}
+
+#[test]
+fn a_connection_beyond_the_open_files_waits_at_the_socket() {
+    // A daemon that may have 96 open files, and more connections to its
+    // socket than that.
+    let mut s = Service::start_from(&[("noted", NOTED)], "", Some(96), |_| {});
+    let flood: Vec<UnixStream> = (0..160)
+        .filter_map(|_| UnixStream::connect(s.socket()).ok())
+        .collect();
+    // Each of them is taken or waits; none finds the socket gone.
+    assert_eq!(flood.len(), 160, "connections:\n{}", s.log());
+    s.until("the daemon to meet its limit", || {
+        s.log().contains("Too many open files")
+    });
+    drop(flood);
+    // The daemon is there and takes a job.
+    let mut job = s.job(r#"echo run >> "$d/job""#);
+    assert!(s.exit_of("a job of the pool", &mut job).success());
+    assert_eq!(s.job_log().len(), 1, "{}", s.log());
+    assert!(s.daemon.try_wait().unwrap().is_none(), "{}", s.log());
+}
+
+#[test]
+fn a_certificate_of_another_authority_or_with_a_wildcard_reads_no_line() {
+    let s = Service::start(&[("noted", NOTED)]);
+    let ask = check("o-1", "t1", &s.commit, "noted");
+    // The caller's name signed by an authority the settings do not name,
+    // and a wildcard of the settings' authority that stands for the name.
+    let foreign = (&*s.tls.foreign_certificate, &*s.tls.foreign_key);
+    let wildcard = (&*s.tls.wildcard_certificate, &*s.tls.wildcard_key);
+    for (what, own) in [("another authority", foreign), ("a wildcard", wildcard)] {
+        let read = tls::connect_as(s.addr, &s.tls, Some(own)).and_then(|mut stream| {
+            stream.write_all(ask.as_bytes())?;
+            stream.flush()?;
+            let mut buf = [0u8; 256];
+            let n = stream.read(&mut buf)?;
+            Ok(buf[..n].to_vec())
+        });
+        if let Ok(read) = read {
+            let read = String::from_utf8_lossy(&read);
+            assert!(read.is_empty(), "{what} read {read:?}");
+        }
+        // The order was not read: its id is unknown.
+        let unknown = refused("look", "o-1", "id-unknown");
+        assert_eq!(parsed(&s.ask(&look("o-1"))), unknown, "{what}");
+    }
+    s.assert_nothing_ran();
+}
+
+#[test]
+fn a_check_after_a_kill_of_git_during_the_copy_runs_in_a_copy_made_new() {
+    let s = Service::start(&[("noted", NOTED)]);
+    let first = s.ask(&check("o-1", "t1", &s.commit, "noted"));
+    assert_eq!(state_of(&first), "ended", "{}", s.log());
+    // What git leaves when it is killed while it writes the copy: the lock
+    // of its index, and an index that is not whole.
+    let own = s.root().join("state/orders-1/trees/t1/git");
+    std::fs::write(own.join("index.lock"), "half").unwrap();
+    std::fs::write(own.join("index"), "half").unwrap();
+    let next = s.ask(&check("o-2", "t1", &s.commit, "noted"));
+    let want = ended("check", "o-2", job_of(&first) + 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&next), want, "{}", s.log());
+    assert_eq!(s.lines("runs"), 2);
 }
