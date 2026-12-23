@@ -8,7 +8,7 @@
 //!
 //! The file of the service's key is refused unread when others than its
 //! owner and its group may read or write it, and when it is no regular
-//! file.
+//! file. The file of the authorities is refused when others may write it.
 
 use std::fs::{Metadata, OpenOptions};
 use std::io::Read;
@@ -159,6 +159,10 @@ pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// certificate asked of every caller.
 pub fn server_config(s: &Settings) -> Result<Arc<ServerConfig>, String> {
     let provider = provider();
+    // Who may write the file of the authorities names the callers.
+    let at = format!("client_ca {}", s.client_ca.display());
+    let meta = std::fs::metadata(&s.client_ca).map_err(|e| format!("{at}: {e}"))?;
+    super::settings::owners_alone(&meta).map_err(|why| format!("{at}: {why}"))?;
     let mut roots = RootCertStore::empty();
     for authority in certificates("client_ca", &s.client_ca)? {
         roots

@@ -150,12 +150,25 @@ impl Orders {
     /// git older than [`tree::GIT_SINCE`]: the daemon says why and goes on.
     pub(super) fn load(cfg: &Config) -> Option<Arc<Self>> {
         let path = cfg.orders_file.as_ref()?;
-        if !path.exists() {
-            if *path != settings::default_path() {
-                let path = path.display();
-                eprintln!("slot: orders: {path}: no such file; no order is taken");
+        let off = |why: &str| {
+            eprintln!("slot: orders: {}: {why}; no order is taken", path.display());
+            None
+        };
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            // The service is off without the file. Only a file that was
+            // named is missed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if *path != settings::default_path() {
+                    return off("no such file");
+                }
+                return None;
             }
-            return None;
+            // A file that is there and cannot be looked at.
+            Err(e) => return off(&e.to_string()),
+        };
+        if let Err(why) = settings::owners_alone(&meta) {
+            return off(&why);
         }
         // git and the command of a check are found by the daemon's `PATH`,
         // in the directory of a tree and of a copy, and git is one that

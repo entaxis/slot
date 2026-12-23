@@ -20,7 +20,9 @@
 //! ```
 //!
 //! The listener is off without the file. A file that does not load leaves
-//! it off as well, and the daemon says why.
+//! it off as well, and the daemon says why. The file and the file of the
+//! authorities are regular files that others than their owner and their
+//! group cannot write.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -118,6 +120,21 @@ pub struct Check {
     pub priority: Priority,
     /// The devices the job needs.
     pub needs: Vec<String>,
+}
+
+/// Whether a file with the metadata `meta` says what its owner wrote: a
+/// regular file that others than its owner and its group cannot write. So
+/// are the settings file and the file of the authorities.
+pub fn owners_alone(meta: &std::fs::Metadata) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if !meta.is_file() {
+        return Err("it is no regular file".into());
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    if mode & 0o002 != 0 {
+        return Err(format!("others may write it (mode {mode:04o})"));
+    }
+    Ok(())
 }
 
 /// The open orders of a settings file that names no number.
@@ -312,6 +329,27 @@ mod tests {
         assert_eq!(check("sandbox = false\n").unwrap().wants_sandbox(), None);
         let wants = check("sandbox = true\n").unwrap().wants_sandbox();
         assert_eq!(wants.as_deref(), Some("repository.app.check.unit"));
+    }
+
+    #[test]
+    fn a_file_others_may_write_is_not_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("orders.toml");
+        std::fs::write(&file, "").unwrap();
+        let with = |mode: u32| {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            owners_alone(&std::fs::metadata(&file).unwrap())
+        };
+        for mode in [0o600, 0o640, 0o644, 0o664] {
+            assert_eq!(with(mode), Ok(()), "{mode:o}");
+        }
+        for mode in [0o602, 0o646, 0o666] {
+            let why = with(mode).unwrap_err();
+            assert!(why.contains("others may write it"), "{mode:o}: {why}");
+        }
+        let why = owners_alone(&std::fs::metadata(d.path()).unwrap()).unwrap_err();
+        assert!(why.contains("no regular file"), "{why}");
     }
 
     #[test]

@@ -2400,6 +2400,12 @@ and the listener's side of TLS (`tls`). `crates/slot/src/server/orders.rs` is th
 the listener, the answers and the job. TLS is `rustls` with the `ring` provider through
 `tokio-rustls`; the tests make their certificates with `rcgen`.
 
+**The files of the settings.** The service is off without the settings file; a file that is
+there and cannot be looked at, read or parsed keeps it off, and the daemon says the reason. The
+settings file and the file of the authorities are regular files that others than their owner and
+their group cannot write: who writes the first names the commands, who writes the second names
+the callers. The key file is also closed to the reading of others.
+
 **What an order can name.** An id, a tree, a commit and a check, each in a closed form (`a-z0-9-`
 for three of them, hex digits for the commit). The tree selects a directory under a folder of the
 settings and the check a table of the settings; the commit is only compared with what git says

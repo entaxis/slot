@@ -1739,3 +1739,32 @@ fn a_git_that_does_not_know_the_switch_for_lazy_fetches_leaves_the_listener_off(
     });
     s.assert_no_order_is_taken("git 2.44 is older than 2.45");
 }
+
+#[test]
+fn a_settings_file_others_may_write_leaves_the_listener_off() {
+    let s = Service::start_with(&[("noted", NOTED)], Options::default(), |root, _| {
+        let mode = std::fs::Permissions::from_mode(0o666);
+        std::fs::set_permissions(root.join("orders.toml"), mode).unwrap();
+    });
+    s.assert_no_order_is_taken("orders.toml: others may write it");
+}
+
+#[test]
+fn a_file_of_authorities_others_may_write_leaves_the_listener_off() {
+    let s = Service::start_with(&[("noted", NOTED)], Options::default(), |_, files| {
+        let mode = std::fs::Permissions::from_mode(0o646);
+        std::fs::set_permissions(&files.ca, mode).unwrap();
+    });
+    s.assert_no_order_is_taken("ca.pem: others may write it");
+}
+
+#[test]
+fn a_settings_file_that_cannot_be_looked_at_is_said_with_its_reason() {
+    let s = Service::start_with(&[("noted", NOTED)], Options::default(), |root, _| {
+        // A link to itself: the file is there and cannot be followed.
+        let file = root.join("orders.toml");
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("orders.toml", &file).unwrap();
+    });
+    s.assert_no_order_is_taken("symbolic links");
+}

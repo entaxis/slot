@@ -186,7 +186,8 @@ priority = "low"
   a time, gives a handshake 10 s, waits 10 min for the line of an order and gives a caller 10 min
   to take an answer; after that it closes the connection.
 - The key file is refused unread when others than its owner and its group may read or write it,
-  and when it is no regular file.
+  and when it is no regular file. The settings file and the file of `client_ca` are refused when
+  others may write them, and when they are no regular files.
 - `open_orders` is the number of orders for a check the daemon carries out at a time, the ones
   that wait for their tree among them; 16 without the key. One more is refused with
   `pool-cannot-take` and may be sent again.
