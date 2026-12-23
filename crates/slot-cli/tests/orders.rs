@@ -2143,11 +2143,9 @@ fn a_connection_beyond_the_sixteen_of_the_service_reads_no_line() {
 
 #[test]
 fn a_connection_without_a_handshake_and_a_caller_without_a_line_are_closed_in_their_time() {
-    // The time of a handshake and the time the service waits for a line
-    // are 500 ms each in this test.
-    let short = Options::default()
-        .env("SLOT_TEST_ORDERS_HANDSHAKE_MS", "500")
-        .env("SLOT_TEST_ORDERS_SILENCE_MS", "500");
+    // A daemon in which a handshake has 500 ms, and every other time is
+    // the service's own.
+    let short = Options::default().env("SLOT_TEST_ORDERS_HANDSHAKE_MS", "500");
     let s = Service::start_with(&[("noted", NOTED)], short, |_, _| {});
     s.ready();
     // A connection that sends nothing.
@@ -2158,11 +2156,21 @@ fn a_connection_without_a_handshake_and_a_caller_without_a_line_are_closed_in_th
         "no handshake, and it stays:\n{}",
         s.log()
     );
-    // A caller that shows its certificate and sends no line. Its first
-    // read makes the handshake.
+    drop(s);
+    // A daemon that waits 500 ms for a line, and in which a handshake has
+    // the 10 s of the service.
+    let short = Options::default().env("SLOT_TEST_ORDERS_SILENCE_MS", "500");
+    let s = Service::start_with(&[("noted", NOTED)], short, |_, _| {});
+    s.ready();
+    // A caller that shows its certificate, makes its handshake to the end
+    // and sends no line.
     let mut silent = tls::connect(s.addr, &s.tls).expect("TLS to the service");
+    silent.flush().expect("the handshake");
     assert!(closed(&mut silent), "no line, and it stays:\n{}", s.log());
-    // A caller that sends its line is served as before.
+    drop(s);
+    // A daemon with the times of the service: a caller that sends its line
+    // is served.
+    let s = Service::start(&[("noted", NOTED)]);
     let unknown = refused("look", "o-1", "id-unknown");
     assert_eq!(parsed(&s.ask(&look("o-1"))), unknown, "{}", s.log());
 }
