@@ -16,6 +16,12 @@
 //! the objects of the tree's repository and has none of its settings. A
 //! file of the copy that already is the commit's is not written again.
 //!
+//! A check may leave a directory that the daemon's user cannot write or
+//! read. Before a step empties a directory, that user gets the rights on
+//! it ([`rights`]): slot's git directory, a `.git` in the copy, the
+//! directories of the commit's files, and what git lists as not the
+//! commit's and not ignored.
+//!
 //! No step here starts a program that the tree's settings or files name:
 //! the two questions in the tree read no index and run no hook, and the
 //! commands that make the copy read slot's own git directory, whose
@@ -39,6 +45,7 @@ use nix::unistd::Pid;
 
 use super::Settings;
 use super::frame::is_commit;
+use super::rights;
 
 /// The oldest git the service runs: the first that knows
 /// `GIT_NO_LAZY_FETCH`, which keeps git from fetching an object that is
@@ -339,10 +346,30 @@ fn remove(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// The paths in what `git ls-files -s -z` printed, each ended by a NUL,
+/// without the directories of submodules. A record is the mode, the
+/// object and the stage, a tab and the path; the mode of a submodule is
+/// 160000.
+fn files(staged: &[u8]) -> Vec<u8> {
+    let mut paths = Vec::new();
+    for record in staged.split(|b| *b == 0) {
+        let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        if !record.starts_with(b"160000 ") {
+            paths.extend_from_slice(&record[tab + 1..]);
+            paths.push(0);
+        }
+    }
+    paths
+}
+
 /// Brings the copy in `home` to `commit`, whose objects are in `objects`:
 /// every file of the commit as it is in it, what the commit ignores kept,
 /// every other file removed. Returns the changed files it then counts
-/// ([`changed`]). Each git command holds `lock`.
+/// ([`changed`]). Each git command holds `lock`. Before a step empties a
+/// directory, the daemon's user gets the rights on it ([`rights`]): a
+/// check may have left it without them.
 pub fn renew(
     home: &Path,
     objects: &Path,
@@ -354,6 +381,7 @@ pub fn renew(
     let own = home.join("git");
     // Slot's own git directory is made new for each check: it names the
     // commit and where its objects are, and nothing else.
+    rights::give_all(&own)?;
     remove(&own).map_err(failed)?;
     for dir in [own.join("objects/info"), own.join("refs"), copy(home)] {
         std::fs::create_dir_all(dir).map_err(failed)?;
@@ -364,12 +392,19 @@ pub fn renew(
     std::fs::write(own.join("config"), own_settings(commit.len())).map_err(failed)?;
     std::fs::write(own.join("HEAD"), format!("{commit}\n")).map_err(failed)?;
     // The copy has no `.git` of its own.
-    remove(&copy(home).join(".git")).map_err(failed)?;
+    let copy = copy(home);
+    rights::give(&copy, b".git\0")?;
+    remove(&copy.join(".git")).map_err(failed)?;
     let step = |args: &[&str], what: &str| on_copy(home, lock, args, what, limits.copy);
-    // The index of the commit, then the files of the copy that already
-    // are the commit's: such a file is not written again and keeps its
-    // time. A file that cannot be compared is written by the next step.
+    // The index of the commit, then the directories of its files: a file
+    // is written into one, and a directory in the place of a file is
+    // emptied.
     step(&["read-tree", "HEAD"], "the index of the commit")?;
+    let staged = step(&["ls-files", "-s", "-z"], "the paths of the commit")?;
+    rights::give(&copy, &files(&staged))?;
+    // The files of the copy that already are the commit's: such a file is
+    // not written again and keeps its time. A file that cannot be compared
+    // is written by the next step.
     let _ = step(
         &["update-index", "-q", "--refresh"],
         "the files of the copy",
@@ -378,6 +413,17 @@ pub fn renew(
         &["read-tree", "--reset", "-u", "HEAD"],
         "the files of the commit",
     )?;
+    // What the clean removes: a directory that is not the commit's is
+    // listed by its name alone, and git does not go into it for that.
+    let others = [
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard",
+        "--directory",
+    ];
+    let others = step(&others, "the paths that are not the commit's")?;
+    rights::give(&copy, &others)?;
     step(
         &["clean", "-f", "-f", "-d", "-q"],
         "the files that are not the commit's",
@@ -551,6 +597,14 @@ mod tests {
         assert!(!own.join("left").exists());
         assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), then);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n");
+    }
+
+    #[test]
+    fn the_paths_of_the_index_are_those_of_its_files_and_of_no_submodule() {
+        let staged = b"100644 aa 0\ta.txt\x00160000 bb 0\tsub\x00100755 cc 0\tb/c\td\x00";
+        assert_eq!(files(staged), b"a.txt\0b/c\td\0");
+        // A record without a tab names no path.
+        assert!(files(b"100644 aa 0 a.txt\0").is_empty());
     }
 
     /// Gives the directory `dir` the rights `mode`.

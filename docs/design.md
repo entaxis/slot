@@ -2476,6 +2476,22 @@ ignores is neither removed nor counted, whichever commit left it there, and the 
 the start are counted before the job is queued. The files come from the object store the
 alternates name, as git reads them: their content is not hashed again.
 
+**The rights on the copy.** A check may leave a directory that the daemon's user cannot write or
+read. Before a step empties a directory, the daemon gives its user the rights to read, write and
+search it, added to those it has (`orders::rights`): slot's git directory before it is removed;
+the copy and a `.git` in it before that is removed; after `read-tree HEAD`, the directories of
+the paths `ls-files -s -z` prints, without those of submodules, and a directory in the place of
+such a path with every directory below it; after `read-tree --reset -u HEAD`, the paths
+`ls-files -z --others --exclude-standard --directory` prints, which are what `clean` removes, a
+directory by its name alone and with every directory below it. A directory is opened by one name
+on the descriptor of its parent with `O_PATH`, `O_DIRECTORY` and `O_NOFOLLOW`; its rights are
+read from that descriptor and set through its entry in `/proc/self/fd`, and its names are read
+through a second descriptor opened as `.` on the first. So no link is followed and no path is
+resolved twice; a name that is no directory when it is opened is left alone, and so is a
+directory more than 128 below the first. A directory whose rights cannot be given fails the
+order with `service-failed`, and the daemon's log names it. What the commit ignores keeps its
+rights.
+
 **git.** One function makes every git command of the service (`tree::git`) and one starts it
 (`tree::run`): a cleared environment with the daemon's `PATH`, a process group of its own and a
 time to end in, 30 s for a question about a tree and 10 min for a command on the copy. After that

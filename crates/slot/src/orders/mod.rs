@@ -12,12 +12,15 @@
 //! id of an order is its key: it is saved before the daemon acts
 //! ([`rows`]), a known id reads its first answer again, and the same id
 //! with other content is refused. The check runs as a job of the pool, in
-//! a copy of the commit ([`tree`]).
+//! a copy of the commit ([`tree`]). Before the copy is brought back to
+//! its commit, the daemon's user gets the rights on the directories that
+//! are emptied ([`rights`]).
 //!
 //! The daemon's side, which queues the job and answers the lines, is in
 //! [`crate::server`].
 
 pub mod frame;
+pub mod rights;
 pub mod rows;
 pub mod settings;
 pub mod tls;

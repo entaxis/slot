@@ -2090,11 +2090,13 @@ fn each_git_command_of_the_service_has_settings_of_its_own_and_no_variable_of_th
     let t1 = trees.join("t1");
     let (trees, t1) = (trees.to_str().unwrap(), t1.to_str().unwrap());
     // The version at the start, the two questions in the tree, the steps
-    // of the copy and the counts of its changed files.
+    // of the copy with the two lists of its paths, and the counts of its
+    // changed files.
     for word in [
         "version",
         "rev-parse",
         "read-tree",
+        "ls-files",
         "update-index",
         "clean",
         "status",
