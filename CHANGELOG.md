@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.66.1 — 2026-12-23
+
 - The hold process of a gated build (`slot hold`) has the daemon's own environment. The client's
   variables go through it as data to the command in the sandbox.
 - `slot gate` and `slot hold` use the files slot makes in the directory the gate opened. A request
