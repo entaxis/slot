@@ -235,8 +235,10 @@ answer's fields come in one order and without a space.
   starts nothing by itself. The same order then runs the check again from its start, as the same
   job.
 
-A refusal is `"ok":false` with the name of the refusal and nothing else. Only `commit-not-held` is
-saved as the first answer of its id; after every other one the same order may be sent again.
+A refusal is `"ok":false` with the name of the refusal and nothing else. Only `commit-not-held`
+for a new id is saved as the first answer of that id; after every other one the same order may be
+sent again. An id that has a job keeps it: `commit-not-held` for an order that was interrupted
+saves nothing, and the question about the id reads `interrupted` as before.
 
 | refusal | when |
 |---|---|

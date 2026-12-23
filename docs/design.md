@@ -2408,7 +2408,8 @@ text: every string in one is a name of `frame` or a value the order had.
 
 **The steps of a check**, in this order: the line and its fields, the version, the order, the
 form of each field; a known id (the first answer again, `running`, or `id-has-other-content`);
-`tree-unknown`; `check-unknown`; `commit-not-held`, which is saved; `pool-cannot-take`; then the
+`tree-unknown`; `check-unknown`; `commit-not-held`, which is saved for an id without a job;
+`pool-cannot-take`; then the
 row of the id is saved and the job is made. git is asked which commit the tree holds by one order
 of that tree at a time, and an order of another tree does not wait for it; the steps after it are
 done for one order at a time and wait for nothing.

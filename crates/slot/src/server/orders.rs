@@ -496,15 +496,17 @@ impl Orders {
             Err(answer) => return answer,
         };
         if held.commit != check.commit {
-            // A lasting refusal: it is saved as the first answer of the id.
+            // An id that has a job keeps it: nothing is saved, and the same
+            // order may be sent again.
+            if kept.is_some() {
+                return refuse(frame::COMMIT_NOT_HELD);
+            }
+            // For a new id the refusal lasts: it is saved as the first
+            // answer of the id.
             let first = frame::refusal(Some(frame::CHECK), Some(id), frame::COMMIT_NOT_HELD);
             let saved = {
                 let mut g = self.store.lock().expect("orders lock");
-                if kept.is_some() {
-                    g.rows.save_first(id, &first, now_ms())
-                } else {
-                    g.rows.save_refused(id, check, &first, now_ms())
-                }
+                g.rows.save_refused(id, check, &first, now_ms())
             };
             if let Err(e) = saved {
                 eprintln!("slot: orders: {}: {e}", rows::FILE);
