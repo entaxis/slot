@@ -475,7 +475,8 @@ const NOT_TAKEN: &str = "SLOT_TEST_NOT_TAKEN";
 /// name of the caller, and the repository `demo` with the folder of its
 /// trees and its checks, each a name and a shell command. A check takes
 /// over `PATH` and [`TAKEN`] from the daemon's environment and says that it
-/// runs without a sandbox.
+/// runs without a sandbox, unless the lines of the options for it name its
+/// variables or its sandbox.
 fn settings(
     root: &Path,
     addr: SocketAddr,
@@ -508,10 +509,14 @@ fn settings(
             if !more.contains("sandbox") {
                 more.push_str("sandbox = false\n");
             }
-            format!(
-                "\n[repository.demo.check.{name}]\nargv = {argv}\n\
-                 env = [\"PATH\", \"{TAKEN}\"]\n{more}"
-            )
+            // And it takes over `PATH` and [`TAKEN`] unless they name its
+            // variables.
+            let env = if more.contains("env =") {
+                String::new()
+            } else {
+                format!("env = [\"PATH\", \"{TAKEN}\"]\n")
+            };
+            format!("\n[repository.demo.check.{name}]\nargv = {argv}\n{env}{more}")
         })
         .collect();
     let last = options.last.replace("{root}", &root.to_string_lossy());
@@ -1895,6 +1900,52 @@ fn the_launcher_of_a_memory_limit_has_the_bus_of_the_daemon_and_the_command_has_
     let taken = format!("{TAKEN}=taken");
     assert!(command.lines().any(|l| l == taken), "{command}");
     for name in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", NOT_TAKEN] {
+        let start = format!("{name}=");
+        assert!(!command.lines().any(|l| l.starts_with(&start)), "{command}");
+    }
+}
+
+/// Puts [`LAUNCHER`] as `systemd-run` first on the `PATH` of the daemon of
+/// the test in `root`.
+fn own_launcher(root: &Path) {
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = LAUNCHER.replace("ROOT", root.to_str().unwrap());
+    std::fs::write(bin.join("systemd-run"), script).unwrap();
+    let mode = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(bin.join("systemd-run"), mode).unwrap();
+}
+
+#[test]
+fn a_check_whose_env_names_the_bus_of_the_daemon_has_it_under_a_memory_limit() {
+    let bus = [
+        ("XDG_RUNTIME_DIR", "/run/user/of-a-test"),
+        (
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/run/user/of-a-test/bus",
+        ),
+    ];
+    // The check names `PATH` and the two variables of the user bus.
+    let names = "env = [\"PATH\", \"XDG_RUNTIME_DIR\", \"DBUS_SESSION_BUS_ADDRESS\"]\n";
+    let mut limit = Options::default().arg("--memory-max").arg("1G");
+    limit = limit.check("env", names);
+    for (name, value) in bus {
+        limit = limit.env(name, value);
+    }
+    let checks = [("env", ENVIRONMENT)];
+    let s = Service::start_with(&checks, limit, |root, _| own_launcher(root));
+    s.ready();
+    let answer = s.ask(&check("o-1", "t1", &s.commit, "env"));
+    let want = ended("check", "o-1", 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    let command = std::fs::read_to_string(s.root().join("command-env")).unwrap();
+    // The command has the two with the daemon's values.
+    for (name, value) in bus {
+        let line = format!("{name}={value}");
+        assert!(command.lines().any(|l| l == line), "{line}:\n{command}");
+    }
+    // It has no variable of the daemon that its check does not name.
+    for name in [TAKEN, NOT_TAKEN] {
         let start = format!("{name}=");
         assert!(!command.lines().any(|l| l.starts_with(&start)), "{command}");
     }
