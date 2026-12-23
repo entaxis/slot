@@ -255,10 +255,10 @@ sends, for at most 10 min, drops it and closes.
   or `refused`.
 - A caller that goes away does not end its check: the order goes on, and the same order or `look`
   reads how far it is. A caller that closes its sending side and reads on keeps its connection,
-  one of the 16, until its check ended. After the daemon went away, a command that still runs keeps its order
-  `running`; when nothing works on the order any more it reads `interrupted`, and the daemon
-  starts nothing by itself. The same order then runs the check again from its start, as the same
-  job.
+  one of the 16, until its check ended. After the daemon went away, a command that still runs
+  keeps its order `running`; when nothing works on the order any more it reads `interrupted`,
+  and the daemon starts nothing by itself. The same order then runs the check again from its
+  start, as the same job.
 
 A refusal is `"ok":false` with the name of the refusal and nothing else. Only `commit-not-held`
 for a new id is saved as the first answer of that id; after every other one the same order may be
@@ -273,7 +273,7 @@ saves nothing, and the question about the id reads `interrupted` as before.
 | `id-not-allowed`, `tree-not-allowed`, `commit-not-allowed`, `name-not-allowed` | the field has not its form |
 | `id-has-other-content` | an earlier order had this id with another tree, commit or name |
 | `id-unknown` | `look` at an id no order had |
-| `tree-unknown` | no repository of the settings has that tree, or more than one has |
+| `tree-unknown` | no repository of the settings has that tree, more than one has, or git names no commit in it; for the last two the daemon's standard error says which |
 | `check-unknown` | the tree's repository has no check of that name |
 | `commit-not-held` | the tree holds another commit |
 | `pool-cannot-take` | the daemon is stopping, the check needs a device this host has not, or `open_orders` orders are open; a full pool queues the job instead |

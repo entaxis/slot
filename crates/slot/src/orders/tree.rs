@@ -100,13 +100,13 @@ impl NoAnswer {
     }
 }
 
-/// The tree named `tree`: the directory of that name in the folder of
-/// trees of exactly one repository of `settings`, a real directory (no
-/// link) of the daemon's user. `tree` has the form of an id, so it is one
-/// path component.
-pub fn find(settings: &Settings, tree: &str) -> Option<Found> {
+/// The repositories of `settings` whose folder of trees has the tree
+/// named `tree`: a directory of that name, a real one (no link) of the
+/// daemon's user. `tree` has the form of an id, so it is one path
+/// component.
+pub fn holders(settings: &Settings, tree: &str) -> Vec<Found> {
     let own = nix::unistd::getuid().as_raw();
-    let mut found = settings.repositories.iter().filter_map(|(name, r)| {
+    let found = settings.repositories.iter().filter_map(|(name, r)| {
         let dir = r.trees.join(tree);
         let meta = std::fs::symlink_metadata(&dir).ok()?;
         (meta.is_dir() && meta.uid() == own).then(|| Found {
@@ -114,8 +114,14 @@ pub fn find(settings: &Settings, tree: &str) -> Option<Found> {
             dir,
         })
     });
-    let first = found.next()?;
-    found.next().is_none().then_some(first)
+    found.collect()
+}
+
+/// The tree named `tree`: the one of exactly one repository of `settings`
+/// ([`holders`]).
+pub fn find(settings: &Settings, tree: &str) -> Option<Found> {
+    let mut found = holders(settings, tree);
+    (found.len() == 1).then(|| found.remove(0))
 }
 
 /// Whether every program the service starts by name is found the same way

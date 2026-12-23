@@ -481,7 +481,8 @@ fn settings(
             )
         })
         .collect();
-    options.first.clone() + &service + &checks.concat()
+    let last = options.last.replace("{root}", &root.to_string_lossy());
+    options.first.clone() + &service + &checks.concat() + &last
 }
 
 /// What a test changes in the start of its daemon.
@@ -491,6 +492,9 @@ struct Options {
     first: String,
     /// More lines of the table of a check, by its name.
     check_lines: Vec<(String, String)>,
+    /// Lines of the settings behind the last table; `{root}` in them is
+    /// the test's directory.
+    last: String,
     /// The open files the daemon may have.
     open_files: Option<u32>,
     /// Variables of the daemon's environment; `None` takes one away, and
@@ -518,6 +522,12 @@ impl Options {
     /// With `lines` in the table of the check `name`.
     fn check(mut self, name: &str, lines: &str) -> Self {
         self.check_lines.push((name.to_string(), lines.to_string()));
+        self
+    }
+
+    /// With `lines` behind the last table of the settings.
+    fn last(mut self, lines: &str) -> Self {
+        self.last.push_str(lines);
         self
     }
 
@@ -2064,4 +2074,19 @@ fn the_result_of_a_handed_over_check_is_saved_while_a_process_it_left_holds_the_
     assert_eq!(parsed(&s.ask(&look("o-1"))), want, "{}", s.log());
     assert_eq!(s.lines("runs"), 1);
     std::fs::write(s.root().join("gone"), "").unwrap();
+}
+
+#[test]
+fn a_tree_in_the_folders_of_two_repositories_is_unknown_and_the_daemon_says_why() {
+    // A second repository of the settings with the same folder of trees.
+    let two = Options::default().last("\n[repository.other]\ntrees = \"{root}/trees\"\n");
+    let s = Service::start_with(&[("noted", NOTED)], two, |_, _| {});
+    s.ready();
+    let want = refused("check", "o-1", "tree-unknown");
+    let answer = s.ask(&check("o-1", "t1", &s.commit, "noted"));
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    let said = "tree t1: in the folders of more than one repository (demo, other)";
+    assert!(s.log().contains(said), "{}", s.log());
+    assert_eq!(s.lines("runs"), 0, "a command ran");
+    assert!(s.job_log().is_empty(), "{:?}", s.job_log());
 }

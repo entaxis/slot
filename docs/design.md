@@ -2421,11 +2421,11 @@ text: every string in one is a name of `frame` or a value the order had.
 
 **The steps of a check**, in this order: the line and its fields, the version, the order, the
 form of each field; a known id (the first answer again, `running`, or `id-has-other-content`);
-`tree-unknown`; `check-unknown`; `commit-not-held`, which is saved for an id without a job;
-`pool-cannot-take`; then the
-row of the id is saved and the job is made. git is asked which commit the tree holds by one order
-of that tree at a time, and an order of another tree does not wait for it; the steps after it are
-done for one order at a time and wait for nothing.
+`tree-unknown`, with the reason in the daemon's log when more than one repository has the tree or
+git names no commit in it; `check-unknown`; `commit-not-held`, which is saved for an id without a
+job; `pool-cannot-take`; then the row of the id is saved and the job is made. git is asked which
+commit the tree holds by one order of that tree at a time, and an order of another tree does not
+wait for it; the steps after it are done for one order at a time and wait for nothing.
 
 **The rows.** `<state-dir>/orders-1.jsonl`, one write and one `fdatasync` per line, never
 trimmed. A row is saved with the job number kept for its check before the job is made; a second
@@ -2495,9 +2495,8 @@ this host. The daemon's user may cancel it. Under `--memory-max` the launcher `s
 --user` gets the daemon's `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` beside those variables,
 and starts the command through `/bin/sh -c 'unset …; exec "$@"'`, so the command has the listed
 names alone; the check's `argv` is the positional parameters of that shell, not its text. A
-request the daemon answers without a job of the
-pool, as for a program that is not found, has no result: the order is `service-failed`, its row
-stays without an answer, and the reason is in the daemon's log. The listener stays up while the
-daemon drains and refuses checks by name.
+request the daemon answers without a job of the pool, as for a program that is not found, has no
+result: the order is `service-failed`, its row stays without an answer, and the reason is in the
+daemon's log. The listener stays up while the daemon drains and refuses checks by name.
 
 **Not built.** An order that cancels a check; more than one listener.

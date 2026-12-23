@@ -541,7 +541,14 @@ impl Orders {
             return answer;
         }
         // The tree, the check of its repository, the commit it holds.
-        let Some(found) = tree::find(&self.settings, &check.tree) else {
+        let mut holders = tree::holders(&self.settings, &check.tree);
+        if holders.len() > 1 {
+            let names: Vec<&str> = holders.iter().map(|f| f.repository.as_str()).collect();
+            let names = names.join(", ");
+            let why = "in the folders of more than one repository";
+            eprintln!("slot: orders: tree {}: {why} ({names})", check.tree);
+        }
+        let Some(found) = (holders.len() == 1).then(|| holders.remove(0)) else {
             return refuse(frame::TREE_UNKNOWN);
         };
         let repository = self.settings.repositories.get(&found.repository);
