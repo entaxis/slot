@@ -212,6 +212,23 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_line_of_the_file_that_is_no_row_stops_the_start() {
+        let d = tempfile::tempdir().unwrap();
+        {
+            let mut rows = Rows::open(d.path()).unwrap();
+            rows.save("o-1", &check("a"), 1, 10).unwrap();
+        }
+        // Half a line, and a whole line written behind it.
+        let path = d.path().join(FILE);
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(r#"{"id":"o-2","tree":"t1","comm"#);
+        text.push_str(r#"{"id":"o-3","tree":"t1","commit":"0","name":"a","job":3,"at_ms":1}"#);
+        text.push('\n');
+        std::fs::write(&path, text).unwrap();
+        assert!(Rows::open(d.path()).is_err());
+    }
+
+    #[test]
     fn a_row_is_read_back_with_its_job_and_its_first_answer() {
         let d = tempfile::tempdir().unwrap();
         let mut rows = Rows::open(d.path()).unwrap();

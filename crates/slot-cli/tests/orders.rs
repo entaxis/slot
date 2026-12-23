@@ -119,9 +119,9 @@ mod tls {
     }
 
     /// What a caller has: octets out and octets in.
-    pub trait Stream: Read + Write {}
+    pub trait Stream: Read + Write + Send {}
 
-    impl<T: Read + Write> Stream for T {}
+    impl<T: Read + Write + Send> Stream for T {}
 
     fn failed(e: impl std::fmt::Display) -> io::Error {
         io::Error::other(e.to_string())
@@ -442,7 +442,13 @@ const NOT_TAKEN: &str = "SLOT_TEST_NOT_TAKEN";
 /// name of the caller, and the repository `demo` with the folder of its
 /// trees and its checks, each a name and a shell command. A check takes
 /// over `PATH` and [`TAKEN`] from the daemon's environment.
-fn settings(root: &Path, addr: SocketAddr, files: &tls::Files, checks: &[(&str, &str)]) -> String {
+fn settings(
+    root: &Path,
+    addr: SocketAddr,
+    files: &tls::Files,
+    checks: &[(&str, &str)],
+    options: &Options,
+) -> String {
     let service = format!(
         "listen = \"{addr}\"\ncertificate = \"{}\"\nkey = \"{}\"\nclient_ca = \"{}\"\n\
          client_name = \"{CALLER}\"\n\n[repository.demo]\ntrees = \"{}\"\n",
@@ -454,31 +460,118 @@ fn settings(root: &Path, addr: SocketAddr, files: &tls::Files, checks: &[(&str, 
     let checks: Vec<String> = checks
         .iter()
         .map(|(name, script)| {
-            let command = in_dir(root, script);
+            // `program:<name>` is a command of one word, started as it is.
+            let argv = match script.strip_prefix("program:") {
+                Some(program) => format!("[{program:?}]"),
+                None => format!("[\"sh\", \"-c\", {:?}]", in_dir(root, script)),
+            };
+            let more = options
+                .check_lines
+                .iter()
+                .filter(|(check, _)| check == name);
+            let more: String = more.map(|(_, lines)| lines.as_str()).collect();
             format!(
-                "\n[repository.demo.check.{name}]\nargv = [\"sh\", \"-c\", {command:?}]\n\
-                 env = [\"PATH\", \"{TAKEN}\"]\n"
+                "\n[repository.demo.check.{name}]\nargv = {argv}\n\
+                 env = [\"PATH\", \"{TAKEN}\"]\n{more}"
             )
         })
         .collect();
-    service + &checks.concat()
+    options.first.clone() + &service + &checks.concat()
+}
+
+/// What a test changes in the start of its daemon.
+#[derive(Default, Clone)]
+struct Options {
+    /// Lines of the settings before the first table.
+    first: String,
+    /// More lines of the table of a check, by its name.
+    check_lines: Vec<(String, String)>,
+    /// The open files the daemon may have.
+    open_files: Option<u32>,
+    /// Variables of the daemon's environment; `None` takes one away.
+    env: Vec<(String, Option<String>)>,
+    /// More arguments of `slot serve`.
+    args: Vec<String>,
+}
+
+impl Options {
+    /// Settings that begin with `lines`.
+    fn first(lines: &str) -> Self {
+        Self {
+            first: lines.to_string(),
+            ..Self::default()
+        }
+    }
+
+    /// With the variable `name` in the daemon's environment.
+    fn env(mut self, name: &str, value: &str) -> Self {
+        self.env.push((name.to_string(), Some(value.to_string())));
+        self
+    }
+
+    /// With `lines` in the table of the check `name`.
+    fn check(mut self, name: &str, lines: &str) -> Self {
+        self.check_lines.push((name.to_string(), lines.to_string()));
+        self
+    }
+
+    /// With one more argument of `slot serve`.
+    fn arg(mut self, arg: &str) -> Self {
+        self.args.push(arg.to_string());
+        self
+    }
+}
+
+/// A program named `git` for the daemon of a test. It notes the directory,
+/// the arguments and the environment of each call in the file `git-calls`.
+/// While the file `git-stall` names one of its arguments, and its directory
+/// ends as the file `git-stall-in` says, it notes its process in the file
+/// `git-stalled` and waits. Then it becomes git. The `sleep 0.01` paces the
+/// loop; no assertion waits on it.
+const GIT: &str = r#"#!/bin/sh
+d='ROOT'
+printf '%s\t%s\t%s\n' "$PWD" "$*" "$(env | tr '\n' ' ')" >> "$d/git-calls"
+if [ -e "$d/git-stall" ]; then
+  word=$(cat "$d/git-stall")
+  within=$(cat "$d/git-stall-in" 2>/dev/null)
+  case "$PWD" in
+    *"$within")
+      case " $* " in
+        *" $word "*)
+          echo $$ >> "$d/git-stalled"
+          while [ -e "$d/git-stall" ] && [ -d "$d" ]; do sleep 0.01; done ;;
+      esac ;;
+  esac
+fi
+exec 'REAL' "$@"
+"#;
+
+/// Puts [`GIT`] first on the `PATH` of the daemon of the test in `root`.
+fn wrap_git(root: &Path) {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut found = std::env::split_paths(&path).map(|dir| dir.join("git"));
+    let real = found.find(|git| git.is_file()).expect("git on PATH");
+    let script = GIT
+        .replace("ROOT", root.to_str().unwrap())
+        .replace("REAL", real.to_str().unwrap());
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("git"), script).unwrap();
+    let mode = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(bin.join("git"), mode).unwrap();
 }
 
 /// Starts `slot serve` in the test's directory `root`, with the settings of
-/// the service there.
-fn serve(root: &Path) -> Child {
-    serve_with(root, None)
-}
-
-/// Starts such a daemon that may have `open_files` open files: a shell
-/// sets the limit and then becomes the daemon.
-fn serve_with(root: &Path, open_files: Option<u32>) -> Child {
+/// the service there. The directory `bin` of the test comes first on the
+/// daemon's `PATH`. With a limit of open files, a shell sets the limit and
+/// then becomes the daemon.
+fn serve_with(root: &Path, options: &Options) -> Child {
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(root.join("daemon.log"))
         .unwrap();
-    let mut daemon = match open_files {
+    let mut daemon = match options.open_files {
         Some(limit) => {
             let mut shell = Command::new("sh");
             let script = format!("ulimit -n {limit} && exec \"$0\" \"$@\"");
@@ -487,7 +580,11 @@ fn serve_with(root: &Path, open_files: Option<u32>) -> Child {
         }
         None => Command::new(SLOT),
     };
+    let own = std::env::var_os("PATH").unwrap_or_default();
+    let own = std::env::split_paths(&own).filter(|dir| dir.is_absolute());
+    let path: Vec<PathBuf> = std::iter::once(root.join("bin")).chain(own).collect();
     daemon
+        .env("PATH", std::env::join_paths(path).unwrap())
         .env("SLOT_CLUSTER_FILE", "off")
         .env("SLOT_ORDERS_FILE", root.join("orders.toml"))
         .env(TAKEN, "taken")
@@ -497,15 +594,21 @@ fn serve_with(root: &Path, open_files: Option<u32>) -> Child {
         .args(["--cpu-weight", "0", "--evict-below", "0"])
         .args(["--call-headroom", "0", "--sccache-watch", "false"])
         .args(["--min-free-disk", "0", "--min-free-memory", "0"])
+        .args(&options.args)
         .arg("--socket")
         .arg(root.join("sock"))
         .arg("--state-dir")
         .arg(root.join("state"))
         .env_remove("SLOT_JOB")
         .stdout(Stdio::null())
-        .stderr(log)
-        .spawn()
-        .unwrap()
+        .stderr(log);
+    for (name, value) in &options.env {
+        match value {
+            Some(value) => daemon.env(name, value),
+            None => daemon.env_remove(name),
+        };
+    }
+    daemon.spawn().unwrap()
 }
 
 /// A daemon that takes orders for one repository and its tree `t1`.
@@ -519,6 +622,8 @@ struct Service {
     commit: String,
     /// The commit before it.
     parent: String,
+    /// How its daemon is started, each time.
+    options: Options,
 }
 
 impl Service {
@@ -534,16 +639,24 @@ impl Service {
     /// Starts such a daemon after `arrange` changed the files of the
     /// certificates, and waits for its socket alone.
     fn start_after(checks: &[(&str, &str)], arrange: impl FnOnce(&tls::Files)) -> Self {
-        Self::start_from(checks, "", None, arrange)
+        Self::start_with(checks, Options::default(), |_, files| arrange(files))
     }
 
-    /// Starts such a daemon whose settings begin with the lines `first`,
-    /// and that may have `open_files` open files.
-    fn start_from(
+    /// Starts such a daemon with [`GIT`] as its git, and waits for its
+    /// listener.
+    fn start_wrapped(checks: &[(&str, &str)], options: Options) -> Self {
+        let s = Self::start_with(checks, options, |root, _| wrap_git(root));
+        s.ready();
+        s
+    }
+
+    /// Starts such a daemon as `options` say, after `arrange` changed the
+    /// test's directory and the files of the certificates, and waits for
+    /// its socket alone.
+    fn start_with(
         checks: &[(&str, &str)],
-        first: &str,
-        open_files: Option<u32>,
-        arrange: impl FnOnce(&tls::Files),
+        options: Options,
+        arrange: impl FnOnce(&Path, &tls::Files),
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -553,10 +666,10 @@ impl Service {
         let bind = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = bind.local_addr().unwrap();
         drop(bind);
-        let text = first.to_string() + &settings(&root, addr, &files, checks);
+        let text = settings(&root, addr, &files, checks, &options);
         std::fs::write(root.join("orders.toml"), text).unwrap();
-        arrange(&files);
-        let daemon = serve_with(&root, open_files);
+        arrange(&root, &files);
+        let daemon = serve_with(&root, &options);
         let s = Self {
             daemon,
             dir,
@@ -564,9 +677,56 @@ impl Service {
             tls: files,
             commit,
             parent,
+            options,
         };
         s.until("the daemon's socket", || s.socket().exists());
         s
+    }
+
+    /// Makes [`GIT`] wait in each call that has the argument `word`, in a
+    /// directory that ends with `within`.
+    fn stall_git(&self, word: &str, within: &str) {
+        std::fs::write(self.root().join("git-stall-in"), within).unwrap();
+        std::fs::write(self.root().join("git-stall"), word).unwrap();
+    }
+
+    /// Lets every call of [`GIT`] go on.
+    fn release_git(&self) {
+        let _ = std::fs::remove_file(self.root().join("git-stall"));
+    }
+
+    /// The calls [`GIT`] noted: the directory, the arguments and the
+    /// environment of each.
+    fn git_calls(&self) -> Vec<(String, String, String)> {
+        let noted = std::fs::read_to_string(self.root().join("git-calls"));
+        let noted = noted.unwrap_or_default();
+        let calls = noted.lines().filter_map(|line| {
+            let mut parts = line.splitn(3, '\t').map(str::to_string);
+            Some((parts.next()?, parts.next()?, parts.next()?))
+        });
+        calls.collect()
+    }
+
+    /// A second tree `t2` of the repository, at the commit of `t1`.
+    fn second_tree(&self) {
+        let t2 = self.root().join("trees").join("t2");
+        let args = [
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            t2.to_str().unwrap(),
+            "HEAD",
+        ];
+        git(&self.root().join("repo"), &args);
+    }
+
+    /// Starts a daemon again after the one before ended, with the same
+    /// state directory, settings and address.
+    fn start_again(&mut self) {
+        let _ = std::fs::remove_file(self.socket());
+        self.daemon = serve_with(&self.root(), &self.options);
+        self.ready();
     }
 
     /// Waits until `child` ended by itself, at most [`WAIT`].
@@ -637,9 +797,7 @@ impl Service {
     fn kill_and_start_again(&mut self) {
         self.daemon.kill().unwrap();
         self.daemon.wait().unwrap();
-        std::fs::remove_file(self.socket()).unwrap();
-        self.daemon = serve(&self.root());
-        self.ready();
+        self.start_again();
     }
 
     /// Tells the daemon to stop: it takes no job from then on and ends when
@@ -1054,7 +1212,7 @@ fn a_tree_whose_settings_and_files_name_programs_starts_none_of_them() {
 fn an_order_beyond_the_open_orders_of_the_settings_is_refused_by_name() {
     let script = held("held");
     let checks = [("held", script.as_str()), ("noted", NOTED)];
-    let s = Service::start_from(&checks, "open_orders = 2\n", None, |_| {});
+    let s = Service::start_with(&checks, Options::first("open_orders = 2\n"), |_, _| {});
     s.ready();
     // Two orders whose callers went away: each is open until its check
     // ended, the second behind the first in their tree.
@@ -1086,7 +1244,11 @@ fn an_order_beyond_the_open_orders_of_the_settings_is_refused_by_name() {
 fn a_connection_beyond_the_open_files_waits_at_the_socket() {
     // A daemon that may have 96 open files, and more connections to its
     // socket than that.
-    let mut s = Service::start_from(&[("noted", NOTED)], "", Some(96), |_| {});
+    let few = Options {
+        open_files: Some(96),
+        ..Options::default()
+    };
+    let mut s = Service::start_with(&[("noted", NOTED)], few, |_, _| {});
     let flood: Vec<UnixStream> = (0..160)
         .filter_map(|_| UnixStream::connect(s.socket()).ok())
         .collect();
@@ -1144,4 +1306,250 @@ fn a_check_after_a_kill_of_git_during_the_copy_runs_in_a_copy_made_new() {
     let want = ended("check", "o-2", job_of(&first) + 1, &s.commit, 0, 0, 0);
     assert_eq!(parsed(&next), want, "{}", s.log());
     assert_eq!(s.lines("runs"), 2);
+}
+
+/// The command of a check that notes its run in the file `runs` and, in its
+/// first run, makes [`GIT`] wait in the call that counts the changed files
+/// after it.
+const LAST: &str = r#"[ -e "$d/runs" ] || echo status > "$d/git-stall"; echo run >> "$d/runs""#;
+
+#[test]
+fn a_daemon_that_stops_ends_when_the_answer_of_a_check_is_saved() {
+    let mut s = Service::start_wrapped(&[("last", LAST)], Options::default());
+    let mut caller = s.caller();
+    caller.send(&check("o-1", "t1", &s.commit, "last"));
+    // The command ended, and the changed files after it are being counted.
+    s.until("git to count the changed files", || {
+        s.lines("git-stalled") == 1
+    });
+    s.stop();
+    s.until("the daemon to say that it stops", || {
+        s.log().contains("drain")
+    });
+    s.release_git();
+    s.await_end();
+    // The daemon that starts reads the result: the command ran once.
+    s.start_again();
+    let want = ended("look", "o-1", 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&s.ask(&look("o-1"))), want, "{}", s.log());
+    assert_eq!(s.lines("runs"), 1);
+}
+
+#[test]
+fn the_same_order_after_a_kill_of_the_daemon_during_the_copy_gives_the_same_job() {
+    let mut s = Service::start_wrapped(&[("noted", NOTED)], Options::default());
+    let ask = check("o-1", "t1", &s.commit, "noted");
+    s.stall_git("read-tree", "");
+    let mut caller = s.caller();
+    caller.send(&ask);
+    s.until("git to make the copy", || s.lines("git-stalled") == 1);
+    s.kill_and_start_again();
+    // git of the daemon before still works on the copy: the order reads
+    // `running`, and the same order starts nothing.
+    let looked = running("look", "o-1", 1);
+    assert_eq!(parsed(&s.ask(&look("o-1"))), looked, "{}", s.log());
+    let again = running("check", "o-1", 1);
+    assert_eq!(parsed(&s.ask(&ask)), again, "{}", s.log());
+    assert_eq!(s.lines("runs"), 0);
+    // When it ended nothing works on the order. The same order then runs
+    // the check as the same job.
+    s.release_git();
+    s.await_state("o-1", "interrupted");
+    let want = ended("check", "o-1", 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&s.ask(&ask)), want, "{}", s.log());
+    assert_eq!(s.lines("runs"), 1);
+}
+
+#[test]
+fn the_same_order_after_a_kill_of_the_daemon_while_its_job_is_queued_gives_the_same_job() {
+    let mut s = Service::start(&[("noted", NOTED)]);
+    // Two jobs hold the two slots of the pool.
+    let (a, b) = (held("held-a"), held("held-b"));
+    let mut jobs = [s.job(&a), s.job(&b)];
+    s.until("the two jobs to run", || {
+        s.lines("held-a") == 1 && s.lines("held-b") == 1
+    });
+    let ask = check("o-1", "t1", &s.commit, "noted");
+    let mut caller = s.caller();
+    caller.send(&ask);
+    s.await_state("o-1", "running");
+    let job = job_of(&s.ask(&look("o-1")));
+    assert_eq!(s.lines("runs"), 0);
+    // The daemon is killed, and with it the two clients of the jobs.
+    s.daemon.kill().unwrap();
+    s.daemon.wait().unwrap();
+    for job in &mut jobs {
+        let _ = job.kill();
+        let _ = job.wait();
+    }
+    s.start_again();
+    let looked = interrupted("look", "o-1", job);
+    assert_eq!(parsed(&s.ask(&look("o-1"))), looked, "{}", s.log());
+    assert_eq!(s.lines("runs"), 0);
+    // The same order runs the check as the same job.
+    let want = ended("check", "o-1", job, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&s.ask(&ask)), want, "{}", s.log());
+    assert_eq!(s.lines("runs"), 1);
+}
+
+#[test]
+fn the_same_order_after_a_kill_of_the_daemon_before_the_answer_is_saved_gives_the_same_job() {
+    let mut s = Service::start_wrapped(&[("last", LAST)], Options::default());
+    let ask = check("o-1", "t1", &s.commit, "last");
+    let mut caller = s.caller();
+    caller.send(&ask);
+    s.until("git to count the changed files", || {
+        s.lines("git-stalled") == 1
+    });
+    s.kill_and_start_again();
+    s.release_git();
+    // Nothing was saved but the row: the question reads `interrupted`, and
+    // the same order runs the check again from its start, as the same job.
+    s.await_state("o-1", "interrupted");
+    let looked = interrupted("look", "o-1", 1);
+    assert_eq!(parsed(&s.ask(&look("o-1"))), looked, "{}", s.log());
+    let want = ended("check", "o-1", 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&s.ask(&ask)), want, "{}", s.log());
+    assert_eq!(s.lines("runs"), 2);
+}
+
+#[test]
+fn a_path_of_the_daemon_with_a_relative_entry_leaves_the_listener_off() {
+    let own = std::env::var("PATH").unwrap();
+    let relative = Options::default().env("PATH", &format!("bin:{own}"));
+    let s = Service::start_with(&[("noted", NOTED)], relative, |_, _| {});
+    s.assert_no_order_is_taken("PATH");
+}
+
+#[test]
+fn git_that_does_not_end_is_stopped_and_an_order_for_another_tree_goes_on() {
+    // The time git has is 1 s in this test.
+    let limit = Options::default().env("SLOT_TEST_ORDERS_GIT_MS", "1000");
+    let s = Service::start_wrapped(&[("noted", NOTED)], limit);
+    s.second_tree();
+    // git does not end in the tree `t1`.
+    s.stall_git("rev-parse", "trees/t1");
+    let mut first = s.caller();
+    first.send(&check("o-1", "t1", &s.commit, "noted"));
+    s.until("git to be asked in t1", || s.lines("git-stalled") == 1);
+    // An order for the tree `t2` is carried out meanwhile.
+    let other = s.ask(&check("o-2", "t2", &s.commit, "noted"));
+    assert_eq!(state_of(&other), "ended", "{}", s.log());
+    // The order for `t1` is answered when git's time is over, and git is
+    // stopped: its process is gone though nothing let it go on.
+    let want = refused("check", "o-1", "service-failed");
+    assert_eq!(parsed(&first.line()), want, "{}", s.log());
+    let stalled = std::fs::read_to_string(s.root().join("git-stalled")).unwrap();
+    let pid = stalled.lines().next().unwrap().to_string();
+    s.until("git to be stopped", || {
+        let mut alive = Command::new("kill");
+        alive.args(["-0", &pid]).stderr(Stdio::null());
+        !alive.status().unwrap().success()
+    });
+    assert_eq!(s.lines("runs"), 1);
+}
+
+#[test]
+fn an_answer_nobody_takes_ends_the_connection() {
+    // The time the service waits is 300 ms in this test.
+    let short = Options::default().env("SLOT_TEST_ORDERS_SILENCE_MS", "300");
+    let s = Service::start_with(&[("noted", NOTED)], short, |_, _| {});
+    s.ready();
+    // A caller that sends orders and reads no answer, until it cannot send.
+    let mut stream = tls::connect(s.addr, &s.tls).expect("TLS to the service");
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let line = look("o-1");
+        let why = loop {
+            let sent = stream.write_all(line.as_bytes());
+            if let Err(e) = sent.and_then(|()| stream.flush()) {
+                break e.to_string();
+            }
+        };
+        let _ = done.send(why);
+    });
+    let why = ended.recv_timeout(Duration::from_secs(30));
+    assert!(why.is_ok(), "the connection stays:\n{}", s.log());
+    // The service takes orders as before.
+    let unknown = refused("look", "o-1", "id-unknown");
+    assert_eq!(parsed(&s.ask(&look("o-1"))), unknown);
+}
+
+#[test]
+fn a_rerun_whose_tree_holds_another_commit_is_refused_and_the_id_keeps_its_job() {
+    let script = held("runs");
+    let mut s = Service::start(&[("held", script.as_str())]);
+    let ask = check("o-1", "t1", &s.commit, "held");
+    let mut caller = s.caller();
+    caller.send(&ask);
+    s.until("the check to start", || s.lines("runs") == 1);
+    let job = job_of(&s.ask(&look("o-1")));
+    s.kill_and_start_again();
+    s.release();
+    s.await_state("o-1", "interrupted");
+    // The tree holds another commit now: the same order is refused by
+    // name, and nothing is saved, so the question reads as before.
+    let t1 = s.root().join("trees").join("t1");
+    git(&t1, &["checkout", "-q", "--detach", &s.parent]);
+    let want = refused("check", "o-1", "commit-not-held");
+    assert_eq!(parsed(&s.ask(&ask)), want, "{}", s.log());
+    let looked = interrupted("look", "o-1", job);
+    assert_eq!(parsed(&s.ask(&look("o-1"))), looked, "{}", s.log());
+    // Back at the commit of the order, the check runs as the same job.
+    git(&t1, &["checkout", "-q", "--detach", &s.commit]);
+    let want = ended("check", "o-1", job, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&s.ask(&ask)), want, "{}", s.log());
+    assert_eq!(s.lines("runs"), 2);
+}
+
+#[test]
+fn git_in_the_copy_of_a_commit_reads_the_git_directory_of_the_daemon_alone() {
+    let s = Service::start_wrapped(&[("noted", NOTED)], Options::default());
+    for id in ["o-1", "o-2"] {
+        let answer = s.ask(&check(id, "t1", &s.commit, "noted"));
+        assert_eq!(state_of(&answer), "ended", "{}", s.log());
+    }
+    let copy = s.root().join("state/orders-1/trees/t1/copy");
+    let copy = copy.to_str().unwrap();
+    let calls = s.git_calls();
+    let own = "--git-dir=../git --work-tree=.";
+    assert!(calls.iter().any(|(_, args, _)| args.contains(own)));
+    // Every call of git in the copy, and every call that names the copy.
+    for (dir, args, _) in &calls {
+        if dir.starts_with(copy) || args.contains(copy) {
+            assert!(args.contains(own), "git {args} in {dir}");
+        }
+    }
+}
+
+#[test]
+fn a_check_whose_program_is_not_there_is_no_job_and_is_not_answered_as_ended() {
+    let checks = [("gone", "program:no-such-program-of-a-test")];
+    let s = Service::start(&checks);
+    let ask = check("o-1", "t1", &s.commit, "gone");
+    let want = refused("check", "o-1", "service-failed");
+    assert_eq!(parsed(&s.ask(&ask)), want, "{}", s.log());
+    assert!(s.job_log().is_empty(), "{:?}", s.job_log());
+    // The id keeps the job number of its row, and the same order may be
+    // sent again.
+    let looked = interrupted("look", "o-1", 1);
+    assert_eq!(parsed(&s.ask(&look("o-1"))), looked, "{}", s.log());
+    assert_eq!(parsed(&s.ask(&ask)), want, "{}", s.log());
+}
+
+#[test]
+fn a_check_that_needs_a_device_this_host_has_not_is_refused_by_name() {
+    let needs = Options::default()
+        .arg("--devices")
+        .arg("none")
+        .check("gpu", "needs = [\"gpu\"]\n");
+    let s = Service::start_with(&[("gpu", NOTED), ("noted", NOTED)], needs, |_, _| {});
+    s.ready();
+    let want = refused("check", "o-1", "pool-cannot-take");
+    let answer = s.ask(&check("o-1", "t1", &s.commit, "gpu"));
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    // Nothing is saved under the id, and nothing ran.
+    let unknown = refused("look", "o-1", "id-unknown");
+    assert_eq!(parsed(&s.ask(&look("o-1"))), unknown);
+    s.assert_nothing_ran();
 }
