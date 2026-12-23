@@ -1517,6 +1517,46 @@ fn a_daemon_that_stops_ends_when_the_answer_of_a_check_is_saved() {
     assert_eq!(s.lines("runs"), 1);
 }
 
+/// The command of a check that notes its run in the file `runs`, runs
+/// until the file `go` is there, and then makes [`GIT`] wait in the call
+/// that counts the changed files after it. The `sleep 0.01` paces the
+/// loop; no assertion waits on it.
+const HELD_THEN_LAST: &str = r#"echo run >> "$d/runs"
+until [ -e "$d/go" ] || [ ! -d "$d" ]; do sleep 0.01; done
+echo status > "$d/git-stall""#;
+
+#[test]
+fn a_daemon_that_stops_ends_when_the_answer_of_a_handed_over_check_is_saved() {
+    let checks = [("held", HELD_THEN_LAST)];
+    let mut s = Service::start_wrapped(&checks, Options::default());
+    let mut caller = s.caller();
+    caller.send(&check("o-1", "t1", &s.commit, "held"));
+    s.until("the check to start", || s.lines("runs") == 1);
+    // The check goes over with its job to the process that takes the
+    // daemon's place.
+    s.reload();
+    s.await_next();
+    // Its command ends there, and the changed files after it are being
+    // counted.
+    s.release();
+    s.until("git to count the changed files", || {
+        s.lines("git-stalled") == 1
+    });
+    s.stop();
+    // The job of the check has ended and its answer is not saved: the
+    // daemon waits for that one order.
+    s.until("the daemon to wait for the answer", || {
+        s.log().contains("slot: draining, 1 job(s)")
+    });
+    s.release_git();
+    s.await_end();
+    // The daemon that starts reads the result: the command ran once.
+    s.start_again();
+    let want = ended("look", "o-1", 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&s.ask(&look("o-1"))), want, "{}", s.log());
+    assert_eq!(s.lines("runs"), 1);
+}
+
 #[test]
 fn the_same_order_after_a_kill_of_the_daemon_during_the_copy_gives_the_same_job() {
     let mut s = Service::start_wrapped(&[("noted", NOTED)], Options::default());
