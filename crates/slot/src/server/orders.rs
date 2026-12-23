@@ -222,7 +222,6 @@ impl Orders {
     }
 
     fn open(path: &Path, cfg: &Config) -> Result<Self, String> {
-        let state_dir = &cfg.state_dir;
         let settings = Settings::load(path)?;
         // A check that asks for a sandbox runs under a daemon that runs
         // every job in one, and under no other.
@@ -235,6 +234,17 @@ impl Orders {
             ));
         }
         let config = tls::server_config(&settings)?;
+        Self::over(settings, config, &cfg.state_dir)
+    }
+
+    /// The service with the settings `settings` and the TLS settings
+    /// `config`, over the rows and the folders of the state directory
+    /// `state_dir`.
+    fn over(
+        settings: Settings,
+        config: Arc<rustls::ServerConfig>,
+        state_dir: &Path,
+    ) -> Result<Self, String> {
         let dir = state_dir.join("orders-1");
         for sub in ["locks", "trees"] {
             let sub = dir.join(sub);
@@ -972,7 +982,74 @@ pub(super) async fn serve(server: Arc<Server>, orders: Arc<Orders>) {
 
 #[cfg(test)]
 mod tests {
+    use rustls::server::{ClientHello, ResolvesServerCert};
+    use rustls::sign::CertifiedKey;
+
     use super::*;
+
+    /// A resolver of certificates that has none.
+    #[derive(Debug)]
+    struct NoCertificate;
+
+    impl ResolvesServerCert for NoCertificate {
+        fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            None
+        }
+    }
+
+    /// The service over the state directory `state`, with settings that
+    /// name no repository. Its listener is not started.
+    fn service(state: &Path) -> Orders {
+        let settings = Settings {
+            listen: "127.0.0.1:1".parse().unwrap(),
+            certificate: PathBuf::new(),
+            key: PathBuf::new(),
+            client_ca: PathBuf::new(),
+            client_name: String::new(),
+            open_orders: 1,
+            repositories: std::collections::BTreeMap::new(),
+        };
+        let config = rustls::ServerConfig::builder_with_provider(tls::provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(NoCertificate));
+        Orders::over(settings, Arc::new(config), state).unwrap()
+    }
+
+    #[test]
+    fn the_end_of_a_job_is_marked_while_the_rows_are_held_for_a_save() {
+        let d = tempfile::tempdir().unwrap();
+        // The row of an order whose check an earlier daemon made as job 7
+        // and handed to this one.
+        let check = Check {
+            tree: "t1".into(),
+            commit: "0".repeat(40),
+            name: "a".into(),
+        };
+        let mut rows = Rows::open(d.path()).unwrap();
+        rows.save("o-1", &check, 7, 1).unwrap();
+        drop(rows);
+        let orders = Arc::new(service(d.path()));
+        orders.adopt(&[7]);
+        // What an order holds while its line is written and synced.
+        let saving = orders.store.lock().unwrap();
+        // What the pool does under its own lock when a job ends, and what
+        // it asks before a stop and a reload.
+        let (said, pool) = std::sync::mpsc::channel();
+        let at_the_pool = Arc::clone(&orders);
+        std::thread::spawn(move || {
+            let ended = at_the_pool.job_ended(7, 0, true);
+            let left = (at_the_pool.ending(), at_the_pool.unanswered());
+            let _ = said.send((ended, at_the_pool.runs(7), left));
+        });
+        let seen = pool.recv_timeout(Duration::from_secs(5));
+        drop(saving);
+        let (ended, runs, left) = seen.expect("the pool waited for the rows");
+        assert_eq!(ended, Some(("o-1".to_string(), check)));
+        assert!(!runs);
+        assert_eq!(left, (1, 1));
+    }
 
     #[test]
     fn a_test_variable_shortens_a_limit_and_never_lengthens_it() {
