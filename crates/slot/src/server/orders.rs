@@ -168,6 +168,12 @@ impl Orders {
         self.store.lock().expect("orders lock").rows.highest_job()
     }
 
+    /// The orders this daemon carries out whose answer is not saved yet.
+    pub(super) fn unanswered(&self) -> usize {
+        let g = self.store.lock().expect("orders lock");
+        g.live.len() + g.closing.len()
+    }
+
     /// The standard input of the command of job `job`: the lock file of
     /// its order. `None` for a job that is no check of an order.
     pub(super) fn input(&self, job: i64) -> Option<File> {

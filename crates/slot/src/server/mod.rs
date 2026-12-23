@@ -2015,7 +2015,8 @@ impl Server {
             .collect()
     }
 
-    /// Stops taking jobs and waits for running and queued ones to end.
+    /// Stops taking jobs and waits for running and queued ones to end, and
+    /// for the answer of each order that is carried out to be saved.
     /// Clients that connect meanwhile find no socket and run locally.
     async fn drain(&self, listener: UnixListener) {
         self.draining.store(true, Ordering::SeqCst);
@@ -2024,6 +2025,9 @@ impl Server {
         let mut last = usize::MAX;
         loop {
             let n = self.inner.lock().expect("server lock").active.len();
+            // An order whose check ended has its answer saved first.
+            let unanswered = self.orders.as_ref().map_or(0, |o| o.unanswered());
+            let n = n.max(unanswered);
             if n == 0 {
                 eprintln!("slot: drained, exiting");
                 return;
