@@ -173,7 +173,11 @@ fn descend(
 }
 
 /// Gives the rights on `root`, when it is a directory and no link, and on
-/// the directories below it that `named` names.
+/// the directories below it that `named` names. A `root` that is something
+/// else is passed over without an error. Who makes the copy looked before:
+/// `tree::renew` refuses a copy and a home of a tree that are a link or a
+/// file before its first step, and removes slot's git directory by its
+/// name, whatever is there.
 fn at_root(root: &Path, named: Option<&Named>) -> Result<(), String> {
     let dir = match rustix::fs::open(root, held(), Mode::empty()) {
         Ok(dir) => dir,

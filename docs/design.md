@@ -2490,7 +2490,12 @@ tree's settings or files name. Before the files are written, `read-tree HEAD` an
 again and keeps its modification time, and with it a build's incremental output. What the commit
 ignores is neither removed nor counted, whichever commit left it there, and the changed files at
 the start are counted before the job is queued. The files come from the object store the
-alternates name, as git reads them: their content is not hashed again.
+alternates name, as git reads them: their content is not hashed again. Before the first of these
+steps, and before each count of the changed files, the daemon looks at
+`<state-dir>/orders-1/trees/<tree>` and at `copy` in it without following a link. Each is a
+directory the daemon made; one that is a link or a file fails the order with `service-failed`,
+the daemon's log names the path, and nothing is made, removed or counted there or where a link
+leads.
 
 **The rights on the copy.** A check may leave a directory that the daemon's user cannot write or
 read. Before a step empties a directory, the daemon gives its user the rights to read, write and

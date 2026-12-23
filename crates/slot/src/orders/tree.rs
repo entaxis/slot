@@ -22,6 +22,12 @@
 //! directories of the commit's files, and what git lists as not the
 //! commit's and not ignored.
 //!
+//! The home of a tree and the copy in it are directories the daemon made.
+//! Before the copy is made, and before the changed files are counted, both
+//! are looked at without following a link: a link or a file in the place
+//! of one fails the order, and nothing is made, removed or counted there
+//! or where a link leads.
+//!
 //! No step here starts a program that the tree's settings or files name:
 //! the two questions in the tree read no index and run no hook, and the
 //! commands that make the copy read slot's own git directory, whose
@@ -364,12 +370,41 @@ fn files(staged: &[u8]) -> Vec<u8> {
     paths
 }
 
+/// Looks at `path` without following a link: it is a directory, or nothing
+/// of that name is there. The error names a path that is something else:
+/// a link, a file.
+fn real(path: &Path) -> Result<(), String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("`{}`: {e}", path.display())),
+    };
+    let kind = meta.file_type();
+    if kind.is_dir() {
+        Ok(())
+    } else if kind.is_symlink() {
+        Err(format!("`{}` is a link", path.display()))
+    } else {
+        Err(format!("`{}` is no directory", path.display()))
+    }
+}
+
+/// Looks at the home `home` of a tree and at the copy in it ([`real`]).
+/// The daemon made both as directories: in the place of a link or of a
+/// file it makes, removes and counts nothing.
+fn places(home: &Path) -> Result<(), String> {
+    let looked = real(home).and_then(|()| real(&copy(home)));
+    looked.map_err(|why| format!("the copy of the commit: {why}"))
+}
+
 /// Brings the copy in `home` to `commit`, whose objects are in `objects`:
 /// every file of the commit as it is in it, what the commit ignores kept,
 /// every other file removed. Returns the changed files it then counts
 /// ([`changed`]). Each git command holds `lock`. Before a step empties a
 /// directory, the daemon's user gets the rights on it ([`rights`]): a
-/// check may have left it without them.
+/// check may have left it without them. Before the first step the home and
+/// the copy are looked at (`places`): for one that is no directory
+/// nothing is made or removed, and no git starts.
 pub fn renew(
     home: &Path,
     objects: &Path,
@@ -378,6 +413,7 @@ pub fn renew(
     limits: Limits,
 ) -> Result<u64, String> {
     let failed = |e: std::io::Error| format!("the copy of the commit: {e}");
+    places(home)?;
     let own = home.join("git");
     // Slot's own git directory is made new for each check: it names the
     // commit and where its objects are, and nothing else.
@@ -433,8 +469,11 @@ pub fn renew(
 
 /// The changed files of the copy in `home`: the files of its commit that
 /// differ or are gone, and the files that are neither the commit's nor
-/// ignored by it. git holds `lock` while it counts.
+/// ignored by it. git holds `lock` while it counts. The home and the copy
+/// are looked at first (`places`): for one that is no directory no git
+/// starts.
 pub fn changed(home: &Path, lock: &File, limits: Limits) -> Result<u64, String> {
+    places(home)?;
     let args = [
         "status",
         "--porcelain",
