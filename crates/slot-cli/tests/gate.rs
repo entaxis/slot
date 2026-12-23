@@ -23,6 +23,11 @@ struct Setup {
 
 impl Setup {
     fn start(tokens: usize) -> Self {
+        Self::start_with(tokens, &[])
+    }
+
+    /// The daemon and the gate with `env` beside the test's variables.
+    fn start_with(tokens: usize, env: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let bind = TcpListener::bind("127.0.0.1:0").unwrap();
         let http = bind.local_addr().unwrap();
@@ -39,6 +44,7 @@ impl Setup {
             .arg("--state-dir")
             .arg(dir.path().join("state"))
             .env_remove("SLOT_JOB")
+            .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()
@@ -53,6 +59,7 @@ impl Setup {
             .arg(dir.path().join("sock"))
             .arg("--state-dir")
             .arg(dir.path().join("state"))
+            .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()
@@ -71,10 +78,11 @@ impl Setup {
         s
     }
 
-    /// Jobs of the daemon in `state`, read from its web API.
-    fn jobs_in(&self, state: &str) -> usize {
+    /// The state of the daemon as JSON, read from its web API; empty when it
+    /// does not answer.
+    fn state(&self) -> String {
         let Ok(mut c) = TcpStream::connect_timeout(&self.http, Duration::from_secs(1)) else {
-            return 0;
+            return String::new();
         };
         let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
         let req = format!(
@@ -82,11 +90,29 @@ impl Setup {
             self.http
         );
         if c.write_all(req.as_bytes()).is_err() {
-            return 0;
+            return String::new();
         }
-        let mut body = String::new();
-        let _ = c.read_to_string(&mut body);
-        body.matches(&format!(r#""state":"{state}""#)).count()
+        let mut answer = String::new();
+        let _ = c.read_to_string(&mut answer);
+        answer
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body.to_string())
+            .unwrap_or_default()
+    }
+
+    /// Jobs of the daemon in `state`.
+    fn jobs_in(&self, state: &str) -> usize {
+        self.state()
+            .matches(&format!(r#""state":"{state}""#))
+            .count()
+    }
+
+    /// The project of the running job in `cwd`.
+    fn project_in(&self, cwd: &Path) -> Option<String> {
+        let state: serde_json::Value = serde_json::from_str(&self.state()).ok()?;
+        let jobs = state["active"].as_array()?;
+        let job = jobs.iter().find(|j| j["cwd"].as_str() == cwd.to_str())?;
+        job["project"].as_str().map(String::from)
     }
 
     fn gate_dir(&self) -> PathBuf {
@@ -675,4 +701,270 @@ fn a_hold_process_without_input_writes_its_own_variables() {
     client.write_all(b"exit 7\n").unwrap();
     drop(client);
     assert_eq!(child.wait().unwrap().code(), Some(7));
+}
+
+/// A repository whose settings name programs. Each program leaves a file
+/// with its name in `marks`.
+struct Repository {
+    root: PathBuf,
+}
+
+impl Repository {
+    fn new(root: &Path) -> Self {
+        let r = Self { root: root.into() };
+        for d in ["marks", "programs", "repo", "linked", "apart", "elsewhere"] {
+            std::fs::create_dir(root.join(d)).unwrap();
+        }
+        let source = root.join("source");
+        let text = format!(
+            "#!/bin/sh\n: > '{}'/\"${{0##*/}}\"\n",
+            r.at("marks").display()
+        );
+        std::fs::write(&source, text).unwrap();
+        // Another process writes the program: none of this test's threads
+        // has it open for writing when git starts it.
+        let made = Command::new("install")
+            .args(["-m", "755"])
+            .arg(&source)
+            .arg(r.at("programs/program"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        for name in [
+            "fsmonitor",
+            "clean",
+            "smudge",
+            "process",
+            "post-checkout",
+            "pre-commit",
+            "ssh",
+            "gpg",
+            "askpass",
+            "credential",
+            "alias",
+            "pager",
+            "external",
+        ] {
+            std::os::unix::fs::symlink("program", r.program(name)).unwrap();
+        }
+
+        r.git(&["init", "-q"]);
+        for (name, text) in [
+            (".gitattributes", "one filter=one\ntwo filter=two\n"),
+            ("one", "1\n"),
+            ("two", "2\n"),
+            ("three", "3\n"),
+        ] {
+            std::fs::write(r.at("repo").join(name), text).unwrap();
+        }
+        r.git(&["add", "."]);
+        r.git(&["commit", "-q", "-m", "one"]);
+        let program = |n: &str| r.program(n).to_string_lossy().into_owned();
+        let more = r.at("more");
+        std::fs::write(
+            &more,
+            format!("[diff]\n\texternal = {}\n", program("external")),
+        )
+        .unwrap();
+        let alias = format!("!{}", program("alias"));
+        for (key, value) in [
+            ("remote.origin.url", "git@forge.example:group/repo.git"),
+            ("filter.one.clean", &program("clean")),
+            ("filter.one.smudge", &program("smudge")),
+            ("filter.two.process", &program("process")),
+            ("core.fsmonitor", &program("fsmonitor")),
+            ("core.hooksPath", r.at("programs").to_str().unwrap()),
+            ("core.sshCommand", &program("ssh")),
+            ("core.askPass", &program("askpass")),
+            ("core.pager", &program("pager")),
+            ("pager.remote", &program("pager")),
+            ("pager.rev-parse", &program("pager")),
+            ("credential.helper", &program("credential")),
+            ("commit.gpgSign", "true"),
+            ("gpg.program", &program("gpg")),
+            ("alias.own", &alias),
+            ("alias.remote", &alias),
+            ("alias.rev-parse", &alias),
+            ("include.path", more.to_str().unwrap()),
+        ] {
+            r.git(&["config", key, value]);
+        }
+
+        // A checkout whose `.git` is a file, and a repository whose files
+        // are in another directory.
+        let git_dir = r.at("repo/.git");
+        std::fs::write(
+            r.at("linked/.git"),
+            format!("gitdir: {}\n", git_dir.display()),
+        )
+        .unwrap();
+        let copied = Command::new("cp")
+            .arg("-r")
+            .arg(&git_dir)
+            .arg(r.at("apart/.git"))
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        let elsewhere = r.at("elsewhere");
+        std::fs::write(elsewhere.join(".slot.toml"), "project = \"elsewhere\"\n").unwrap();
+        let set = r
+            .command(&r.at("apart"), &["config", "core.worktree"])
+            .arg(&elsewhere)
+            .status()
+            .unwrap();
+        assert!(set.success());
+        r.marks();
+        r
+    }
+
+    fn at(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    fn program(&self, name: &str) -> PathBuf {
+        self.at("programs").join(name)
+    }
+
+    fn command(&self, dir: &Path, args: &[&str]) -> Command {
+        let mut c = Command::new("git");
+        c.arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("HOME", &self.root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("GIT_ASKPASS")
+            .env_remove("GIT_SSH_COMMAND");
+        for who in ["AUTHOR", "COMMITTER"] {
+            c.env(format!("GIT_{who}_NAME"), "t")
+                .env(format!("GIT_{who}_EMAIL"), "t@example.com");
+        }
+        c
+    }
+
+    /// Runs git in the repository. It may fail: a program that only leaves
+    /// its mark is no signature and no connection.
+    fn git(&self, args: &[&str]) -> Output {
+        let mut c = self.command(&self.at("repo"), args);
+        c.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        // A command that reads no input may have ended already.
+        let _ = child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"protocol=https\nhost=forge.example\n\n");
+        child.wait_with_output().unwrap()
+    }
+
+    /// The programs that ran since the last call.
+    fn marks(&self) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(self.at("marks"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        for name in &v {
+            std::fs::remove_file(self.at("marks").join(name)).unwrap();
+        }
+        v.sort();
+        v
+    }
+}
+
+/// The daemon reads the project of a request with two git commands, and
+/// those start no program. The end of the test runs the commands that do.
+#[test]
+fn a_requests_project_is_read_with_git_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = Repository::new(dir.path());
+    let trace = r.at("trace");
+    let s = Setup::start_with(
+        1,
+        &[
+            ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ],
+    );
+    let mut want = Vec::new();
+    for (i, (name, project)) in [
+        ("repo", "group"),
+        ("linked", "group"),
+        ("apart", "elsewhere"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cwd = r.at(name);
+        let mut c = ByHand::new(&s, &format!("c8-{i}"));
+        c.request(&Request {
+            cwd: cwd.to_string_lossy().into_owned(),
+            ..plain_request(&s, &[])
+        });
+        c.env();
+        until(&format!("the project of {name}"), || {
+            s.project_in(&cwd).as_deref() == Some(project)
+        });
+        c.leave(0);
+        assert_eq!(c.exit_code(), Some(0), "{}", c.seen);
+        for args in [
+            ["rev-parse", "--show-toplevel"].as_slice(),
+            &["remote", "get-url", "origin"],
+        ] {
+            let words = ["git", "-C", cwd.to_str().unwrap()];
+            want.push([&words, args].concat().join(" "));
+        }
+    }
+    assert_eq!(r.marks(), Vec::<String>::new());
+
+    // Every git the daemon started, and every program one of them started.
+    let events: Vec<serde_json::Value> = std::fs::read_to_string(&trace)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let of = |event: &str| -> Vec<String> {
+        events
+            .iter()
+            .filter(|e| e["event"] == event)
+            .map(|e| {
+                let argv = e["argv"].as_array().unwrap();
+                let words: Vec<&str> = argv.iter().map(|w| w.as_str().unwrap()).collect();
+                words.join(" ")
+            })
+            .collect()
+    };
+    assert_eq!(of("start"), want);
+    assert_eq!(of("child_start"), Vec::<String>::new());
+
+    // The same settings under commands that use them.
+    for name in ["one", "two", "three"] {
+        std::fs::write(r.at("repo").join(name), "changed\n").unwrap();
+    }
+    for (program, args) in [
+        ("fsmonitor", ["status"].as_slice()),
+        ("external", &["diff", "three"]),
+        ("clean", &["add", "one"]),
+        ("process", &["add", "two"]),
+        ("smudge", &["checkout", "HEAD", "--", "one"]),
+        ("post-checkout", &["checkout", "--detach"]),
+        ("pre-commit", &["commit", "--allow-empty", "-m", "two"]),
+        ("gpg", &["commit", "--allow-empty", "-m", "two"]),
+        ("ssh", &["fetch", "origin"]),
+        ("credential", &["credential", "fill"]),
+        ("askpass", &["credential", "fill"]),
+        ("alias", &["own"]),
+    ] {
+        r.marks();
+        let out = r.git(args);
+        let marks = r.marks();
+        assert!(
+            marks.iter().any(|m| m == program),
+            "{program}: {marks:?}, {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
