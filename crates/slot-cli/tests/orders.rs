@@ -2562,6 +2562,12 @@ fn a_check_without_a_free_descriptor_at_its_start_is_refused_and_the_same_order_
     // order, which the command has as its standard input.
     let (soft, hard) = s.open_files();
     s.limit_open_files(0, hard);
+    // Under that limit the system refuses the pool's look at its tokens as
+    // well. The pool says so, and the slots come to the job of the check
+    // by the read without a look: the held jobs end after that line.
+    s.until("the pool to say that its look is refused", || {
+        s.log().contains("slot: jobserver: poll: ")
+    });
     s.release();
     let answer = caller.line();
     s.limit_open_files(soft, hard);
