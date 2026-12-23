@@ -134,8 +134,17 @@ struct Live {
     job: i64,
     /// The lock file of the id, locked.
     lock: File,
-    /// The exit code of the job, once the pool ended it.
-    exit: Option<i32>,
+    /// How the job ended, once the pool ended it.
+    end: Option<JobEnd>,
+}
+
+/// How the pool ended the job of a check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobEnd {
+    /// Its command started, and the job ended with this exit code.
+    Ran(i32),
+    /// The job ended before its command started: it has no result.
+    NotStarted,
 }
 
 /// What the question about an id reads.
@@ -285,7 +294,7 @@ impl Orders {
     /// The orders whose check ended and whose answer is not saved yet.
     pub(super) fn ending(&self) -> usize {
         let g = self.store.lock().expect("orders lock");
-        let ended = g.live.values().filter(|live| live.exit.is_some());
+        let ended = g.live.values().filter(|live| live.end.is_some());
         ended.count() + g.closing.len()
     }
 
@@ -310,16 +319,22 @@ impl Orders {
         g.adopted.extend(ids);
     }
 
-    /// The pool ended job `job` with `exit`. For the check of an order
-    /// this daemon carries out, the code is kept for its result. For a
+    /// The pool ended job `job` with `exit`; `started` says whether its
+    /// command had started. For the check of an order this daemon carries
+    /// out, the code is kept for its result, and a job that ended before
+    /// its command started is marked as one without a result. For a
     /// check an earlier daemon made and handed over, the id and what it
     /// named come back: [`Self::save_adopted`] saves its result. Called
     /// while the job leaves the table of the pool, so that an order is
     /// never without its job and without the mark of its end.
-    pub(super) fn job_ended(&self, job: i64, exit: i32) -> Option<(String, Check)> {
+    pub(super) fn job_ended(&self, job: i64, exit: i32, started: bool) -> Option<(String, Check)> {
         let mut g = self.store.lock().expect("orders lock");
         if let Some(live) = g.live.values_mut().find(|l| l.job == job) {
-            live.exit = Some(exit);
+            live.end = Some(if started {
+                JobEnd::Ran(exit)
+            } else {
+                JobEnd::NotStarted
+            });
             return None;
         }
         let open = g.rows.open_rows().find(|(_, _, kept)| *kept == job);
@@ -698,7 +713,7 @@ impl Orders {
             let live = Live {
                 job,
                 lock,
-                exit: None,
+                end: None,
             };
             g.live.insert(id.to_string(), live);
         }
@@ -825,12 +840,20 @@ impl Orders {
         }
         let ended = {
             let g = self.store.lock().expect("orders lock");
-            g.live.get(&w.id).and_then(|live| live.exit)
+            g.live.get(&w.id).and_then(|live| live.end)
         };
-        // A request the daemon answered without a job of the pool, as for a
-        // program that is not there, has no result.
-        let Some(exit) = ended else {
-            return Err(format!("the pool made no job: {said}"));
+        let exit = match ended {
+            Some(JobEnd::Ran(exit)) => exit,
+            // A job that ended before its command started has no result:
+            // no descriptor for the lock or the pipes, no process, a
+            // launcher that is not found, a job cancelled in the queue.
+            Some(JobEnd::NotStarted) => {
+                let job = w.job;
+                return Err(format!("job {job} ended before its command started: {said}"));
+            }
+            // Neither has a request the daemon answered without a job of
+            // the pool, as for a program that is not there.
+            None => return Err(format!("the pool made no job: {said}")),
         };
         let home = w.home.clone();
         let counted = tokio::task::spawn_blocking(move || tree::changed(&home, &lock, limits));

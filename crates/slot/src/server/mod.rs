@@ -4139,8 +4139,11 @@ impl Server {
             // After the job log has the job: the result of an order's check
             // names a job that is there. Before the table is given back: a
             // reload or a stop then sees an order whose answer is not saved.
+            // A job that ended before its command started is said as such:
+            // its order has no result.
             let orders = self.orders.as_ref();
-            let order = orders.and_then(|o| o.job_ended(id, client_code));
+            let started = job.started_ms > 0;
+            let order = orders.and_then(|o| o.job_ended(id, client_code, started));
             (job, g.active.is_empty(), order)
         };
         if let (Some(orders), Some(order)) = (&self.orders, order) {

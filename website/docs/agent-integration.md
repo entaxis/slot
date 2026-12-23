@@ -230,8 +230,13 @@ sends, for at most 10 min, drops it and closes.
 - The check runs as a job of the pool: it queues, shows in `slot status` and the web view, and
   ends in the job log like any other. Its one answer is the result, sent when the check ended:
   the job, the commit, the changed files before and after the command, and the exit code (124
-  over the run-time limit, 130 cancelled). A check whose program is not found is no job: the
-  order is refused with `service-failed`, and the daemon's standard error says why.
+  over the run-time limit, 130 cancelled while it ran). The result stands for a command that
+  started. A check whose program is not found is no job, and a job that ended before its command
+  started has no result: no free file descriptor, no process, a launcher that is not found, a
+  cancel in the queue. The order is then refused with `service-failed`, the daemon's standard
+  error names the id and the reason, and the same order starts the check again. With `slot serve
+  --memory-max` or `--sandbox` a launcher starts the command, and the exit code can be the
+  launcher's.
 - The check does not run in the tree. It runs in a copy of the commit under the daemon's state
   directory, one per tree, kept between checks and brought back to the commit before each: what
   the commit ignores (a build's output) stays, every other change is undone. The copy has no
@@ -279,7 +284,7 @@ saves nothing, and the question about the id reads `interrupted` as before.
 | `check-unknown` | the tree's repository has no check of that name |
 | `commit-not-held` | the tree holds another commit |
 | `pool-cannot-take` | the daemon is stopping, the check needs a device this host has not, `open_orders` orders are open, or 16 git processes ask about trees; a full pool queues the job instead |
-| `service-failed` | the daemon could not carry the order out: git did not start or did not end in its time, the copy could not be made, a row could not be saved |
+| `service-failed` | the daemon could not carry the order out: git did not start or did not end in its time, the copy could not be made, the command did not start, a row could not be saved |
 
 While it stops, the daemon keeps answering: an order for a check is refused with
 `pool-cannot-take`, and nothing runs outside the pool.

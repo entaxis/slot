@@ -2501,6 +2501,11 @@ and starts the command through `/bin/sh -c 'unset …; exec "$@"'`, so the comma
 names alone; the check's `argv` is the positional parameters of that shell, not its text. A
 request the daemon answers without a job of the pool, as for a program that is not found, has no
 result: the order is `service-failed`, its row stays without an answer, and the reason is in the
-daemon's log. The listener stays up while the daemon drains and refuses checks by name.
+daemon's log. Neither has a job that ended before its command started, which the pool says as it
+ends the job: no descriptor for the lock or the pipes, no process, a launcher that is not found,
+a cancel in the queue. `ended` stands for a command that started, and the same order starts such
+a check again under its job number. The pool has no sign that the command behind a launcher
+began: under `--memory-max` or `--sandbox` the exit code of a result can be the launcher's. The
+listener stays up while the daemon drains and refuses checks by name.
 
 **Not built.** An order that cancels a check; more than one listener.
