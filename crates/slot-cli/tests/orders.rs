@@ -1484,7 +1484,7 @@ fn a_certificate_with_the_name_in_capital_letters_is_served() {
 }
 
 #[test]
-fn a_check_after_a_kill_of_git_during_the_copy_runs_in_a_copy_made_new() {
+fn a_check_that_finds_the_files_a_killed_git_leaves_runs_in_a_copy_made_new() {
     let s = Service::start(&[("noted", NOTED)]);
     let first = s.ask(&check("o-1", "t1", &s.commit, "noted"));
     assert_eq!(state_of(&first), "ended", "{}", s.log());
