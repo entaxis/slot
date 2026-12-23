@@ -35,7 +35,8 @@ use crate::proto::{Frame, Request};
 /// The longest a TLS handshake may take.
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
-/// The longest the service waits for the line of an order.
+/// The longest the service waits for the line of an order, and for a
+/// caller to take an answer.
 const SILENCE: Duration = Duration::from_secs(600);
 
 /// The connections the service has at a time.
@@ -74,6 +75,11 @@ pub(super) struct Orders {
     asks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The time a git command has.
     limits: tree::Limits,
+    /// The time a handshake has.
+    handshake: Duration,
+    /// The time the service waits for a line, and a caller has to take an
+    /// answer.
+    silence: Duration,
     connections: Arc<Semaphore>,
 }
 
@@ -184,6 +190,9 @@ impl Orders {
             turns: Mutex::new(HashMap::new()),
             asks: Mutex::new(HashMap::new()),
             limits,
+            // Test seams, as above: the two times of a connection.
+            handshake: test_ms("SLOT_TEST_ORDERS_HANDSHAKE_MS").unwrap_or(HANDSHAKE),
+            silence: test_ms("SLOT_TEST_ORDERS_SILENCE_MS").unwrap_or(SILENCE),
             connections: Arc::new(Semaphore::new(CONNECTIONS)),
         })
     }
@@ -687,7 +696,7 @@ impl Orders {
     /// settings ask for sends orders, one line each, and reads the answer
     /// to each before the next is read.
     async fn connection(self: &Arc<Self>, server: &Arc<Server>, tcp: TcpStream) {
-        let accepted = tokio::time::timeout(HANDSHAKE, self.acceptor.accept(tcp)).await;
+        let accepted = tokio::time::timeout(self.handshake, self.acceptor.accept(tcp)).await;
         let Ok(Ok(tls)) = accepted else {
             return;
         };
@@ -698,7 +707,7 @@ impl Orders {
             let read = limited.read_until(b'\n', &mut line);
             // The silence counts while the service waits for a line, not
             // while a caller waits for the result of its check.
-            let Ok(Ok(_)) = tokio::time::timeout(SILENCE, read).await else {
+            let Ok(Ok(_)) = tokio::time::timeout(self.silence, read).await else {
                 return;
             };
             let whole = line.last() == Some(&b'\n');
@@ -728,10 +737,15 @@ impl Orders {
             } else {
                 frame::refusal(None, None, frame::ORDER_NOT_READABLE)
             };
-            let sent = stream.write_all(format!("{answer}\n").as_bytes()).await;
-            if sent.is_err() || stream.flush().await.is_err() {
+            // A caller has the same time to take its answer.
+            let line = format!("{answer}\n");
+            let send = async {
+                stream.write_all(line.as_bytes()).await?;
+                stream.flush().await
+            };
+            let Ok(Ok(())) = tokio::time::timeout(self.silence, send).await else {
                 return;
-            }
+            };
             if !whole {
                 // Where the next line starts is not known.
                 let _ = stream.shutdown().await;

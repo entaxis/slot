@@ -182,7 +182,8 @@ priority = "low"
   authority of `client_ca` signed and that carries the DNS name `client_name` as its text. A
   wildcard stands for no name: a certificate that carries one is refused. Without such a
   certificate the handshake fails and the caller reads no line. The service has 16 connections at
-  a time, gives a handshake 10 s and waits 10 min for the line of an order.
+  a time, gives a handshake 10 s, waits 10 min for the line of an order and gives a caller 10 min
+  to take an answer; after that it closes the connection.
 - The key file is refused unread when others than its owner and its group may read or write it,
   and when it is no regular file.
 - `open_orders` is the number of orders for a check the daemon carries out at a time, the ones
