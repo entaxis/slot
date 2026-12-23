@@ -493,7 +493,8 @@ struct Options {
     check_lines: Vec<(String, String)>,
     /// The open files the daemon may have.
     open_files: Option<u32>,
-    /// Variables of the daemon's environment; `None` takes one away.
+    /// Variables of the daemon's environment; `None` takes one away, and
+    /// `{root}` in a value is the test's directory.
     env: Vec<(String, Option<String>)>,
     /// More arguments of `slot serve`.
     args: Vec<String>,
@@ -607,9 +608,11 @@ fn serve_with(root: &Path, options: &Options) -> Child {
         .env_remove("SLOT_JOB")
         .stdout(Stdio::null())
         .stderr(log);
+    // `{root}` in a value is the test's directory.
+    let dir = root.to_string_lossy();
     for (name, value) in &options.env {
         match value {
-            Some(value) => daemon.env(name, value),
+            Some(value) => daemon.env(name, value.replace("{root}", &dir)),
             None => daemon.env_remove(name),
         };
     }
@@ -1867,4 +1870,173 @@ fn a_connection_without_a_handshake_and_a_caller_without_a_line_are_closed_in_th
     // A caller that sends its line is served as before.
     let unknown = refused("look", "o-1", "id-unknown");
     assert_eq!(parsed(&s.ask(&look("o-1"))), unknown, "{}", s.log());
+}
+
+/// A program `trap` in the test's directory `root` that notes how it was
+/// started in the file `trapped` and then does `then`.
+fn trap(root: &Path, then: &str) -> PathBuf {
+    let trap = root.join("trap");
+    let noted = format!("echo \"$0 $*\" >> \"{}\"", root.join("trapped").display());
+    std::fs::write(&trap, format!("#!/bin/sh\n{noted}\n{then}\n")).unwrap();
+    std::fs::set_permissions(&trap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    trap
+}
+
+#[test]
+fn the_git_settings_of_the_daemons_user_start_no_program_for_the_copy() {
+    // The daemon's environment names a file of git settings of its user,
+    // which has a filter.
+    let user = Options::default().env("GIT_CONFIG_GLOBAL", "{root}/gitconfig");
+    let checks = [("seen", r#"cat a.txt > "$d/seen""#)];
+    let s = Service::start_with(&checks, user, |root, _| {
+        let trap = trap(root, "exec cat");
+        let trap = trap.display();
+        let filter = format!("\tclean = {trap}\n\tsmudge = {trap}\n\trequired = true\n");
+        let text = format!("[filter \"trap\"]\n{filter}");
+        std::fs::write(root.join("gitconfig"), text).unwrap();
+    });
+    s.ready();
+    let root = s.root();
+    let (repo, t1) = (root.join("repo"), root.join("trees").join("t1"));
+    // A file of the commit names that filter for the files of the tree.
+    std::fs::write(repo.join(".gitattributes"), "*.txt filter=trap\n").unwrap();
+    git(&repo, &["add", ".gitattributes"]);
+    git(&repo, &["commit", "-q", "-m", "three"]);
+    git(&t1, &["checkout", "-q", "--detach", "main"]);
+    let commit = git(&t1, &["rev-parse", "HEAD"]);
+    // git with those settings starts the filter: a look at the tree's
+    // files is enough.
+    std::fs::write(t1.join("a.txt"), "2\n").unwrap();
+    let looked = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))
+        .arg("-C")
+        .arg(&t1)
+        .arg("status")
+        .output();
+    assert!(looked.unwrap().status.success());
+    assert!(s.lines("trapped") > 0, "git started no program of the user");
+    std::fs::remove_file(root.join("trapped")).unwrap();
+    let answer = s.ask(&check("o-1", "t1", &commit, "seen"));
+    let want = ended("check", "o-1", job_of(&answer), &commit, 0, 0, 0);
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    assert_eq!(s.lines("trapped"), 0, "a program of the user was started");
+    assert_eq!(std::fs::read_to_string(root.join("seen")).unwrap(), "2\n");
+}
+
+#[test]
+fn an_object_a_partial_clone_has_not_is_not_fetched() {
+    let s = Service::start(&[("noted", NOTED)]);
+    let root = s.root();
+    let (repo, t1) = (root.join("repo"), root.join("trees").join("t1"));
+    // The repository of the tree is a partial clone: git fetches an object
+    // that is not there from its remote, with the program its settings
+    // name.
+    let trap = trap(&root, "exit 1");
+    let gone = root.join("gone");
+    git(&repo, &["config", "core.repositoryformatversion", "1"]);
+    git(&repo, &["config", "extensions.partialClone", "origin"]);
+    git(
+        &repo,
+        &["config", "remote.origin.url", gone.to_str().unwrap()],
+    );
+    git(&repo, &["config", "remote.origin.promisor", "true"]);
+    git(
+        &repo,
+        &["config", "remote.origin.uploadpack", trap.to_str().unwrap()],
+    );
+    // The commit the tree holds is not there.
+    let (dir, file) = s.commit.split_at(2);
+    std::fs::remove_file(repo.join(".git/objects").join(dir).join(file)).unwrap();
+    // git with the tree's own settings starts the program to fetch it.
+    let asked = Command::new("git")
+        .arg("-C")
+        .arg(&t1)
+        .args(["rev-parse", "--verify", "HEAD^{commit}"])
+        .output()
+        .unwrap();
+    assert!(!asked.status.success(), "{asked:?}");
+    assert!(s.lines("trapped") > 0, "git fetched nothing: {asked:?}");
+    std::fs::remove_file(root.join("trapped")).unwrap();
+    // The order: git names no commit in the tree, and fetches nothing.
+    let want = refused("check", "o-1", "tree-unknown");
+    let answer = s.ask(&check("o-1", "t1", &s.commit, "noted"));
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    assert_eq!(s.lines("trapped"), 0, "the daemon's git fetched");
+    assert_eq!(s.lines("runs"), 0, "a command ran");
+    assert!(s.job_log().is_empty(), "{:?}", s.job_log());
+}
+
+#[test]
+fn a_directory_in_the_folder_of_the_trees_is_no_tree_of_a_repository_above_it() {
+    let s = Service::start(&[("noted", NOTED)]);
+    let root = s.root();
+    // The test's directory is a repository of its own with one commit, and
+    // the folder of the trees has a plain directory.
+    git(&root, &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join("above.txt"), "1\n").unwrap();
+    git(&root, &["add", "above.txt"]);
+    git(&root, &["commit", "-q", "-m", "above"]);
+    let above = git(&root, &["rev-parse", "HEAD"]);
+    let plain = root.join("trees").join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    // git in that directory names the commit of the repository above it.
+    assert_eq!(git(&plain, &["rev-parse", "HEAD"]), above);
+    let want = refused("check", "o-1", "tree-unknown");
+    let answer = s.ask(&check("o-1", "plain", &above, "noted"));
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    s.assert_nothing_ran();
+}
+
+#[test]
+fn each_git_command_of_the_service_has_settings_of_its_own_and_no_variable_of_the_daemon() {
+    let s = Service::start_wrapped(&[("noted", NOTED)], Options::default());
+    let answer = s.ask(&check("o-1", "t1", &s.commit, "noted"));
+    assert_eq!(state_of(&answer), "ended", "{}", s.log());
+    let calls = s.git_calls();
+    let trees = s.root().join("trees");
+    let t1 = trees.join("t1");
+    let (trees, t1) = (trees.to_str().unwrap(), t1.to_str().unwrap());
+    // The version at the start, the two questions in the tree, the steps
+    // of the copy and the counts of its changed files.
+    for word in [
+        "version",
+        "rev-parse",
+        "read-tree",
+        "update-index",
+        "clean",
+        "status",
+    ] {
+        let named = |(_, args, _): &(String, String, String)| args.split(' ').any(|a| a == word);
+        assert!(calls.iter().any(named), "no git {word}: {calls:?}");
+    }
+    assert!(calls.iter().any(|(dir, _, _)| dir == t1), "{calls:?}");
+    for (dir, args, env) in &calls {
+        let call = format!("git {args} in {dir}");
+        // What the settings of a repository could name as a program is
+        // switched off on the command line.
+        let off = "-c core.fsmonitor=false -c core.hooksPath=/dev/null ";
+        assert!(args.starts_with(off), "{call}");
+        // The settings of the user and of the system are not read, no
+        // question is asked and no object is fetched.
+        let env = format!(" {env} ");
+        for set in [
+            "GIT_CONFIG_GLOBAL=/dev/null",
+            "GIT_CONFIG_NOSYSTEM=1",
+            "GIT_ATTR_NOSYSTEM=1",
+            "GIT_TERMINAL_PROMPT=0",
+            "GIT_NO_LAZY_FETCH=1",
+        ] {
+            assert!(env.contains(&format!(" {set} ")), "{set}: {call}");
+        }
+        // No variable of the daemon but its `PATH`.
+        assert!(env.contains(" PATH="), "{call}");
+        for name in [TAKEN, NOT_TAKEN, "HOME", "SLOT_ORDERS_FILE"] {
+            assert!(!env.contains(&format!(" {name}=")), "{name}: {call}");
+        }
+        // In the tree git looks for no repository above it.
+        if dir == t1 {
+            let ceiling = format!(" GIT_CEILING_DIRECTORIES={trees} ");
+            assert!(env.contains(&ceiling), "{call}: {env}");
+        }
+    }
 }
