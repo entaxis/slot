@@ -2409,7 +2409,9 @@ text: every string in one is a name of `frame` or a value the order had.
 **The steps of a check**, in this order: the line and its fields, the version, the order, the
 form of each field; a known id (the first answer again, `running`, or `id-has-other-content`);
 `tree-unknown`; `check-unknown`; `commit-not-held`, which is saved; `pool-cannot-take`; then the
-row of the id is saved and the job is made. One order for a check is admitted at a time.
+row of the id is saved and the job is made. git is asked which commit the tree holds by one order
+of that tree at a time, and an order of another tree does not wait for it; the steps after it are
+done for one order at a time and wait for nothing.
 
 **The rows.** `<state-dir>/orders-1.jsonl`, one write and one `fdatasync` per line, never
 trimmed. A row is saved with the job number kept for its check before the job is made; a second
@@ -2418,8 +2420,9 @@ numbers above every number in the rows, in `last-job-id` and in the job log. A r
 answer is `running` while a process holds the lock file of its id and `interrupted` otherwise.
 
 **The lock file.** `<state-dir>/orders-1/locks/<id>.lock`, locked by the daemon (`flock`) and
-given to the check's command as its standard input, so the lock lives as long as the daemon or
-any process of the command. After a kill of the daemon the command runs on and keeps the lock:
+given as its standard input to each git command that works on the copy and to the check's
+command, so the lock lives as long as the daemon or any of those processes. A lock that cannot be
+handed on fails the start. After a kill of the daemon the command runs on and keeps the lock:
 the daemon that starts answers `running` and starts no second command for that id, and no other
 check in that tree. When the lock is free the order is `interrupted`; the same order runs the
 check again under the job number of its row. After a handover (§ 15.2) the next process sees the
@@ -2437,6 +2440,14 @@ counts the changed files before and after the command. So no step starts a progr
 tree's settings or files name. Before the files are written, `read-tree HEAD` and `update-index
 --refresh` compare the copy with the commit: a file that already is the commit's is not written
 again and keeps its modification time, and with it a build's incremental output.
+
+**git.** One function makes every git command of the service (`tree::git`) and one starts it
+(`tree::run`): a cleared environment with the daemon's `PATH`, a process group of its own and a
+time to end in, 30 s for a question about a tree and 10 min for a command on the copy. After that
+the group is stopped and the order is `service-failed`, as it is when git does not start; a tree
+in which git names no commit is `tree-unknown`. The daemon's `PATH` has absolute entries alone, or
+the service stays off: git and a check's command are found by it in the directory of a tree and of
+a copy.
 
 **The job.** A request of the daemon's own with the check's `argv`, the copy as its directory,
 the variables the check's `env` names and no other of the daemon's, and a reason that keeps it on

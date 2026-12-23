@@ -25,7 +25,7 @@
 //! that makes or reads the copy holds the lock file of its order as its
 //! standard input, as the command of the check does.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
@@ -111,6 +111,22 @@ pub fn find(settings: &Settings, tree: &str) -> Option<Found> {
     });
     let first = found.next()?;
     found.next().is_none().then_some(first)
+}
+
+/// Whether every program the service starts by name is found the same way
+/// in every directory: each entry of `path`, the daemon's `PATH`, is an
+/// absolute path.
+pub fn path_usable(path: Option<&OsStr>) -> Result<(), String> {
+    let Some(path) = path.filter(|p| !p.is_empty()) else {
+        return Err("PATH is not set, so git is not found".into());
+    };
+    match std::env::split_paths(path).find(|entry| !entry.is_absolute()) {
+        Some(entry) => Err(format!(
+            "PATH has the entry `{}`, which is no absolute path",
+            entry.display()
+        )),
+        None => Ok(()),
+    }
 }
 
 /// A git command in `dir` with an environment of its own: the daemon's
@@ -517,6 +533,17 @@ mod tests {
         // A program that ran and said no.
         let no = run(&mut Command::new("false"), "a test", limit);
         assert!(matches!(no, Err(NoAnswer::Refused(_))), "{no:?}");
+    }
+
+    #[test]
+    fn a_path_is_usable_when_each_of_its_entries_is_absolute() {
+        let usable = |path: &str| path_usable(Some(OsStr::new(path)));
+        assert_eq!(usable("/usr/bin:/bin"), Ok(()));
+        for path in ["bin:/usr/bin", "/usr/bin:.", "/usr/bin::/bin", ":/bin"] {
+            assert!(usable(path).is_err(), "{path}");
+        }
+        assert!(usable("").is_err());
+        assert!(path_usable(None).is_err());
     }
 
     #[test]

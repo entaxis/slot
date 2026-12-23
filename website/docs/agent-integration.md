@@ -194,8 +194,10 @@ priority = "low"
   over from the daemon's environment (`env`). It gets no other variable of the daemon; slot adds
   what it [sets in every job](reference/environment.md#set-in-every-job). `timeout`, `priority`
   and `needs` are those of a job (`slot --timeout`, `--priority`, `--needs`).
-- A settings file that does not load leaves the service off. The daemon says why on its standard
-  error (`slot: orders: …; no order is taken`) and runs builds as before.
+- A settings file that does not load leaves the service off, and so does a `PATH` of the daemon
+  with an entry that is no absolute path: git and the command of a check are found by it. The
+  daemon says why on its standard error (`slot: orders: …; no order is taken`) and runs builds as
+  before.
 
 An order is one JSON object on one line of at most 4096 octets, and so is its answer. The
 answer's fields come in one order and without a space.
@@ -217,7 +219,9 @@ answer's fields come in one order and without a space.
   the commit ignores (a build's output) stays, every other change is undone. The copy has no
   `.git`. The changed files are counted there. One check runs in a tree at a time.
 - Finding the tree, reading its commit and making the copy start no program that the tree's own
-  git settings or files name: no hook, no filter, no file-system monitor.
+  git settings or files name: no hook, no filter, no file-system monitor. git has 30 s for a
+  question about a tree and 10 min for a step of the copy; after that it is stopped and the order
+  is refused with `service-failed`.
 - The id is the key of an order and is saved before the daemon acts. The same order again reads
   the first answer, octet for octet, or `running` with the job while the check runs. The same id
   with another tree, commit or name is refused. An id is never free again.
@@ -245,7 +249,7 @@ saved as the first answer of its id; after every other one the same order may be
 | `check-unknown` | the tree's repository has no check of that name |
 | `commit-not-held` | the tree holds another commit |
 | `pool-cannot-take` | the daemon is stopping, the check needs a device this host has not, or `open_orders` orders are open; a full pool queues the job instead |
-| `service-failed` | the daemon could not carry the order out |
+| `service-failed` | the daemon could not carry the order out: git did not start or did not end in its time, the copy could not be made, a row could not be saved |
 
 While it stops, the daemon keeps answering: an order for a check is refused with
 `pool-cannot-take`, and nothing runs outside the pool.

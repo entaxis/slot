@@ -127,8 +127,9 @@ struct Work {
 
 impl Orders {
     /// The service the settings file of `cfg` names; `None` without one.
-    /// A file that does not load leaves the service off: the daemon says
-    /// why and goes on.
+    /// A file that does not load leaves the service off, and so does a
+    /// `PATH` of the daemon with an entry that is no absolute path: the
+    /// daemon says why and goes on.
     pub(super) fn load(cfg: &Config) -> Option<Arc<Self>> {
         let path = cfg.orders_file.as_ref()?;
         if !path.exists() {
@@ -136,6 +137,12 @@ impl Orders {
                 let path = path.display();
                 eprintln!("slot: orders: {path}: no such file; no order is taken");
             }
+            return None;
+        }
+        // git and the command of a check are found by the daemon's `PATH`,
+        // in the directory of a tree and of a copy.
+        if let Err(why) = tree::path_usable(std::env::var_os("PATH").as_deref()) {
+            eprintln!("slot: orders: {why}; no order is taken");
             return None;
         }
         match Self::open(path, &cfg.state_dir) {
