@@ -658,14 +658,14 @@ impl Orders {
         let kept = Some((w.job, now_ms(), Vec::new()));
         let job = server.run_job(req, tx, gone_rx, Some(stop), None, kept);
         tokio::pin!(job);
-        // What the job prints is the pool's to keep; the last frame names
-        // the exit code of a job that was answered before it was queued.
-        let (mut told, mut open) = (None, true);
+        // What the job prints is the pool's to keep. What the daemon says
+        // about a request it does not queue is kept for the log.
+        let (mut said, mut open) = (String::new(), true);
         let done = loop {
             tokio::select! {
                 done = &mut job => break done,
                 frame = rx.recv(), if open => match frame {
-                    Some(Frame::Exit { code }) => told = Some(code),
+                    Some(Frame::Info { msg }) => said = msg,
                     Some(_) => {}
                     None => open = false,
                 },
@@ -675,15 +675,19 @@ impl Orders {
             return Err(String::new());
         }
         while let Ok(frame) = rx.try_recv() {
-            if let Frame::Exit { code } = frame {
-                told = Some(code);
+            if let Frame::Info { msg } = frame {
+                said = msg;
             }
         }
         let ended = {
             let g = self.store.lock().expect("orders lock");
             g.live.get(&w.id).and_then(|live| live.exit)
         };
-        let exit = ended.or(told).unwrap_or(127);
+        // A request the daemon answered without a job of the pool, as for a
+        // program that is not there, has no result.
+        let Some(exit) = ended else {
+            return Err(format!("the pool made no job: {said}"));
+        };
         let home = w.home.clone();
         let counted = tokio::task::spawn_blocking(move || tree::changed(&home, &lock, limits));
         let changed_at_end = counted.await.map_err(|e| e.to_string())??;

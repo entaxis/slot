@@ -2457,8 +2457,10 @@ none is asked of git there.
 
 **The job.** A request of the daemon's own with the check's `argv`, the copy as its directory,
 the variables the check's `env` names and no other of the daemon's, and a reason that keeps it on
-this host. The daemon's user may cancel it. The listener stays up while the daemon drains and
-refuses checks by name.
+this host. The daemon's user may cancel it. A request the daemon answers without a job of the
+pool, as for a program that is not found, has no result: the order is `service-failed`, its row
+stays without an answer, and the reason is in the daemon's log. The listener stays up while the
+daemon drains and refuses checks by name.
 
 **Not built.** An order that cancels a check; a bound on the number of rows; more than one
 listener.

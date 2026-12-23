@@ -214,7 +214,8 @@ answer's fields come in one order and without a space.
 - The check runs as a job of the pool: it queues, shows in `slot status` and the web view, and
   ends in the job log like any other. Its one answer is the result, sent when the check ended:
   the job, the commit, the changed files before and after the command, and the exit code (124
-  over the run-time limit, 130 cancelled, 127 program not found).
+  over the run-time limit, 130 cancelled). A check whose program is not found is no job: the
+  order is refused with `service-failed`, and the daemon's standard error says why.
 - The check does not run in the tree. It runs in a copy of the commit under the daemon's state
   directory, one per tree, kept between checks and brought back to the commit before each: what
   the commit ignores (a build's output) stays, every other change is undone. The copy has no
