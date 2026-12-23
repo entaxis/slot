@@ -92,6 +92,16 @@ mod tls {
         pub wildcard_certificate: PathBuf,
         /// Its key.
         pub wildcard_key: PathBuf,
+        /// A certificate of the same authority with the caller's name and,
+        /// beside it, that wildcard.
+        pub beside_certificate: PathBuf,
+        /// Its key.
+        pub beside_key: PathBuf,
+        /// A certificate of the same authority with the caller's name in
+        /// capital letters.
+        pub capital_certificate: PathBuf,
+        /// Its key.
+        pub capital_key: PathBuf,
         /// A certificate with the caller's name that another authority
         /// signed.
         pub foreign_certificate: PathBuf,
@@ -112,6 +122,10 @@ mod tls {
                 other_key: dir.join("other.key"),
                 wildcard_certificate: dir.join("wildcard.pem"),
                 wildcard_key: dir.join("wildcard.key"),
+                beside_certificate: dir.join("beside.pem"),
+                beside_key: dir.join("beside.key"),
+                capital_certificate: dir.join("capital.pem"),
+                capital_key: dir.join("capital.key"),
                 foreign_certificate: dir.join("foreign.pem"),
                 foreign_key: dir.join("foreign.key"),
             }
@@ -133,17 +147,17 @@ mod tls {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
     }
 
-    /// Makes a certificate that `issuer` signs for `purpose`, with the name
-    /// `name`, and writes it and its key to the two files.
+    /// Makes a certificate that `issuer` signs for `purpose`, with the names
+    /// `names`, and writes it and its key to the two files.
     fn certificate(
         issuer: &Issuer<'_, KeyPair>,
-        name: SanType,
+        names: Vec<SanType>,
         purpose: ExtendedKeyUsagePurpose,
         files: (&Path, &Path),
     ) -> io::Result<()> {
         let key = KeyPair::generate().map_err(failed)?;
         let mut params = CertificateParams::new(Vec::<String>::new()).map_err(failed)?;
-        params.subject_alt_names = vec![name];
+        params.subject_alt_names = names;
         params.extended_key_usages = vec![purpose];
         let certificate = params.signed_by(&key, issuer).map_err(failed)?;
         std::fs::write(files.0, certificate.pem())?;
@@ -173,29 +187,48 @@ mod tls {
         let dns = |name: &str| name.to_string().try_into().map(SanType::DnsName);
         certificate(
             &issuer,
-            SanType::IpAddress(Ipv4Addr::LOCALHOST.into()),
+            vec![SanType::IpAddress(Ipv4Addr::LOCALHOST.into())],
             ExtendedKeyUsagePurpose::ServerAuth,
             (&files.certificate, &files.key),
         )?;
         certificate(
             &issuer,
-            dns(caller).map_err(failed)?,
+            vec![dns(caller).map_err(failed)?],
             ExtendedKeyUsagePurpose::ClientAuth,
             (&files.caller_certificate, &files.caller_key),
         )?;
         certificate(
             &issuer,
-            dns(OTHER).map_err(failed)?,
+            vec![dns(OTHER).map_err(failed)?],
             ExtendedKeyUsagePurpose::ClientAuth,
             (&files.other_certificate, &files.other_key),
         )?;
         // A wildcard in the place of the first label of the caller's name.
         let rest = caller.split_once('.').map_or(caller, |(_, rest)| rest);
+        let wildcard = format!("*.{rest}");
         certificate(
             &issuer,
-            dns(&format!("*.{rest}")).map_err(failed)?,
+            vec![dns(&wildcard).map_err(failed)?],
             ExtendedKeyUsagePurpose::ClientAuth,
             (&files.wildcard_certificate, &files.wildcard_key),
+        )?;
+        // The caller's name, and that wildcard beside it.
+        let both = vec![
+            dns(caller).map_err(failed)?,
+            dns(&wildcard).map_err(failed)?,
+        ];
+        certificate(
+            &issuer,
+            both,
+            ExtendedKeyUsagePurpose::ClientAuth,
+            (&files.beside_certificate, &files.beside_key),
+        )?;
+        // The caller's name in capital letters.
+        certificate(
+            &issuer,
+            vec![dns(&caller.to_ascii_uppercase()).map_err(failed)?],
+            ExtendedKeyUsagePurpose::ClientAuth,
+            (&files.capital_certificate, &files.capital_key),
         )?;
         // An authority the settings do not name signs the caller's name.
         let key = KeyPair::generate().map_err(failed)?;
@@ -211,7 +244,7 @@ mod tls {
         let issuer = Issuer::new(foreign, key);
         certificate(
             &issuer,
-            dns(caller).map_err(failed)?,
+            vec![dns(caller).map_err(failed)?],
             ExtendedKeyUsagePurpose::ClientAuth,
             (&files.foreign_certificate, &files.foreign_key),
         )
@@ -1394,6 +1427,45 @@ fn a_certificate_of_another_authority_or_with_a_wildcard_reads_no_line() {
         assert_eq!(parsed(&s.ask(&look("o-1"))), unknown, "{what}");
     }
     s.assert_nothing_ran();
+}
+
+/// What a caller with the certificate and the key of the two files `own`
+/// reads first after it sent the line `order`: nothing when the handshake
+/// failed or the service closed its connection unread.
+fn read_as(s: &Service, own: (&Path, &Path), order: &str) -> String {
+    let read = tls::connect_as(s.addr, &s.tls, Some(own)).and_then(|mut stream| {
+        stream.write_all(order.as_bytes())?;
+        stream.flush()?;
+        let mut buf = [0u8; 512];
+        let n = stream.read(&mut buf)?;
+        Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
+    });
+    read.unwrap_or_default()
+}
+
+#[test]
+fn a_certificate_with_a_wildcard_beside_the_right_name_reads_no_line() {
+    let s = Service::start(&[("noted", NOTED)]);
+    // The name the settings ask for, and beside it a wildcard that stands
+    // for that name.
+    let beside = (&*s.tls.beside_certificate, &*s.tls.beside_key);
+    let read = read_as(&s, beside, &check("o-1", "t1", &s.commit, "noted"));
+    assert!(read.is_empty(), "{read:?}");
+    // The order was not read: its id is unknown.
+    let unknown = refused("look", "o-1", "id-unknown");
+    assert_eq!(parsed(&s.ask(&look("o-1"))), unknown, "{}", s.log());
+    s.assert_nothing_ran();
+}
+
+#[test]
+fn a_certificate_with_the_name_in_capital_letters_is_served() {
+    // The settings name the caller in small letters.
+    let s = Service::start(&[("noted", NOTED)]);
+    let capital = (&*s.tls.capital_certificate, &*s.tls.capital_key);
+    let read = read_as(&s, capital, &check("o-1", "t1", &s.commit, "noted"));
+    let want = ended("check", "o-1", 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&read), want, "{}", s.log());
+    assert_eq!(s.lines("runs"), 1);
 }
 
 #[test]
