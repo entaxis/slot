@@ -1388,6 +1388,10 @@ fn an_order_beyond_the_open_orders_of_the_settings_is_refused_by_name() {
     assert_eq!(s.lines("runs"), 1);
 }
 
+/// The error number of Linux for a process that has no free file
+/// descriptor (`EMFILE`).
+const EMFILE: i32 = 24;
+
 #[test]
 fn a_connection_beyond_the_open_files_waits_at_the_socket() {
     // A daemon that may have 96 open files, and more connections to its
@@ -1402,9 +1406,9 @@ fn a_connection_beyond_the_open_files_waits_at_the_socket() {
         .collect();
     // Each of them is taken or waits; none finds the socket gone.
     assert_eq!(flood.len(), 160, "connections:\n{}", s.log());
-    s.until("the daemon to meet its limit", || {
-        s.log().contains("Too many open files")
-    });
+    // The daemon says so with the text of the system for that error.
+    let why = std::io::Error::from_raw_os_error(EMFILE).to_string();
+    s.until("the daemon to meet its limit", || s.log().contains(&why));
     drop(flood);
     // The daemon is there and takes a job.
     let mut job = s.job(r#"echo run >> "$d/job""#);
@@ -2052,7 +2056,9 @@ fn a_settings_file_that_cannot_be_looked_at_is_said_with_its_reason() {
         std::fs::remove_file(&file).unwrap();
         std::os::unix::fs::symlink("orders.toml", &file).unwrap();
     });
-    s.assert_no_order_is_taken("symbolic links");
+    // The reason is the text of the system for a look at that file.
+    let why = std::fs::metadata(s.root().join("orders.toml")).unwrap_err();
+    s.assert_no_order_is_taken(&why.to_string());
 }
 
 /// What a new caller reads first after it sent the line `order`: nothing
