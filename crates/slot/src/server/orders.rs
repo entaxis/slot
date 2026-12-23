@@ -50,28 +50,33 @@ const TREE_POLL: Duration = Duration::from_secs(1);
 /// the command of its check started.
 const AT_START: &str = "changed-at-start";
 
-/// A test seam: the limit `default`, or the one the variable `name` of
-/// the daemon's environment names ([`limit_of`]).
+/// A test seam: the limit `default`, shortened by the variable `name` of
+/// the daemon's environment ([`limit_of`]).
 fn test_ms(name: &str, default: Duration) -> Duration {
     let text = std::env::var(name).ok();
     limit_of(text.as_deref(), default)
 }
 
-/// The limit `default`, or the milliseconds that `text` names, the text of
-/// such a variable.
+/// The limit `default`, or the milliseconds that `text` names when they
+/// are fewer; `text` is the text of such a variable. A value of these
+/// variables shortens a limit and never lengthens it. 0 and a text that is
+/// no number leave the limit as it is.
 fn limit_of(text: Option<&str>, default: Duration) -> Duration {
     let ms = text.and_then(|text| text.parse::<u64>().ok());
-    ms.map_or(default, Duration::from_millis)
+    let named = ms.filter(|ms| *ms > 0).map(Duration::from_millis);
+    named.map_or(default, |named| named.min(default))
 }
 
 /// The time each git command has. A test seam: `SLOT_TEST_ORDERS_GIT_MS`
-/// in the daemon's environment is that time ([`limits_of`]).
+/// in the daemon's environment shortens each of the two times
+/// ([`limits_of`]).
 fn limits() -> tree::Limits {
     let text = std::env::var("SLOT_TEST_ORDERS_GIT_MS").ok();
     limits_of(text.as_deref())
 }
 
-/// The time each git command has when `text` is the text of that variable.
+/// The time each git command has when `text` is the text of that variable:
+/// each of the two is the smaller of its own time and that one.
 fn limits_of(text: Option<&str>) -> tree::Limits {
     let default = tree::Limits::default();
     tree::Limits {
