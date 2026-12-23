@@ -2421,3 +2421,55 @@ fn a_daemon_that_started_after_a_check_runs_no_git_for_the_usage_by_project() {
     let calls = s.git_calls();
     assert_eq!(calls.len(), before, "{:?}", &calls[before..]);
 }
+
+/// The command of a check that notes its run in the file `runs`, runs until
+/// the file `go` is there, and leaves a process behind that keeps the lock
+/// of the order, as its descriptor 3, until the file `gone` is there. The
+/// command notes that process in the file `left-pid`. The `sleep 0.01`
+/// paces the loops; no assertion waits on it.
+const LEFT_BEHIND: &str = r#"echo run >> "$d/runs"
+until [ -e "$d/go" ] || [ ! -d "$d" ]; do sleep 0.01; done
+exec 3<&0
+(until [ -e "$d/gone" ] || [ ! -d "$d" ]; do sleep 0.01; done) >/dev/null 2>&1 &
+echo $! > "$d/left-pid""#;
+
+#[test]
+fn an_order_whose_tree_is_kept_by_a_process_that_a_check_left_is_refused_in_its_time() {
+    // git has 10 s for a command on the copy, and an order has as long for
+    // a lock that no check holds.
+    let short = Options::default().env("SLOT_TEST_ORDERS_GIT_MS", "10000");
+    let checks = [("left", LEFT_BEHIND), ("noted", NOTED)];
+    let mut s = Service::start_with(&checks, short, |_, _| {});
+    s.ready();
+    let mut caller = s.caller();
+    caller.send(&check("o-1", "t1", &s.commit, "left"));
+    s.until("the check to start", || s.lines("runs") == 1);
+    // The daemon is killed. The command ends after it and leaves a process
+    // that holds the lock of its order.
+    s.kill_and_start_again();
+    s.release();
+    s.until("the process the command left", || s.lines("left-pid") == 1);
+    let left = std::fs::read_to_string(s.root().join("left-pid")).unwrap();
+    let left = left.trim().to_string();
+    assert_eq!(state_of(&s.ask(&look("o-1"))), "running", "{}", s.log());
+    // An order for that tree waits for the lock, and not for good.
+    let ask = check("o-2", "t1", &s.commit, "noted");
+    let want = refused("check", "o-2", "service-failed");
+    assert_eq!(parsed(&s.ask(&ask)), want, "{}", s.log());
+    // The daemon's log names the order whose lock is held, and the process
+    // that holds it.
+    let said = said_of(&s, "o-2");
+    assert!(said.contains("the lock of the order o-1"), "{said}");
+    assert!(said.contains(&format!("process {left} ")), "{said}");
+    // Nothing but the row of the order is saved, and its check did not run.
+    let looked = s.ask(&look("o-2"));
+    assert_eq!(state_of(&looked), "interrupted", "{}", s.log());
+    assert_eq!(s.lines("runs"), 1);
+    // With the lock given back, the same order runs its check as the same
+    // job.
+    std::fs::write(s.root().join("gone"), "").unwrap();
+    s.await_state("o-1", "interrupted");
+    let want = ended("check", "o-2", job_of(&looked), &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&s.ask(&ask)), want, "{}", s.log());
+    assert_eq!(s.lines("runs"), 2);
+}
