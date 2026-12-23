@@ -50,20 +50,34 @@ const TREE_POLL: Duration = Duration::from_secs(1);
 /// the command of its check started.
 const AT_START: &str = "changed-at-start";
 
-/// A test seam: the milliseconds the variable `name` of the daemon's
-/// environment names.
-fn test_ms(name: &str) -> Option<Duration> {
-    let ms = std::env::var(name).ok()?.parse::<u64>().ok()?;
-    Some(Duration::from_millis(ms))
+/// A test seam: the limit `default`, or the one the variable `name` of
+/// the daemon's environment names ([`limit_of`]).
+fn test_ms(name: &str, default: Duration) -> Duration {
+    let text = std::env::var(name).ok();
+    limit_of(text.as_deref(), default)
+}
+
+/// The limit `default`, or the milliseconds that `text` names, the text of
+/// such a variable.
+fn limit_of(text: Option<&str>, default: Duration) -> Duration {
+    let ms = text.and_then(|text| text.parse::<u64>().ok());
+    ms.map_or(default, Duration::from_millis)
 }
 
 /// The time each git command has. A test seam: `SLOT_TEST_ORDERS_GIT_MS`
-/// in the daemon's environment is that time.
+/// in the daemon's environment is that time ([`limits_of`]).
 fn limits() -> tree::Limits {
-    test_ms("SLOT_TEST_ORDERS_GIT_MS").map_or_else(tree::Limits::default, |ms| tree::Limits {
-        ask: ms,
-        copy: ms,
-    })
+    let text = std::env::var("SLOT_TEST_ORDERS_GIT_MS").ok();
+    limits_of(text.as_deref())
+}
+
+/// The time each git command has when `text` is the text of that variable.
+fn limits_of(text: Option<&str>) -> tree::Limits {
+    let default = tree::Limits::default();
+    tree::Limits {
+        ask: limit_of(text, default.ask),
+        copy: limit_of(text, default.copy),
+    }
 }
 
 /// The order service of a daemon.
@@ -224,8 +238,8 @@ impl Orders {
             asks: Mutex::new(HashMap::new()),
             limits: limits(),
             // Test seams, as above: the two times of a connection.
-            handshake: test_ms("SLOT_TEST_ORDERS_HANDSHAKE_MS").unwrap_or(HANDSHAKE),
-            silence: test_ms("SLOT_TEST_ORDERS_SILENCE_MS").unwrap_or(SILENCE),
+            handshake: test_ms("SLOT_TEST_ORDERS_HANDSHAKE_MS", HANDSHAKE),
+            silence: test_ms("SLOT_TEST_ORDERS_SILENCE_MS", SILENCE),
             connections: Arc::new(Semaphore::new(CONNECTIONS)),
         })
     }
@@ -885,5 +899,44 @@ pub(super) async fn serve(server: Arc<Server>, orders: Arc<Orders>) {
             let _permit = permit;
             orders.connection(&server, tcp).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_test_variable_shortens_a_limit_and_never_lengthens_it() {
+        let git = tree::Limits::default();
+        for default in [HANDSHAKE, SILENCE, git.ask, git.copy] {
+            // Fewer milliseconds than the limit count.
+            let fewer = Duration::from_millis(250);
+            assert_eq!(limit_of(Some("250"), default), fewer);
+            // More do not: the limit stays as it is.
+            for more in ["3600000", "18446744073709551615"] {
+                assert_eq!(limit_of(Some(more), default), default, "{more}");
+            }
+            // Neither do 0, a text that is no number, and no variable.
+            for none in [Some("0"), Some(""), Some("-1"), Some("1s"), None] {
+                assert_eq!(limit_of(none, default), default, "{none:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_variable_of_git_shortens_each_of_its_limits_by_itself() {
+        let default = tree::Limits::default();
+        // Fewer milliseconds than both limits: both are that time.
+        let both = limits_of(Some("250"));
+        assert_eq!(both.ask, Duration::from_millis(250));
+        assert_eq!(both.copy, Duration::from_millis(250));
+        // Between the two: the shorter limit stays, the longer is that time.
+        let one = limits_of(Some("45500"));
+        assert_eq!(one.ask, default.ask);
+        assert_eq!(one.copy, Duration::from_millis(45_500));
+        // More than both, and no variable: the limits stay as they are.
+        assert_eq!(limits_of(Some("3600000")), default);
+        assert_eq!(limits_of(None), default);
     }
 }
