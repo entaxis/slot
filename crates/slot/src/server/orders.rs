@@ -53,6 +53,42 @@ const TREE_POLL: Duration = Duration::from_secs(1);
 /// the command of its check started.
 const AT_START: &str = "changed-at-start";
 
+/// The variable of the tests that shortens each of the two times of git
+/// ([`limits_of`]).
+const GIT_MS: &str = "SLOT_TEST_ORDERS_GIT_MS";
+
+/// The variable of the tests that shortens the time of a handshake.
+const HANDSHAKE_MS: &str = "SLOT_TEST_ORDERS_HANDSHAKE_MS";
+
+/// The variable of the tests that shortens the time the service waits for
+/// a line, and a caller has to take an answer.
+const SILENCE_MS: &str = "SLOT_TEST_ORDERS_SILENCE_MS";
+
+/// One line for each of the three variables of the tests that `var` has,
+/// with its name and the limit that results; `var` is the daemon's
+/// environment. The variables are read in every build, because the tests
+/// run the built daemon: a daemon that has one says so at its start.
+fn test_variables(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let ms = |limit: Duration| limit.as_millis();
+    let mut lines = Vec::new();
+    if let Some(text) = var(GIT_MS) {
+        let git = limits_of(Some(&text));
+        let (ask, copy) = (ms(git.ask), ms(git.copy));
+        let on = format!("{ask} ms for a question about a tree and {copy} ms on the copy");
+        lines.push(format!("{GIT_MS} is set: git has {on}"));
+    }
+    if let Some(text) = var(HANDSHAKE_MS) {
+        let limit = ms(limit_of(Some(&text), HANDSHAKE));
+        lines.push(format!("{HANDSHAKE_MS} is set: a handshake has {limit} ms"));
+    }
+    if let Some(text) = var(SILENCE_MS) {
+        let limit = ms(limit_of(Some(&text), SILENCE));
+        let both = "a line of an order and the taking of an answer have";
+        lines.push(format!("{SILENCE_MS} is set: {both} {limit} ms each"));
+    }
+    lines
+}
+
 /// A test seam: the limit `default`, shortened by the variable `name` of
 /// the daemon's environment ([`limit_of`]).
 fn test_ms(name: &str, default: Duration) -> Duration {
@@ -70,11 +106,10 @@ fn limit_of(text: Option<&str>, default: Duration) -> Duration {
     named.map_or(default, |named| named.min(default))
 }
 
-/// The time each git command has. A test seam: `SLOT_TEST_ORDERS_GIT_MS`
-/// in the daemon's environment shortens each of the two times
-/// ([`limits_of`]).
+/// The time each git command has. A test seam: [`GIT_MS`] in the daemon's
+/// environment shortens each of the two times ([`limits_of`]).
 fn limits() -> tree::Limits {
-    let text = std::env::var("SLOT_TEST_ORDERS_GIT_MS").ok();
+    let text = std::env::var(GIT_MS).ok();
     limits_of(text.as_deref())
 }
 
@@ -241,6 +276,11 @@ impl Orders {
         if let Err(why) = settings::owners_alone(&meta) {
             return off(&why);
         }
+        // A variable of the tests shortens a limit of this daemon: it says
+        // which, and the limit that results.
+        for line in test_variables(|name| std::env::var(name).ok()) {
+            eprintln!("slot: orders: {line}");
+        }
         // git and the command of a check are found by the daemon's `PATH`,
         // in the directory of a tree and of a copy, and git is one that
         // knows every switch the service sets.
@@ -303,8 +343,8 @@ impl Orders {
             questions: Arc::new(Semaphore::new(QUESTIONS)),
             limits: limits(),
             // Test seams, as above: the two times of a connection.
-            handshake: test_ms("SLOT_TEST_ORDERS_HANDSHAKE_MS", HANDSHAKE),
-            silence: test_ms("SLOT_TEST_ORDERS_SILENCE_MS", SILENCE),
+            handshake: test_ms(HANDSHAKE_MS, HANDSHAKE),
+            silence: test_ms(SILENCE_MS, SILENCE),
             connections: Arc::new(Semaphore::new(CONNECTIONS)),
         })
     }
@@ -1238,6 +1278,31 @@ mod tests {
                 assert_eq!(limit_of(none, default), default, "{none:?}");
             }
         }
+    }
+
+    #[test]
+    fn each_test_variable_that_is_set_has_a_line_with_its_name_and_its_limit() {
+        // None is set: no line.
+        assert!(test_variables(|_| None).is_empty());
+        // The one of the silence alone, with a value that shortens
+        // nothing: its line alone, with the limit as it is.
+        let silence = |name: &str| (name == SILENCE_MS).then(|| "0".to_string());
+        let both = "a line of an order and the taking of an answer have";
+        let want = [format!("{SILENCE_MS} is set: {both} 600000 ms each")];
+        assert_eq!(test_variables(silence), want);
+        // The one of git, with a time between its two.
+        let git = |name: &str| (name == GIT_MS).then(|| "45500".to_string());
+        let on = "30000 ms for a question about a tree and 45500 ms on the copy";
+        let want = [format!("{GIT_MS} is set: git has {on}")];
+        assert_eq!(test_variables(git), want);
+        // The one of the handshake.
+        let handshake = |name: &str| (name == HANDSHAKE_MS).then(|| "250".to_string());
+        let want = [format!("{HANDSHAKE_MS} is set: a handshake has 250 ms")];
+        assert_eq!(test_variables(handshake), want);
+        // The three: a line each, in this order.
+        let all = test_variables(|_| Some("250".to_string()));
+        let names: Vec<&str> = all.iter().filter_map(|l| l.split(' ').next()).collect();
+        assert_eq!(names, [GIT_MS, HANDSHAKE_MS, SILENCE_MS]);
     }
 
     #[test]
