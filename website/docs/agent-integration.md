@@ -187,11 +187,12 @@ priority = "low"
   connections at a time, gives a handshake 10 s, waits 10 min for the line of an order and gives
   a caller 10 min to take an answer; after that it closes the connection.
 - With port 0 in `listen` the system gives the service a free port, and that line is the only
-  place that names it. It ends in `127.0.0.1:<port>`, and in `[::1]:<port>` for
-  `listen = "[::1]:0"`. The system picks the port anew at each start and each reload of the
-  daemon; the port of before is not kept. So a caller reads the address again after each of
-  them and checks the service's certificate at every connection: at an address it kept from
-  before another program may answer, and that check alone tells the caller so.
+  place that names it. It ends in the address of `listen` with the port the system gave:
+  `127.0.0.1:<port>` for `listen = "127.0.0.1:0"`, `[::1]:<port>` for `listen = "[::1]:0"`. The
+  system picks the port anew at each start and each reload of the daemon; the port of before is
+  not kept. So a caller reads the address again after each of them and checks the service's
+  certificate at every connection: at an address it kept from before another program may
+  answer, and that check alone tells the caller so.
 - The key file is refused unread when others than its owner and its group may read or write it,
   and when it is no regular file. The settings file and the file of `client_ca` are refused when
   others may write them, and when they are no regular files.

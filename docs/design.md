@@ -198,7 +198,10 @@ sync (`sync::sync`) under its own workspace id: the same filters, the same per-i
 list, the same keep rules while another job of that root runs (a job registers every root it
 runs in: its file `$XDG_RUNTIME_DIR/slot-tree-jobs/<pid>` holds a line for each, from the job's
 start frame to the end of what comes back, `sync::TreeJob`; a look finds the job by any of the
-lines), its git directories and lock-file git dependencies, and the return sync. Before, a
+lines; the file is replaced by a rename of `slot-tree-jobs.<pid>.new`, written beside the
+registry directory in the runtime directory, and such a file can stay behind when its process
+is ended between the write and the rename: nothing reads it), its git directories and
+lock-file git dependencies, and the return sync. Before, a
 declared tree went through the extra-path sync with a full `--delete` and a lock of its own id,
 so a job whose working directory was that tree and a job that declared it raced, and the first
 lost what it wrote on the node; agents then copied one repository into another to get it synced,
