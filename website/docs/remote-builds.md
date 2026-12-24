@@ -1916,13 +1916,17 @@ replace or install a program another build needs, or change another build's tree
 - Writable: the job's workspace (or, for a local job, the git checkout it runs in), its target
   directory, a private `/tmp` (`TMPDIR=/tmp`), cargo's `registry/` and `git/` with their lock
   files, the Go build and module caches, and each path given with `--sandbox-write <path>`.
+  Two jobs that run at the same time in one checkout both write it: they are not protected
+  from each other.
 - Hidden: the other workspaces, the other jobs' target directories, the user's runtime directory
   with the user bus, and the daemon's socket.
 - The job has its own pid namespace: it sees and signals only its own processes. A process it
   leaves running ends with the job: a server the job started, also one in a session of its
-  own, has ended when the job is finished. The daemon holds the first process of the sandbox
-  from before the job's command starts. A job whose sandbox it cannot hold does not start: it
-  ends with exit code 127 and the line `slot: job <id>: the sandbox did not start: …`.
+  own, has ended when the job is finished. A compile cache server or another server that is
+  to outlive a job is started outside the jobs. The daemon holds the first process of the
+  sandbox from before the job's command starts. A job whose sandbox it cannot hold does not
+  start: it ends with exit code 127 and the line `slot: job <id>: the sandbox did not start:
+  …`.
 - The network is the host's: the compile cache server answers on TCP and cargo may fetch.
 - `SLOT_SANDBOX=bwrap` is set in the job's environment.
 
