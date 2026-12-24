@@ -702,6 +702,51 @@ mod tests {
         assert_eq!(checkout(&bare, &[]), root.path());
     }
 
+    /// A job that names cargo's home, a Go cache or a path of
+    /// `--sandbox-write` in its checkout writes it by that path, like a
+    /// target directory there: with a symbolic link on the way from the
+    /// checkout the job does not start, and without one it does.
+    #[test]
+    fn a_link_on_the_way_to_a_cache_or_an_extra_path_in_the_checkout_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let (repo, elsewhere) = (root.join("repo"), root.join("elsewhere"));
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("plain")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, repo.join("kept")).unwrap();
+        let refusal = |name: &str, dir: &str, extra: &[&str]| {
+            let named = format!("{name}={}", repo.join(dir).display());
+            let e = env(&[named.as_str()]);
+            let job = Job {
+                cwd: &repo,
+                workspace: None,
+                target_dir: None,
+                env: &e,
+                ws_root: Path::new("/ws"),
+                cache_root: Path::new("/cache"),
+                socket: Path::new("/run/slot.sock"),
+                fifo: Path::new("/run/slot.fifo"),
+            };
+            sandbox(extra).refusal(&job)
+        };
+        let link = format!("`{}` is a symbolic link", repo.join("kept").display());
+        for name in ["CARGO_HOME", "GOCACHE", "GOMODCACHE"] {
+            let why = refusal(name, "kept/cache", &[]).unwrap_or_default();
+            assert!(why.starts_with("slot: refused: "), "{name}: {why}");
+            assert!(why.contains(&link), "{name}: {why}");
+            assert_eq!(refusal(name, "plain/cache", &[]), None, "{name}");
+        }
+        let through = repo.join("kept/extra");
+        let why = refusal("UNUSED", "plain", &[through.to_str().unwrap()]);
+        assert!(why.unwrap_or_default().contains(&link));
+        let plain = repo.join("plain/extra");
+        let why = refusal("UNUSED", "plain", &[plain.to_str().unwrap()]);
+        assert_eq!(why, None);
+        // Nothing is made where the link leads.
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
     #[test]
     fn a_job_run_from_the_home_directory_does_not_get_it_writable() {
         let e = env(&["HOME=/h"]);
