@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.67.1 — 2026-12-24
+
+- 0.67.0 has no release page: its static (musl) archives did not build, so no archive of it was
+  published. 0.67.1 replaces it and carries everything the changelog lists under 0.67.0.
 - The release workflow builds the two static archives (`x86_64-unknown-linux-musl`,
   `aarch64-unknown-linux-musl`) again. slot depends on `ring` since the order service, and the C
   and assembly part of `ring` needs a C compiler for the target: the workflow installs the
