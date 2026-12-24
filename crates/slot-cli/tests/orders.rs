@@ -15,6 +15,10 @@
 //! over from the daemon's environment.
 //!
 //! The certificates of a test are made new for it, in its own directory.
+//!
+//! The settings of a test name port 0 for the listener: the system gives
+//! the service a free port, and the test reads the address from the line
+//! its daemon says (`slot: orders: listening on <address>`).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -22,6 +26,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -33,6 +38,13 @@ const WAIT: Duration = Duration::from_secs(10);
 
 /// The DNS name the caller's certificate carries and the settings ask for.
 const CALLER: &str = "caller.orders.test";
+
+/// The address of the service in the settings of a test: with port 0 the
+/// system gives the listener a free port.
+const LISTEN: &str = "127.0.0.1:0";
+
+/// What the daemon says before the address its order listener has.
+const LISTENING: &str = "slot: orders: listening on ";
 
 /// The command of a check that notes its run in the file `runs`.
 const NOTED: &str = r#"echo run >> "$d/runs""#;
@@ -471,21 +483,21 @@ const TAKEN: &str = "SLOT_TEST_TAKEN";
 /// A variable of the daemon's environment that no check takes over.
 const NOT_TAKEN: &str = "SLOT_TEST_NOT_TAKEN";
 
-/// The settings of the service: its listener, its certificates and the
-/// name of the caller, and the repository `demo` with the folder of its
-/// trees and its checks, each a name and a shell command. A check takes
+/// The settings of the service: its listener at `listen`, its certificates
+/// and the name of the caller, and the repository `demo` with the folder of
+/// its trees and its checks, each a name and a shell command. A check takes
 /// over `PATH` and [`TAKEN`] from the daemon's environment and says that it
 /// runs without a sandbox, unless the lines of the options for it name its
 /// variables or its sandbox.
 fn settings(
     root: &Path,
-    addr: SocketAddr,
+    listen: &str,
     files: &tls::Files,
     checks: &[(&str, &str)],
     options: &Options,
 ) -> String {
     let service = format!(
-        "listen = \"{addr}\"\ncertificate = \"{}\"\nkey = \"{}\"\nclient_ca = \"{}\"\n\
+        "listen = \"{listen}\"\ncertificate = \"{}\"\nkey = \"{}\"\nclient_ca = \"{}\"\n\
          client_name = \"{CALLER}\"\n\n[repository.demo]\ntrees = \"{}\"\n",
         files.certificate.display(),
         files.key.display(),
@@ -542,9 +554,6 @@ struct Options {
     args: Vec<String>,
     /// Where the daemon's web view listens; `None` is a daemon without it.
     http: Option<SocketAddr>,
-    /// The address of the service in the settings; `None` is a port of this
-    /// machine that is free.
-    listen: Option<SocketAddr>,
 }
 
 impl Options {
@@ -590,12 +599,6 @@ impl Options {
     fn web(mut self) -> Self {
         let bind = TcpListener::bind("127.0.0.1:0").unwrap();
         self.http = Some(bind.local_addr().unwrap());
-        self
-    }
-
-    /// With `addr` as the address of the service in the settings.
-    fn at(mut self, addr: SocketAddr) -> Self {
-        self.listen = Some(addr);
         self
     }
 }
@@ -699,8 +702,9 @@ fn serve_with(root: &Path, options: &Options) -> Child {
 struct Service {
     daemon: Child,
     dir: tempfile::TempDir,
-    /// Where the service listens.
-    addr: SocketAddr,
+    /// The length of the daemon's log when the daemon that runs now was
+    /// started or told to reload: what it says stands behind that.
+    said_from: AtomicUsize,
     tls: tls::Files,
     /// The commit `t1` holds.
     commit: String,
@@ -747,18 +751,14 @@ impl Service {
         let (parent, commit) = tree(&root);
         let files = tls::Files::in_dir(&root.join("tls"));
         tls::generate(&files, CALLER).expect("the test's certificates");
-        let addr = options.listen.unwrap_or_else(|| {
-            let bind = TcpListener::bind("127.0.0.1:0").unwrap();
-            bind.local_addr().unwrap()
-        });
-        let text = settings(&root, addr, &files, checks, &options);
+        let text = settings(&root, LISTEN, &files, checks, &options);
         std::fs::write(root.join("orders.toml"), text).unwrap();
         arrange(&root, &files);
         let daemon = serve_with(&root, &options);
         let s = Self {
             daemon,
             dir,
-            addr,
+            said_from: AtomicUsize::new(0),
             tls: files,
             commit,
             parent,
@@ -851,9 +851,11 @@ impl Service {
     }
 
     /// Starts a daemon again after the one before ended, with the same
-    /// state directory, settings and address.
+    /// state directory and settings. Its service listens at an address of
+    /// its own.
     fn start_again(&mut self) {
         let _ = std::fs::remove_file(self.socket());
+        self.mark();
         self.daemon = serve_with(&self.root(), &self.options);
         self.ready();
     }
@@ -875,13 +877,13 @@ impl Service {
         }
     }
 
-    /// The daemon said `why` its settings do not load: it takes no order,
-    /// and its pool takes jobs.
+    /// The daemon said `why` its settings do not load: it takes no order
+    /// and names no address of a listener, and its pool takes jobs.
     fn assert_no_order_is_taken(&self, why: &str) {
         self.until("the daemon to say why", || self.log().contains(why));
         assert!(self.log().contains("no order is taken"), "{}", self.log());
-        let listener = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
-        assert!(listener.is_err(), "a listener:\n{}", self.log());
+        let said = self.log();
+        assert!(!said.contains(LISTENING), "a listener:\n{said}");
         let mut job = self.job(r#"echo run >> "$d/job""#);
         assert!(self.exit_of("a job of the pool", &mut job).success());
         assert_eq!(self.lines("job"), 1);
@@ -899,6 +901,37 @@ impl Service {
         std::fs::read_to_string(self.root().join("daemon.log")).unwrap_or_default()
     }
 
+    /// From here on [`Service::said`] is what the daemon says after this
+    /// call.
+    fn mark(&self) {
+        self.said_from.store(self.log().len(), Ordering::SeqCst);
+    }
+
+    /// What the daemon that runs now said: its log from its start, or from
+    /// the reload that puts the next process in its place.
+    fn said(&self) -> String {
+        let log = self.log();
+        let from = self.said_from.load(Ordering::SeqCst);
+        log.get(from..).unwrap_or_default().to_string()
+    }
+
+    /// The address the daemon that runs now says its order listener has;
+    /// `None` before it said so. Whole lines alone are read: the daemon may
+    /// be writing its last one.
+    fn listening(&self) -> Option<SocketAddr> {
+        let said = self.said();
+        let (whole, _) = said.rsplit_once('\n')?;
+        let mut lines = whole.lines().rev();
+        let addr = lines.find_map(|l| l.strip_prefix(LISTENING))?;
+        addr.parse().ok()
+    }
+
+    /// Where the service listens, as its daemon said.
+    fn addr(&self) -> SocketAddr {
+        let said = self.listening();
+        said.expect("the daemon said where its order listener is")
+    }
+
     /// Polls `ok` until it holds, at most [`WAIT`].
     fn until(&self, what: &str, ok: impl Fn() -> bool) {
         let deadline = Instant::now() + WAIT;
@@ -913,16 +946,16 @@ impl Service {
         }
     }
 
-    /// Waits for the daemon's socket and for the listener of the service.
+    /// Waits for the daemon's socket and until the daemon says where the
+    /// service listens: the listener is bound then, at an address the
+    /// system gave to this daemon alone.
     fn ready(&self) {
         self.until("the daemon's socket", || self.socket().exists());
-        self.until("the listener for orders", || {
-            TcpStream::connect_timeout(&self.addr, Duration::from_secs(1)).is_ok()
-        });
+        self.until("the listener for orders", || self.listening().is_some());
     }
 
     /// Kills the daemon outright, then starts one with the same state
-    /// directory, settings and address.
+    /// directory and settings.
     fn kill_and_start_again(&mut self) {
         self.daemon.kill().unwrap();
         self.daemon.wait().unwrap();
@@ -938,8 +971,10 @@ impl Service {
     }
 
     /// Tells the daemon to reload: it hands its jobs to a process that
-    /// takes its place.
+    /// takes its place. The service of that process listens at an address
+    /// of its own, which [`Service::await_next`] waits for.
     fn reload(&self) {
+        self.mark();
         let pid = self.daemon.id().to_string();
         let status = Command::new("kill").arg("-HUP").arg(&pid).status();
         assert!(status.unwrap().success(), "kill -HUP {pid}");
@@ -948,7 +983,7 @@ impl Service {
     /// Waits until the process that takes the daemon's place said so and
     /// listens for orders.
     fn await_next(&self) {
-        self.until("the next process", || self.log().contains("took over"));
+        self.until("the next process", || self.said().contains("took over"));
         self.ready();
     }
 
@@ -968,7 +1003,7 @@ impl Service {
 
     /// Opens a connection as the caller.
     fn caller(&self) -> Caller {
-        let stream = tls::connect(self.addr, &self.tls).expect("TLS to the service");
+        let stream = tls::connect(self.addr(), &self.tls).expect("TLS to the service");
         Caller {
             stream,
             pending: Vec::new(),
@@ -1280,7 +1315,7 @@ fn a_caller_without_the_certificate_the_settings_name_reads_no_line() {
     for own in [Some(other), None] {
         // The caller's side can look open until its first read: the order
         // is sent, and what comes back is the end of the connection.
-        let read = tls::connect_as(s.addr, &s.tls, own).and_then(|mut stream| {
+        let read = tls::connect_as(s.addr(), &s.tls, own).and_then(|mut stream| {
             stream.write_all(ask.as_bytes())?;
             stream.flush()?;
             let mut read = Vec::new();
@@ -1463,7 +1498,7 @@ fn a_certificate_of_another_authority_or_with_a_wildcard_reads_no_line() {
     let foreign = (&*s.tls.foreign_certificate, &*s.tls.foreign_key);
     let wildcard = (&*s.tls.wildcard_certificate, &*s.tls.wildcard_key);
     for (what, own) in [("another authority", foreign), ("a wildcard", wildcard)] {
-        let read = tls::connect_as(s.addr, &s.tls, Some(own)).and_then(|mut stream| {
+        let read = tls::connect_as(s.addr(), &s.tls, Some(own)).and_then(|mut stream| {
             stream.write_all(ask.as_bytes())?;
             stream.flush()?;
             let mut buf = [0u8; 256];
@@ -1485,7 +1520,7 @@ fn a_certificate_of_another_authority_or_with_a_wildcard_reads_no_line() {
 /// reads first after it sent the line `order`: nothing when the handshake
 /// failed or the service closed its connection unread.
 fn read_as(s: &Service, own: (&Path, &Path), order: &str) -> String {
-    let read = tls::connect_as(s.addr, &s.tls, Some(own)).and_then(|mut stream| {
+    let read = tls::connect_as(s.addr(), &s.tls, Some(own)).and_then(|mut stream| {
         stream.write_all(order.as_bytes())?;
         stream.flush()?;
         let mut buf = [0u8; 512];
@@ -1725,7 +1760,7 @@ fn an_answer_nobody_takes_ends_the_connection() {
     let s = Service::start_with(&[("noted", NOTED)], short, |_, _| {});
     s.ready();
     // A caller that sends orders and reads no answer, until it cannot send.
-    let mut stream = tls::connect(s.addr, &s.tls).expect("TLS to the service");
+    let mut stream = tls::connect(s.addr(), &s.tls).expect("TLS to the service");
     let (done, ended) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let line = look("o-1");
@@ -2722,7 +2757,7 @@ fn a_settings_file_that_cannot_be_looked_at_is_said_with_its_reason() {
 /// What a new caller reads first after it sent the line `order`: nothing
 /// when the service closed its connection unread.
 fn first_read(s: &Service, order: &str) -> String {
-    let read = tls::connect(s.addr, &s.tls).and_then(|mut stream| {
+    let read = tls::connect(s.addr(), &s.tls).and_then(|mut stream| {
         stream.write_all(order.as_bytes())?;
         stream.flush()?;
         let mut buf = [0u8; 512];
@@ -2814,7 +2849,7 @@ fn a_connection_without_a_handshake_and_a_caller_without_a_line_are_closed_in_th
     let s = Service::start_with(&[("noted", NOTED)], short, |_, _| {});
     s.ready();
     // A connection that sends nothing.
-    let mut plain = TcpStream::connect_timeout(&s.addr, Duration::from_secs(5)).unwrap();
+    let mut plain = TcpStream::connect_timeout(&s.addr(), Duration::from_secs(5)).unwrap();
     plain.set_read_timeout(Some(WAIT)).unwrap();
     assert!(
         closed(&mut plain),
@@ -2829,7 +2864,7 @@ fn a_connection_without_a_handshake_and_a_caller_without_a_line_are_closed_in_th
     s.ready();
     // A caller that shows its certificate, makes its handshake to the end
     // and sends no line.
-    let mut silent = tls::connect(s.addr, &s.tls).expect("TLS to the service");
+    let mut silent = tls::connect(s.addr(), &s.tls).expect("TLS to the service");
     silent.flush().expect("the handshake");
     assert!(closed(&mut silent), "no line, and it stays:\n{}", s.log());
     drop(s);
@@ -3512,30 +3547,14 @@ fn a_link_with_the_name_of_the_count_at_the_start_is_replaced_and_not_written() 
     assert_eq!(std::fs::read_to_string(&count).unwrap(), "0\n");
 }
 
-/// The settings name port 0: the system gives the service a free port, the
-/// daemon says on its standard error which one, and a caller orders a check
-/// there.
+/// The settings name port 0 ([`LISTEN`]): the system gives the service a
+/// free port, the daemon says on its standard error which one, and a caller
+/// orders a check there.
 #[test]
 fn a_service_on_port_0_says_the_port_the_system_gave_it() {
-    let zero = Options::default().at("127.0.0.1:0".parse().unwrap());
-    let s = Service::start_with(&[("noted", NOTED)], zero, |_, _| {});
-    let said = || {
-        let log = s.log();
-        // Whole lines alone: the daemon may be writing its last one.
-        let (whole, _) = log.rsplit_once('\n')?;
-        let mut lines = whole.lines();
-        let addr = lines.find_map(|l| l.strip_prefix("slot: orders: listening on "))?;
-        addr.parse::<SocketAddr>().ok()
-    };
-    s.until("the service to say where it listens", || said().is_some());
-    let addr = said().unwrap();
-    assert_ne!(addr.port(), 0, "{}", s.log());
-    let stream = tls::connect(addr, &s.tls).expect("TLS to the service");
-    let mut caller = Caller {
-        stream,
-        pending: Vec::new(),
-    };
-    let answer = caller.ask(&check("o-1", "t1", &s.commit, "noted"));
+    let s = Service::start(&[("noted", NOTED)]);
+    assert_ne!(s.addr().port(), 0, "{}", s.log());
+    let answer = s.ask(&check("o-1", "t1", &s.commit, "noted"));
     let want = ended("check", "o-1", 1, &s.commit, 0, 0, 0);
     assert_eq!(parsed(&answer), want, "{}", s.log());
 }

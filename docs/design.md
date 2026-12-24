@@ -2651,6 +2651,7 @@ a check again under its job number. The pool has no sign that the command behind
 began: under `--memory-max` or `--sandbox` the exit code of a result can be the launcher's. The
 listener stays up while the daemon drains and refuses checks by name. The daemon says the
 address the listener has (`slot: orders: listening on <address>`): with port 0 in the settings
-that is the port the system gave it.
+that is the port the system gave it. The order tests name port 0 and read the address of their
+daemon from that line, also after each restart and reload of it.
 
 **Not built.** An order that cancels a check; more than one listener.
