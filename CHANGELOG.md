@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A connection that arrives while the daemon has no free file descriptor waits at the socket
+  until one is free.
+
 ## 0.66.1 — 2026-12-23
 
 - The hold process of a gated build (`slot hold`) has the daemon's own environment. The client's

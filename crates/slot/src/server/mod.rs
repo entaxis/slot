@@ -648,6 +648,18 @@ struct Inner {
     psi_cpu: f64,
 }
 
+/// How long the daemon waits before it takes a connection again, after one
+/// it had no room for.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+
+/// Whether `accept` failed for lack of open files or memory, which ends
+/// when a connection or a job does.
+fn no_room(e: &std::io::Error) -> bool {
+    use nix::errno::Errno;
+    let room = [Errno::EMFILE, Errno::ENFILE, Errno::ENOBUFS, Errno::ENOMEM];
+    room.iter().any(|no| e.raw_os_error() == Some(*no as i32))
+}
+
 /// The daemon.
 pub struct Server {
     cfg: Config,
@@ -1211,13 +1223,28 @@ impl Server {
         reload_now |= handover::take_hup();
         let mut idle_check = tokio::time::interval(Duration::from_millis(500));
         let mut upgrade = false;
+        // Whether the last connection could not be taken.
+        let mut full = false;
         loop {
             let reload = tokio::select! {
                 r = listener.accept() => {
-                    let (stream, _) = r?;
-                    let s = Arc::clone(&self);
-                    let arriving = Arc::clone(&self.arriving);
-                    tokio::spawn(async move { s.handle(stream, arriving).await });
+                    match r {
+                        Ok((stream, _)) => {
+                            full = false;
+                            let s = Arc::clone(&self);
+                            let arriving = Arc::clone(&self.arriving);
+                            tokio::spawn(async move { s.handle(stream, arriving).await });
+                        }
+                        // The connection waits at the socket until a file is free.
+                        Err(e) if no_room(&e) => {
+                            if !full {
+                                eprintln!("slot: accept: {e}; the connection waits");
+                            }
+                            full = true;
+                            tokio::time::sleep(ACCEPT_PAUSE).await;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
                     false
                 }
                 _ = term.recv() => break,
