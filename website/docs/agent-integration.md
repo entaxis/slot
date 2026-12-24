@@ -166,6 +166,8 @@ key = "/etc/slot/orders/service.key"
 client_ca = "/etc/slot/orders/callers-ca.pem"
 client_name = "checks.callers.example"
 open_orders = 16
+output_octets = 262144
+kept_outputs = 256
 
 [repository.app]
 trees = "/srv/trees/app"
@@ -199,6 +201,10 @@ priority = "low"
 - `open_orders` is the number of orders for a check the daemon carries out at a time, the ones
   that wait for their tree among them; 16 without the key. One more is refused with
   `pool-cannot-take` and may be sent again.
+- `output_octets` is the most the daemon keeps of the output of one check, in octets: 262144
+  without the key, at least 1 and at most 16777216. `kept_outputs` is the number of outputs it
+  keeps at a time: 256 without the key, at least 1. [The order `show`](#the-output-of-a-check)
+  says what both do.
 - A tree is a direct child of the folder `trees` of one repository, a real directory of the
   daemon's user. An order names it by the name of that directory.
 - A check is a command (`argv`, started without a shell) and the names of the variables it takes
@@ -285,7 +291,8 @@ sends, for at most 10 min, drops it and closes.
   with another tree, commit or name is refused. An id is never free again.
 - The order `look` asks what became of an id and saves nothing:
   `{"version":1,"order":"look","id":"c-7f3a"}` reads the state `running`, `ended`, `interrupted`
-  or `refused`.
+  or `refused`. The order `show` names the file with the output of an ended check
+  ([below](#the-output-of-a-check)).
 - A caller that goes away does not end its check: the order goes on, and the same order or `look`
   reads how far it is. A caller that closes its sending side and reads on keeps its connection,
   one of the 16, until its check ended. After the daemon went away, a command that still runs
@@ -299,6 +306,48 @@ sends, for at most 10 min, drops it and closes.
   reads `running` and the processes that keep it so. A check that the daemon runs itself is
   waited for without a limit.
 
+### The output of a check
+
+The result of a check has its exit code and no word of what the command said. A program that
+orders a check needs the names of the cases that failed: the order `show` names, for the id of an
+ended check, a file with the output of the check's command.
+
+```text
+{"version":1,"order":"show","id":"c-7f3a"}
+{"version":1,"service":"slot","ok":true,"order":"show","id":"c-7f3a","state":"shown","path":"/var/lib/slot/orders-1/output/c-7f3a","length":18211,"sha256":"5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef","left_out":0}
+```
+
+- The answer names the file (`path`), its length in octets (`length`), its SHA-256 (`sha256`, 64
+  of `0-9a-f`) and the octets of the output that the limit left out of it (`left_out`). It holds
+  no text of the output, and neither does the daemon's standard error: the output is text of the
+  commit's own code. A caller reads the file on the machine of the daemon and compares its length
+  and its SHA-256 with the answer.
+- The file holds what the command wrote to its standard output and to its standard error, each in
+  its order, the two in the order the daemon read them. It is the text every job's client gets:
+  octets that are no UTF-8 are replaced.
+- The file is `orders-1/output/<id>` in the daemon's state directory, outside every tree and every
+  copy of a commit: a regular file with mode 600 in a folder with mode 700. The daemon writes it
+  when the check ended, before the result is answered. The check does not write it.
+- Over `output_octets` the file keeps the end of the output, where a test run names the cases
+  that failed. It starts at a whole character, and `left_out` counts every octet before that; it
+  is 0 for a file that holds the whole output.
+- The same `show` again reads the same answer, octet for octet, also from a daemon that started
+  since. The daemon reads the file each time and compares it with the length and the SHA-256 it
+  saved with the result. A file that somebody removed or changed is refused with `output-gone` and
+  is not written again: the output cannot be made again.
+- The daemon keeps `kept_outputs` files. One more removes the oldest, and a `show` of that id is
+  `output-gone` from then on. The result of its check reads as before.
+- An output is shown to the caller that ordered its check. With the id the service saves the
+  SHA-256 of the certificate that caller showed, and a `show` on a connection with another
+  certificate is refused with `id-of-other-caller`. A caller with a new certificate is another
+  caller to `show`. `check` and `look` answer every caller the settings name, as before.
+- Of a check that ran while the daemon was reloaded, the file has the end that the daemon keeps of
+  every job's output, the last 256 KiB at most, also under a higher `output_octets`; `left_out`
+  counts the rest.
+- `show` saves nothing and writes nothing, and it runs no command.
+
+### Refusals
+
 A refusal is `"ok":false` with the name of the refusal and nothing else. Two are saved as the
 first answer of their id: `commit-not-held` for a new id, and `commit-not-checkable`. After every
 other one the same order may be sent again. An id that has a job keeps it: `commit-not-held` for
@@ -309,16 +358,20 @@ as before.
 |---|---|
 | `order-not-readable` | the line is no order: no JSON object, a field unknown, missing, repeated or of another type, or too long |
 | `version-not-supported` | `version` is not 1 |
-| `order-unknown` | `order` is neither `check` nor `look` |
+| `order-unknown` | `order` is none of `check`, `look` and `show` |
 | `id-not-allowed`, `tree-not-allowed`, `commit-not-allowed`, `name-not-allowed` | the field has not its form |
 | `id-has-other-content` | an earlier order had this id with another tree, commit or name |
-| `id-unknown` | `look` at an id no order had |
+| `id-unknown` | `look` at or `show` of an id no order had |
+| `id-of-other-caller` | `show` by a caller with another certificate than the one that ordered the check, or of an id that a release without `show` saved |
+| `check-not-ended` | `show` of a check that runs or waits to run |
+| `check-without-result` | `show` of an id whose check has no result: `look` reads `interrupted`, as after `service-failed`, or `refused`, as after `commit-not-held` and `commit-not-checkable` |
+| `output-gone` | `show` of an ended check whose file is not there as the daemon wrote it: `kept_outputs` removed it, somebody removed or changed it, the daemon could not write it and said why on its standard error, or the check ended under a release without `show` |
 | `tree-unknown` | no repository of the settings has that tree, more than one has, or git names no commit in it; for the last two the daemon's standard error says which |
 | `check-unknown` | the tree's repository has no check of that name |
 | `commit-not-held` | the tree holds another commit |
 | `commit-not-checkable` | the daemon runs its jobs in a sandbox, and the commit holds a symbolic link on the way from its top directory to the check's target directory; the same commit and check are refused again under any id |
 | `pool-cannot-take` | the daemon is stopping, the check needs a device this host has not, `open_orders` orders are open, or 16 git processes ask about trees; a full pool queues the job instead |
-| `service-failed` | the daemon could not carry the order out: git did not start or did not end in its time, the copy could not be made, the command did not start, a row could not be saved, or the tree stayed taken for 10 min by a process from before the daemon started |
+| `service-failed` | the daemon could not carry the order out: git did not start or did not end in its time, the copy could not be made, the command did not start, a row could not be saved, the tree stayed taken for 10 min by a process from before the daemon started, or the path of an output does not fit the line of an answer |
 
 While it stops, the daemon keeps answering: an order for a check is refused with
 `pool-cannot-take`, and nothing runs outside the pool.

@@ -2486,7 +2486,8 @@ one commit of a tree and reads the result with the job. What the user sees is in
 integration page ("A program orders a check"); this section says how it is built.
 
 **Where.** `crates/slot/src/orders/` holds what needs no daemon: the settings file (`settings`),
-the lines (`frame`), the rows of the ids (`rows`), the tree and the copy of its commit (`tree`)
+the lines (`frame`), the rows of the ids (`rows`), the tree and the copy of its commit (`tree`),
+the file of a check's output (`output`)
 and the listener's side of TLS (`tls`). `crates/slot/src/server/orders.rs` is the daemon's side:
 the listener, the answers and the job. TLS is `rustls` with the `ring` provider through
 `tokio-rustls`; the tests make their certificates with `rcgen`.
@@ -2508,7 +2509,9 @@ reset.
 for three of them, hex digits for the commit). The tree selects a directory under a folder of the
 settings and the check a table of the settings; the commit is only compared with what git says
 the tree holds. No text of an order is an argument of a command, and the answers carry no free
-text: every string in one is a name of `frame` or a value the order had.
+text: every string in one is a name of `frame` or a value the order had. The one string beside
+those is the `path` in the answer of a `show`, which the daemon makes from its state directory
+and the id and writes as JSON writes a string.
 
 **The steps of a check**, in this order: the line and its fields, the version, the order, the
 form of each field; a known id (the first answer again, `running`, or `id-has-other-content`);
@@ -2525,7 +2528,11 @@ processes.
 
 **The rows.** `<state-dir>/orders-1.jsonl`, one write and one `fdatasync` per line, never
 trimmed. A row is saved with the job number kept for its check before the job is made; a second
-line has the octets of the first answer. A daemon that starts reads every line and gives job
+line has the octets of the first answer. The row names the caller whose order saved it (`caller`,
+the SHA-256 of the certificate it showed), and the second line has what is saved of the file of
+the check's output (`output`: its length, its SHA-256 and the octets the limit left out), in the
+one write that saves the answer. A release that knows neither field reads such lines and skips
+both. A daemon that starts reads every line and gives job
 numbers above every number in the rows, in `last-job-id` and in the job log. A row without an
 answer is `running` while a process holds the lock file of its id and `interrupted` otherwise.
 A line whose write failed is cut off again before the next one is written; if it cannot be cut
@@ -2659,4 +2666,51 @@ address the listener has (`slot: orders: listening on <address>`): with port 0 i
 that is the port the system gave it. The order tests name port 0 and read the address of their
 daemon from that line, also after each restart and reload of it.
 
-**Not built.** An order that cancels a check; more than one listener.
+**The output of a check (the order `show`).** The result of a check has an exit code and no word
+of what the command said, and a program that orders a check needs the names of the cases that
+failed. The output is text of the commit's own code, so the answers stay without it: the daemon
+keeps it in a file and `show` names the file.
+
+- *Where it comes from.* The two pump threads of a job copy its pipes to the job's ring (the last
+  256 KiB, for the live view) and as frames to the job's client. The client of a check's job is
+  the order's task, which dropped those frames before; now it keeps their end in memory, at most
+  `output_octets` (262144 by default, 16777216 at most), and counts every octet. So the file has
+  the text a client of any job gets, with octets that are no UTF-8 replaced, the two outputs in
+  the order the daemon read them. A cut starts at a whole character.
+- *The file.* `<state-dir>/orders-1/output/<id>`, mode 600 in a folder of mode 700, beside
+  `locks` and `trees` and in no copy of a commit. It is written when the check ended: under the
+  name `<id>.part`, opened without following a link, synced, then renamed, and the folder is
+  synced. After that the first answer is saved, with the length,
+  the SHA-256 and the octets left out in the same line of the rows. So an id that reads `ended`
+  has its file, and a daemon killed between the two leaves an order that reads `interrupted`,
+  whose next run writes the file anew. A file that cannot be written does not fail the check:
+  the daemon's log says why, the answer is saved without those fields, and `show` reads
+  `output-gone`. A `.part` that a kill left stays until the next write for its id.
+- *What `show` does.* It reads the row, then the state the question about the id reads, then the
+  file: at most the saved length and one octet, without following a link. Another length, another
+  SHA-256, no regular file or none is `output-gone`. The answer is made from the row alone, so the
+  same order reads the same octets from every daemon over that state directory. Nothing writes
+  the file a second time: the output cannot be made again. `show` saves nothing.
+- *The bound.* An id is never free again, so the files have a bound of their own: `kept_outputs`
+  (256 by default). The rows keep the ids with a saved output in the order they were saved; when
+  one more is saved, the file of the oldest beyond the bound is removed, and a daemon that starts
+  removes every file beyond it, which also covers a kill between the two and a lower bound. The
+  row stays, and `show` reads `output-gone`.
+- *The caller.* Every caller carries the one DNS name of the settings, and `check` and `look`
+  answer each of them. An output is shown to the caller that ordered its check: the connection's
+  first certificate is hashed after the handshake, the row saves that name, and `show` compares
+  it (`id-of-other-caller`). A row without a caller, of a release before, is shown to nobody. The
+  certificate and not its key is hashed: the library that checks the certificate gives the
+  service no key of it. A caller that renews its certificate is another caller to `show`.
+- *A reload.* A check that runs goes over with its job, and the order's task with the end it kept
+  does not. The process that takes over has the job's ring with the tail the process before kept
+  and the count of all octets (`output_octets` of the handover state, 0 from an older release),
+  and goes on to fill it; when the job ends, the file is written from that ring. So it has at
+  most the last 256 KiB, cut at `output_octets`, and `left_out` counts the rest.
+- *The refusals of `show`*, in this order: `id-unknown`, `id-of-other-caller`, `check-not-ended`
+  (the id reads `running`), `check-without-result` (it reads `interrupted`, or its first answer
+  is a refusal), `output-gone`, and `service-failed` when the line with the path would be longer
+  than 4096 octets or the path is no UTF-8.
+
+**Not built.** An order that cancels a check; more than one listener; an output written while
+the check runs.

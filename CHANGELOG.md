@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- The order service has a third order, `show`: for the id of an ended check it answers the path,
+  the length and the SHA-256 of a file with the output of the check's command, and how many
+  octets a limit left out (`left_out`). A program that orders a check reads there the names of
+  the cases that failed; the answer and the daemon's standard error hold no text of the output.
+  The file is `orders-1/output/<id>` in the daemon's state directory, mode 600, written by the
+  daemon when the check ended. Over the limit it keeps the end of the output. The same `show`
+  reads the same answer, also from a daemon that started since. See "The output of a check" in
+  the agent integration page.
+- Two settings of `orders.toml`: `output_octets`, the most that is kept of one output (262144
+  without the key, at most 16777216), and `kept_outputs`, the outputs kept at a time (256 without
+  the key); one more removes the oldest file.
+- `show` has refusals of its own: `id-of-other-caller` (the caller shows another certificate than
+  the one that ordered the check), `check-not-ended`, `check-without-result` and `output-gone`
+  (the file was removed by `kept_outputs`, or somebody removed or changed it; it is not written
+  again). An id that a release before this one saved is shown to nobody.
+- `orders-1.jsonl` has two more fields, `caller` in the line of a row and `output` in the line of
+  its first answer. A release before this one reads the file with them. It does not load an
+  `orders.toml` with `output_octets` or `kept_outputs`: its settings reader refuses a key it does
+  not know, and the order service stays off (`unknown field …; no order is taken`). Take the two
+  keys out before going back to it.
+
 ## 0.67.1 — 2026-12-24
 
 - 0.67.0 has no release page: its static (musl) archives did not build, so no archive of it was
