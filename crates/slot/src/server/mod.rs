@@ -1947,7 +1947,7 @@ impl Server {
                 let out = Arc::clone(out);
                 let rewrite = rewrite.to_vec();
                 let pause = Arc::clone(&self.pause_pumps);
-                std::thread::spawn(move || pump(fd, t, &rewrite, &tx, &out, &pause))
+                std::thread::spawn(move || pump(fd, t, &rewrite, &tx, &out, &pause, polled))
             })
             .collect()
     }
@@ -6297,9 +6297,20 @@ fn compile_server_work(g: &mut Inner, snap: &Snapshot) -> HashMap<i64, Vec<Proc>
 /// How long a pump waits for output before it looks at the pause flag.
 const PUMP_POLL_MS: u16 = 100;
 
+/// The look of a pump at its pipe: whether output, or the end of the
+/// stream, is there to read within [`PUMP_POLL_MS`].
+type Look = fn(&File) -> nix::Result<bool>;
+
+/// The look of every pump the daemon starts: `poll(2)` on the pipe.
+fn polled(pipe: &File) -> nix::Result<bool> {
+    let mut fds = [PollFd::new(pipe.as_fd(), PollFlags::POLLIN)];
+    poll(&mut fds, PUMP_POLL_MS).map(|ready| ready > 0)
+}
+
 /// Copies one output pipe of a job to its client and its ring until the end
 /// of the stream, or until `pause` is set: then it returns the pipe, so a
-/// handover can pass it on with no byte read and not sent.
+/// handover can pass it on with no byte read and not sent. `look` is its
+/// look at the pipe before each read.
 fn pump(
     fd: OwnedFd,
     t: &'static str,
@@ -6307,6 +6318,7 @@ fn pump(
     tx: &mpsc::UnboundedSender<Frame>,
     out: &Ring,
     pause: &AtomicBool,
+    look: Look,
 ) -> PumpEnd {
     let mut p = File::from(fd);
     let mut rw = Rewriter::pairs(rewrite);
@@ -6332,10 +6344,9 @@ fn pump(
             emit(rw.finish());
             return (t, Some(OwnedFd::from(p)));
         }
-        let mut fds = [PollFd::new(p.as_fd(), PollFlags::POLLIN)];
-        match poll(&mut fds, PUMP_POLL_MS) {
-            Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
-            Ok(_) => {}
+        match look(&p) {
+            Ok(false) | Err(nix::errno::Errno::EINTR) => continue,
+            Ok(true) => {}
             Err(_) => break,
         }
         match p.read(&mut buf) {

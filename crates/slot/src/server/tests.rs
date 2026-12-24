@@ -8573,3 +8573,67 @@ fn a_reload_keeps_the_target_directory_of_a_gated_job() {
     std::fs::write(&wait, "").unwrap();
     drop(c);
 }
+
+/// A look the system refuses each time, as `poll(2)` is while the limit of
+/// open files is under the descriptors it is given.
+fn refused(_: &File) -> nix::Result<bool> {
+    Err(nix::errno::Errno::EINVAL)
+}
+
+/// The next frame of a pump, or none once the pump ended. Each has 10 s.
+async fn next_of(frames: &mut mpsc::UnboundedReceiver<Frame>) -> Option<Frame> {
+    tokio::time::timeout(Duration::from_secs(10), frames.recv())
+        .await
+        .expect("a frame or the end of the pump within 10 s")
+}
+
+/// A pump whose look is refused each time reads the output of its command
+/// to the end. The command writes again after a refusal: no signal ends
+/// it, and its exit code is its own.
+#[test]
+fn a_pump_whose_look_is_refused_reads_the_output_of_its_command_to_the_end() {
+    use std::os::unix::process::ExitStatusExt as _;
+    // The command writes a line, waits for the end of its standard input,
+    // writes a second line and ends with a code of its own.
+    let mut command = Command::new("sh")
+        .args(["-c", "echo first; read go; echo second; exit 7"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pipe = OwnedFd::from(command.stdout.take().unwrap());
+    let (tx, mut frames) = mpsc::unbounded_channel();
+    let reader = std::thread::spawn(move || {
+        let (ring, pause) = (Ring::new(OUTPUT_KEEP), AtomicBool::new(false));
+        pump(pipe, "out", &[], &tx, &ring, &pause, refused)
+    });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let read = rt.block_on(async {
+        let mut read = String::new();
+        // Every look is refused, so what the pump sent it read after a
+        // refusal. The command goes on once its first line is read, or the
+        // pump has ended.
+        while read != "first\n" {
+            match next_of(&mut frames).await {
+                Some(Frame::Out { b }) => read.push_str(&b),
+                Some(_) => {}
+                None => break,
+            }
+        }
+        drop(command.stdin.take());
+        while let Some(frame) = next_of(&mut frames).await {
+            if let Frame::Out { b } = frame {
+                read.push_str(&b);
+            }
+        }
+        read
+    });
+    let status = command.wait().unwrap();
+    let (_, kept) = reader.join().unwrap();
+    assert!(kept.is_none(), "a pump that was not paused keeps no pipe");
+    let want = ("first\nsecond\n", Some(7), None::<i32>);
+    assert_eq!((read.as_str(), status.code(), status.signal()), want);
+}
