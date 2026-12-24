@@ -234,7 +234,8 @@ sends, for at most 10 min, drops it and closes.
   over the run-time limit, 130 cancelled while it ran). The result stands for a command that
   started. A check whose program is not found is no job, and a job that ended before its command
   started has no result: no free file descriptor, no process, a launcher that is not found, a
-  cancel in the queue. The order is then refused with `service-failed`, the daemon's standard
+  cancel in the queue, and in the sandbox a symbolic link on the way from the copy to the
+  check's target directory. The order is then refused with `service-failed`, the daemon's standard
   error names the id and the reason, and the same order starts the check again. With `slot serve
   --memory-max` or `--sandbox` a launcher starts the command, and the exit code can be the
   launcher's.

@@ -1934,6 +1934,12 @@ A build that writes somewhere else (a package manager's store, a browser downloa
 `Read-only file system` until that path is named with `--sandbox-write`. Every path and its
 reason: the repository's `docs/design.md` § 27.
 
+A job whose target directory lies in its checkout does not start when `target`, or a directory
+between the checkout and it, is a symbolic link: it ends with exit code 127 and
+`slot: refused: … is a symbolic link on the way to the job's target directory …`. To build into
+another directory, name it with `CARGO_TARGET_DIR` or `--target-dir`: a target directory outside
+the checkout is bound as it is named.
+
 With `--sandbox-fixed-paths` as well, a job sees its checkout at `/work/src` and its target
 directory at `/work/target` (`CARGO_TARGET_DIR=/work/target`), so every worktree of a repository
 builds at the same paths and `CARGO_MANIFEST_DIR` is the same in each. Off by default: the job

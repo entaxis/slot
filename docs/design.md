@@ -1940,6 +1940,15 @@ server over TCP, and the server, outside the sandbox, writes its own store. A jo
 the home directory itself, of the job's environment or of the daemon, nor a directory that holds
 one: a job started there gets its directory read-only.
 
+A target directory in the job's checkout is a directory of the checkout. Before the daemon
+creates it and before it starts `bwrap`, it looks at each part of the path from the checkout to
+the target directory without following a link (`Sandbox::refusal`). With a symbolic link there,
+or a part it cannot look at, the job does not start: it ends with exit code 127 and
+`slot: refused: … is a symbolic link on the way to the job's target directory …`. The look ends
+at a part that is not there; the daemon creates the rest. The paths the machine's user names are
+not looked at and are bound as they are named: a target directory outside the checkout, cargo's
+home, Go's caches, each `--sandbox-write` path.
+
 **Hidden**, an empty tmpfs over each, then the job's own paths bound again on top: the workspace
 root (other synced workspaces), `<cache-root>/target` (other jobs' target directories), and the
 user's runtime directory (`XDG_RUNTIME_DIR`: the user bus, through which `systemd-run --user`

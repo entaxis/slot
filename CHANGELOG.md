@@ -24,6 +24,13 @@
   refuses the daemon's `poll` on the jobserver FIFO and on a job's output pipes, as it does under
   a limit of open files of 0. The daemon says so once in its journal (`slot: jobserver: poll: …`,
   `slot: pump: poll: …`) and reads the tokens and the output without it.
+- Under `slot serve --sandbox`, a job whose target directory lies in its checkout starts only
+  when no part of the path from the checkout to that directory is a symbolic link. With a link
+  there (`target` itself or a directory above it) the job ends with exit code 127 and the line
+  `slot: refused: … is a symbolic link on the way to the job's target directory …`, before the
+  daemon creates the directory and before `bwrap` starts. A target directory outside the
+  checkout (`CARGO_TARGET_DIR`, `--target-dir`), cargo's home, Go's caches and the paths of
+  `--sandbox-write` are bound as before, a link in them too.
 
 ## 0.66.1 — 2026-12-23
 

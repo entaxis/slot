@@ -251,6 +251,36 @@ impl Sandbox {
         .collect()
     }
 
+    /// Why `job` does not start: its target directory lies in its checkout,
+    /// and a part of the path from the checkout to it is a symbolic link or
+    /// cannot be looked at. The sandbox gives a job that directory as a
+    /// directory of its checkout, bound by its path. Each part below the
+    /// checkout is looked at without following a link, and the look ends at
+    /// a part that is not there: the daemon makes the rest as directories
+    /// ([`Sandbox::prepare`]). The daemon asks before it makes anything for
+    /// the job and before it starts `bwrap`.
+    ///
+    /// `None` for every other job. A path the machine's user names is not
+    /// looked at: a target directory outside the checkout, cargo's home,
+    /// Go's caches, `--sandbox-write`.
+    pub fn refusal(&self, job: &Job<'_>) -> Option<String> {
+        let writable = self.writable(job);
+        let tree = &writable.first().filter(|w| w.why == TREE_WHY)?.path;
+        let target = job.target_dir.as_ref()?;
+        if !writable.iter().any(|w| &w.path == target) {
+            return None;
+        }
+        let below = target.strip_prefix(tree).ok()?;
+        let (part, found) = link_below(tree, below)?;
+        Some(format!(
+            "slot: refused: `{}` {found} on the way to the job's target directory `{}`; in the \
+             sandbox a job writes that directory in its checkout, and no part of the path below \
+             the checkout is a link",
+            part.display(),
+            target.display()
+        ))
+    }
+
     /// Creates what [`Sandbox::writable`] says the daemon creates.
     pub fn prepare(&self, job: &Job<'_>) {
         for w in self.writable(job) {
@@ -387,6 +417,26 @@ fn checkout(cwd: &Path, homes: &[PathBuf]) -> PathBuf {
         .take_while(|d| !homes.iter().any(|h| h.starts_with(d)))
         .find(|d| d.join(".git").exists())
         .map_or_else(|| cwd.clone(), Path::to_path_buf)
+}
+
+/// The first part of `below`, a path relative to the directory `tree`, that
+/// is a symbolic link or cannot be looked at: its path, and which of the
+/// two it is. No part is followed. `None` when every part is there and none
+/// is a link, and when the way ends at a part that is not there.
+fn link_below(tree: &Path, below: &Path) -> Option<(PathBuf, String)> {
+    let mut at = tree.to_path_buf();
+    for part in below.components() {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Some((at, "is a symbolic link".into()));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => return Some((at, format!("cannot be looked at ({e})"))),
+        }
+    }
+    None
 }
 
 fn xdg_cache(env: &[String], home: Option<&Path>) -> Option<PathBuf> {

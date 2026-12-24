@@ -3058,6 +3058,14 @@ impl Server {
         // tree, a view or a sandbox, and none its environment names
         // (`install_git`, "No target directory").
         let install = crate::install_git::names_git(&req.argv);
+        let failed = |msg: String| End {
+            state: JobState::Failed,
+            code: 127,
+            cpu: None,
+            client_code: 127,
+            msg: Some(msg),
+            note_wait: false,
+        };
         // Inside the memory scope: `systemd-run` needs the user bus, which
         // the sandbox hides.
         if let Some(sandbox) = &self.cfg.sandbox {
@@ -3079,6 +3087,12 @@ impl Server {
                 socket: &self.cfg.socket,
                 fifo: self.pool.path(),
             };
+            // A link on the way to the target directory in the checkout:
+            // the job ends before the daemon makes anything for it, and no
+            // sandbox starts.
+            if let Some(why) = sandbox.refusal(&job) {
+                return self.finish(id, &tx, failed(why)).ok();
+            }
             sandbox.prepare(&job);
             argv = sandbox.wrap(&job, argv);
         }
@@ -3191,14 +3205,6 @@ impl Server {
             wrap.extend(argv);
             argv = wrap;
         }
-        let failed = |msg: String| End {
-            state: JobState::Failed,
-            code: 127,
-            cpu: None,
-            client_code: 127,
-            msg: Some(msg),
-            note_wait: false,
-        };
         let program = match look_path(&argv[0], &env) {
             Ok(p) => p,
             Err(e) => return self.finish(id, &tx, failed(format!("slot: {e}"))).ok(),
