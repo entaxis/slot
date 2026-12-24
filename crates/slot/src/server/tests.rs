@@ -8641,3 +8641,35 @@ fn a_pump_whose_look_is_refused_reads_the_output_of_its_command_to_the_end() {
     let want = ("first\nsecond\n", Some(7), None::<i32>);
     assert_eq!((read.as_str(), status.code(), status.signal()), want);
 }
+
+#[test]
+fn an_accept_without_a_free_file_memory_or_watch_does_not_end_the_serve_loop() {
+    use nix::errno::Errno::{EBADF, EINVAL, EMFILE, ENFILE, ENOBUFS, ENOMEM, ENOSPC};
+    for no in [EMFILE, ENFILE, ENOBUFS, ENOMEM, ENOSPC] {
+        let e = std::io::Error::from_raw_os_error(no as i32);
+        assert!(no_room(&e), "{no:?}");
+    }
+    // Every other error of `accept` ends the serve loop.
+    for no in [EBADF, EINVAL] {
+        let e = std::io::Error::from_raw_os_error(no as i32);
+        assert!(!no_room(&e), "{no:?}");
+    }
+    assert!(!no_room(&std::io::Error::other("no number")));
+}
+
+#[test]
+fn the_journal_says_whether_a_connection_that_was_not_taken_waits_or_is_closed() {
+    use nix::errno::Errno::{self, EMFILE, ENFILE, ENOBUFS, ENOMEM, ENOSPC};
+    let said = |no: Errno| {
+        let e = std::io::Error::from_raw_os_error(no as i32);
+        after_no_room(&e)
+    };
+    // Without a free file nothing is taken from the socket.
+    for no in [EMFILE, ENFILE, ENOBUFS] {
+        assert_eq!(said(no), "the connection waits", "{no:?}");
+    }
+    // Without a free watch the connection is taken and then closed.
+    assert_eq!(said(ENOSPC), "the connection is closed");
+    // Without memory either step may have failed.
+    assert_eq!(said(ENOMEM), "the connection waits or is closed");
+}

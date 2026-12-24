@@ -682,6 +682,12 @@ fn no_room(e: &std::io::Error) -> bool {
     room.iter().any(|no| e.raw_os_error() == Some(*no as i32))
 }
 
+/// What the journal says became of the connection of an `accept` that
+/// failed with `e` for lack of room ([`no_room`]).
+fn after_no_room(_e: &std::io::Error) -> &'static str {
+    "the connection waits"
+}
+
 /// The highest job number written to `path`; 0 without one.
 fn read_last_id(path: &Path) -> i64 {
     std::fs::read_to_string(path)
@@ -1303,7 +1309,7 @@ impl Server {
                         // The connection waits at the socket until a file is free.
                         Err(e) if no_room(&e) => {
                             if !full {
-                                eprintln!("slot: accept: {e}; the connection waits");
+                                eprintln!("slot: accept: {e}; {}", after_no_room(&e));
                             }
                             full = true;
                             tokio::time::sleep(ACCEPT_PAUSE).await;
