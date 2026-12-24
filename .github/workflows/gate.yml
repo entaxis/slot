@@ -62,12 +62,21 @@ jobs:
         run: task site && task site-ux
 
   # A release carries static binaries, and only the release of a tag built one. This job builds
-  # the x86_64 one for every change to the code, with the release's rustc, C compiler, build
+  # each of the two for every change to the code, with the release's rustc, C compiler, build
   # command and runner: a static build that fails shows before the merge, not after the tag.
   # The web UI is not built; the binary then serves a placeholder page.
   static-binary:
-    runs-on: ubuntu-22.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The musl rows of the package matrix of release.yml, each on the release's runner.
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -87,7 +96,7 @@ jobs:
         with:
           toolchain: ${{ steps.rustc.outputs.channel }}
           components: rustfmt, clippy
-          targets: x86_64-unknown-linux-musl
+          targets: ${{ matrix.target }}
       - name: Install the C compiler of the musl target
         if: steps.scope.outputs.scope == 'code'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -95,8 +104,10 @@ jobs:
         if: steps.scope.outputs.scope == 'code'
         shell: bash
         env:
-          TARGET: x86_64-unknown-linux-musl
+          TARGET: ${{ matrix.target }}
+          # As in release.yml: the `cc` crate reads the one of the target it compiles for.
           CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
           set -euo pipefail
           cargo build --locked --release --bin slot --target "$TARGET"

@@ -459,11 +459,9 @@ fn required_checks_keep_their_names_and_skip_from_inside() {
 
 const GATE: &str = ".github/workflows/gate.yml";
 
-/// The job of `gate.yml` that builds the static binary. Its id is the name of its check.
+/// The job of `gate.yml` that builds the static binaries, once for each musl target of a
+/// release. Its id starts the name of each of its checks.
 const STATIC_JOB: &str = "static-binary";
-
-/// The musl target that job builds: the one of a release that the gate's runner can run.
-const GATE_MUSL_TARGET: &str = "x86_64-unknown-linux-musl";
 
 /// The condition of a step that runs for a change to the code and for no other.
 const CODE_ONLY: &str = "steps.scope.outputs.scope == 'code'";
@@ -488,14 +486,15 @@ fn installs_musl_tools(step: &Step) -> bool {
         .any(|l| l.contains("apt-get install") && l.split_whitespace().any(|w| w == "musl-tools"))
 }
 
-/// A change to the code builds the static binary of one musl target and proves it static
-/// before the merge, the way a release builds it after the tag: with the rustc of
-/// `rust-toolchain.toml`, the same C compiler under the same name, the same build command
-/// and the release's runner. Without this job, a dependency that needs a C compiler for
-/// the musl target first fails in the release of a tag. A change of prose or of the docs
-/// site alone passes the job without building.
+/// A change to the code builds each static binary of a release and proves it static before
+/// the merge, the way the release builds it after the tag: every musl row of the release's
+/// package matrix on the release's runner, with the rustc of `rust-toolchain.toml`, the
+/// same C compiler under the same name and the same build command. Without this job, a
+/// dependency that needs a C compiler for a musl target first fails in the release of a
+/// tag; with one of the two rows, the other target still does. A change of prose or of the
+/// docs site alone passes the job without building.
 #[test]
-fn the_gate_builds_the_static_binary_and_proves_it_static_on_a_change_to_the_code() {
+fn the_gate_builds_each_static_binary_of_a_release_on_a_change_to_the_code() {
     let all = steps(GATE);
     let proofs: Vec<&Step> = all
         .iter()
@@ -504,8 +503,8 @@ fn the_gate_builds_the_static_binary_and_proves_it_static_on_a_change_to_the_cod
     assert_eq!(
         proofs.len(),
         1,
-        "gate.yml: one step runs `.github/scripts/static-binary.sh` on a {GATE_MUSL_TARGET} \
-         binary that its job built"
+        "gate.yml: one step runs `.github/scripts/static-binary.sh` on a musl binary that its \
+         job built"
     );
     assert_eq!(
         jobs(&all),
@@ -514,18 +513,31 @@ fn the_gate_builds_the_static_binary_and_proves_it_static_on_a_change_to_the_cod
     );
     assert_eq!(
         proofs[0].job, STATIC_JOB,
-        "gate.yml: the static binary is built beside the job `gate`, not in it"
+        "gate.yml: the static binaries are built beside the job `gate`, not in it"
     );
 
-    let (_, runner) = release_matrix()
+    let mut musl: Vec<(String, String)> = release_matrix()
         .into_iter()
-        .find(|(target, _)| target == GATE_MUSL_TARGET)
-        .unwrap_or_else(|| panic!("release.yml: the package matrix builds {GATE_MUSL_TARGET}"));
+        .filter(|(target, _)| target.ends_with("-musl"))
+        .collect();
+    musl.sort_unstable();
+    let job = job_lines(GATE, STATIC_JOB);
+    let mut rows = target_rows("gate.yml", &job.join("\n"));
+    rows.sort_unstable();
     assert_eq!(
-        job_value(GATE, STATIC_JOB, "runs-on"),
-        Some(runner),
-        "gate.yml, job {STATIC_JOB}: runs on the runner that builds {GATE_MUSL_TARGET} for a \
-         release"
+        rows, musl,
+        "gate.yml, job {STATIC_JOB}: builds every musl row of the package matrix of \
+         release.yml, each target on the release's runner"
+    );
+    assert_eq!(
+        job_value(GATE, STATIC_JOB, "runs-on").as_deref(),
+        Some("${{ matrix.runner }}"),
+        "gate.yml, job {STATIC_JOB}: each row runs on the runner it names"
+    );
+    assert!(
+        job.iter().any(|l| l.trim() == "fail-fast: false"),
+        "gate.yml, job {STATIC_JOB}: a row that fails does not end the other one \
+         (`fail-fast: false`)"
     );
     let timeout = job_value(GATE, STATIC_JOB, "timeout-minutes");
     assert!(
@@ -534,7 +546,7 @@ fn the_gate_builds_the_static_binary_and_proves_it_static_on_a_change_to_the_cod
             .is_some_and(|t| t.parse::<u32>().is_ok_and(|minutes| minutes > 0)),
         "gate.yml, job {STATIC_JOB}: has a timeout in minutes: {timeout:?}"
     );
-    for line in job_lines(GATE, STATIC_JOB) {
+    for line in &job {
         assert!(
             !line.contains("secrets."),
             "gate.yml, job {STATIC_JOB}: reads no secret: `{}`",
@@ -560,10 +572,10 @@ fn the_gate_builds_the_static_binary_and_proves_it_static_on_a_change_to_the_cod
                 .is_some_and(|u| u.starts_with("dtolnay/rust-toolchain@"))
         })
         .unwrap_or_else(|| panic!("gate.yml, job {STATIC_JOB}: installs a rustc"));
-    let targets = format!("targets: {GATE_MUSL_TARGET}");
     assert!(
-        rustc.has(TOOLCHAIN_FROM_FILE) && rustc.has(&targets),
-        "gate.yml, job {STATIC_JOB}: installs the rustc of rust-toolchain.toml with `{targets}`"
+        rustc.has(TOOLCHAIN_FROM_FILE) && rustc.has("targets: ${{ matrix.target }}"),
+        "gate.yml, job {STATIC_JOB}: installs the rustc of rust-toolchain.toml with the target \
+         of its row"
     );
 
     let at = |text: &str| -> usize {
@@ -583,15 +595,21 @@ fn the_gate_builds_the_static_binary_and_proves_it_static_on_a_change_to_the_cod
         steps[..build].iter().any(|s| installs_musl_tools(s)),
         "gate.yml, job {STATIC_JOB}: a step before the build installs the package `musl-tools`"
     );
-    let target = format!("TARGET: {GATE_MUSL_TARGET}");
-    let named = format!("{}: {MUSL_CC}", cc_variable(GATE_MUSL_TARGET));
+    let target = "TARGET: ${{ matrix.target }}";
     assert!(
-        steps[build].has(&target) && steps[build].has(&named),
-        "gate.yml, job {STATIC_JOB}: the build step builds {GATE_MUSL_TARGET} and names its C \
-         compiler to the `cc` crate as the release does (`{target}`, `{named}`)"
+        steps[build].has(target),
+        "gate.yml, job {STATIC_JOB}: the build step builds the target of its row"
     );
+    for (musl_target, _) in &musl {
+        let named = format!("{}: {MUSL_CC}", cc_variable(musl_target));
+        assert!(
+            steps[build].has(&named),
+            "gate.yml, job {STATIC_JOB}: the build step names the C compiler of {musl_target} \
+             to the `cc` crate as the release does (`{named}`)"
+        );
+    }
     assert!(
-        steps[proof].has(&target) && steps[proof].has(r#"bin="target/$TARGET/release/slot""#),
+        steps[proof].has(target) && steps[proof].has(r#"bin="target/$TARGET/release/slot""#),
         "gate.yml, job {STATIC_JOB}: the proof reads the binary the build wrote"
     );
     assert!(
@@ -625,9 +643,9 @@ const RELEASE_TARGETS: [&str; 4] = [
 /// The condition of a step that only the musl targets of the package matrix run.
 const MUSL_ONLY: &str = "endsWith(matrix.target, '-musl')";
 
-/// The entries of the package matrix of `release.yml`: target and runner.
-fn release_matrix() -> Vec<(String, String)> {
-    let text = read(RELEASE);
+/// The rows of a matrix in `text`, a part of the workflow `name`: each `- target:` with the
+/// runner the line after it names.
+fn target_rows(name: &str, text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut lines = text.lines().map(str::trim);
     while let Some(line) = lines.next() {
@@ -635,11 +653,16 @@ fn release_matrix() -> Vec<(String, String)> {
             let runner = lines
                 .next()
                 .and_then(|l| l.strip_prefix("runner: "))
-                .unwrap_or_else(|| panic!("release.yml: `runner:` follows `- target: {target}`"));
+                .unwrap_or_else(|| panic!("{name}: `runner:` follows `- target: {target}`"));
             out.push((target.to_string(), runner.to_string()));
         }
     }
     out
+}
+
+/// The entries of the package matrix of `release.yml`: target and runner.
+fn release_matrix() -> Vec<(String, String)> {
+    target_rows("release.yml", &read(RELEASE))
 }
 
 /// The steps of the job that builds one target of a release, in order.

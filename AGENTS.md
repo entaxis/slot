@@ -90,14 +90,17 @@ it saw and decides; its `case` block is the one path list. A pull request that c
 documentation build) and not the code's build and tests. A push to `main` builds everything.
 Test: `sh .github/scripts/pr-scope.test.sh`, also run by `cargo test`.
 
-`gate.yml` has a second job with a check of its own, `static-binary`. For a change to the code
-(its second step takes the same decision of `pr-scope.sh`) it builds `slot` for
-`x86_64-unknown-linux-musl` the way the release does: the rustc of `rust-toolchain.toml` with
-that target, the package `musl-tools`, `CC_x86_64_unknown_linux_musl=musl-gcc`, the release's
-`cargo build` line and runner. Then it runs `.github/scripts/static-binary.sh` on the binary. It
-builds no web UI and reads no secret; a change of prose or of `website/` alone passes it without
-building. A static build that fails then shows on the pull request, not in the release of a tag.
-`crates/slot-docs/tests/ci/mod.rs` holds the job to the release's build.
+`gate.yml` has a second job, `static-binary`, with a check for each of the two musl targets of a
+release, named `static-binary` with the row's values in brackets. Its matrix is the musl rows of
+the package matrix of `release.yml`: `x86_64-unknown-linux-musl` on `ubuntu-22.04` and
+`aarch64-unknown-linux-musl` on `ubuntu-22.04-arm`; a row that fails does not end the other one.
+For a change to the code (its second step takes the same decision of `pr-scope.sh`) each row
+builds `slot` for its target the way the release does: the rustc of `rust-toolchain.toml` with
+that target, the package `musl-tools`, `CC_<target>=musl-gcc`, the release's `cargo build` line
+and runner. Then it runs `.github/scripts/static-binary.sh` on the binary. It builds no web UI
+and reads no secret; a change of prose or of `website/` alone passes it without building. A
+static build that fails then shows on the pull request, not in the release of a tag.
+`crates/slot-docs/tests/ci/mod.rs` holds the job to the release's musl rows and build.
 
 - A test client that starts a job removes a caller's `SLOT_NODE` and `SLOT_PLACED`. Check the suite
   under a pin with `slot env SLOT_NODE=build-9 cargo test --workspace --locked` (`SLOT_ENV` did not
@@ -267,9 +270,9 @@ A change reaches `main` as a fast-forward the bot pushes, from a branch or pull 
 account into the merge commit. A change that widens what the node accepts (`slot shell`, a copy
 path to a node, a deny list) gets a read-only review first.
 
-`gate` and `static-binary` (the two jobs of `.github/workflows/gate.yml`) and
-`Build documentation` (`.github/workflows/pages.yml`) run on every pull request and every push
-to `main`. Tags go on a commit of `main`, pushed as the bot.
+`gate` and `static-binary` (the two jobs of `.github/workflows/gate.yml`, the second once for
+each of the two musl targets) and `Build documentation` (`.github/workflows/pages.yml`) run on
+every pull request and every push to `main`. Tags go on a commit of `main`, pushed as the bot.
 
 ## Release
 
@@ -302,7 +305,7 @@ Bare SemVer tags (`0.1.0`).
    the workflow: a target added to the matrix is added to the bundle's list, to
    `RELEASE_TARGETS` there and to `website/docs/getting-started.md`, and a musl target gets its
    `CC_<target>` line in the build step. The job `static-binary` of `gate.yml` (§ Gate) builds
-   the x86_64 musl binary the same way before the merge.
+   each of the two musl targets the same way before the merge.
 4. `gh run download <run> -R entaxis/slot -n slot-<version>-release -D target/release-assets`
    (read-only), then `sha256sum -c SHA256SUMS` there.
 5. As the bot (§ Delivery), from the checkout: `gh release create <version> -R entaxis/slot
