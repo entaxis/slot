@@ -1927,14 +1927,24 @@ replace or install a program another build needs, or change another build's tree
   sandbox from before the job's command starts. A job whose sandbox it cannot hold does not
   start: it ends with exit code 127 and the line `slot: job <id>: the sandbox did not start:
   …`. When the daemon ends while a job's sandbox starts, the job's command does not start:
-  what stays is a `bwrap` that waits and has run nothing.
+  what stays is a `bwrap` that waits and has run nothing. Under the units slot ships
+  (`contrib/slot.service` with `KillMode=mixed`, the `slot-node.service` of a build node
+  with `KillMode=control-group`), systemd ends it with the rest of the unit. Without such a
+  unit (a daemon started by hand, `KillMode=process`), and for a job under
+  [`--memory-max`](how-it-works.md#memory-limit), whose scope is outside the daemon's unit,
+  it stays until its process group is ended. Until then, when the job is the check of an
+  [order](agent-integration.md#a-program-orders-a-check), the order reads `running`, and an
+  order for the same tree is refused with `service-failed` after at most 10 min.
 - The network is the host's: the compile cache server answers on TCP and cargo may fetch.
 - `SLOT_SANDBOX=bwrap` is set in the job's environment.
 
 Install bubblewrap first (`dnf install -y bubblewrap` on Amazon Linux and Fedora,
 `apt install bubblewrap`, `pacman -S bubblewrap`). Without a `bwrap` that can create the
 sandbox, `slot serve --sandbox` does not start; it never runs a job outside it. It needs Linux
-5.3 or newer (`pidfd_open`).
+5.3 or newer (`pidfd_open`). `bwrap` starts behind a line of `/bin/sh` that opens two pipes of
+the daemon under `/proc/<daemon>/fd`: on a host where `/bin/sh` cannot open them, the daemon
+starts and each job in a sandbox ends with exit code 127 and the line `slot: job <id>: the
+sandbox did not start: …`.
 
 ```sh
 slot serve --sandbox --sandbox-write /srv/pnpm-store

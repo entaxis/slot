@@ -53,9 +53,19 @@
   `service-failed`. The daemon waits 60 s for `bwrap` to name that process; a sandbox that
   named none by then does not start. When the daemon ends while a job's sandbox starts, the
   job's command does not start: what stays is a `bwrap` that waits and has run nothing.
+  Under the units slot ships (`contrib/slot.service` with `KillMode=mixed`, the
+  `slot-node.service` of a build node with `KillMode=control-group`) systemd ends it with
+  the rest of the unit. Without such a unit (a daemon started by hand, `KillMode=process`),
+  and for a job under `--memory-max`, whose scope is outside the daemon's unit, it stays
+  until its process group is ended; until then, when the job is the check of an order, the
+  order reads `running`, and an order for the same tree is refused with `service-failed`
+  after at most 10 min.
   While the daemon waits for what a job left, its log says so once after 10 s
   (`slot: job <id>: what it left in its sandbox has not ended after 10 s; …`).
   `slot serve --sandbox` needs Linux 5.3 or newer (`pidfd_open`), and does not start without.
+  On a host where `/bin/sh` cannot open the daemon's pipes under `/proc/<daemon>/fd`, the
+  daemon starts and each job in a sandbox ends with exit code 127 and the line
+  `slot: job <id>: the sandbox did not start: …`.
 
 ## 0.66.1 — 2026-12-23
 

@@ -2013,8 +2013,19 @@ checkout that holds the workspace root does not bring the other workspaces back.
   does not end when the daemon closes its ends of it or ends itself: without the octet
   `bwrap` waits on, and the command does not start. A daemon that ends while a sandbox
   starts, by a signal too, leaves a `bwrap` that waits and has run nothing; the command of
-  the job has the pipe at no descriptor. `slot serve --sandbox` does not start on a system
-  without `pidfd_open` (Linux 5.3).
+  the job has the pipe at no descriptor. Under the units slot ships, systemd ends that
+  `bwrap` with the rest of the unit: `contrib/slot.service` has `KillMode=mixed`, and the
+  `slot-node.service` that `contrib/node/provision.sh` writes has `KillMode=control-group`.
+  Without such a unit (a daemon started by hand, a unit with `KillMode=process`), and for a
+  job under `--memory-max`, whose scope is outside the daemon's unit, it stays until its
+  process group is ended. When the job is the check of an order, that `bwrap` has the lock
+  of the order as its standard input: until then the order reads `running`, and an order
+  for the same tree waits for at most 10 min and is then `service-failed` (§ 29, the lock
+  file). The check at the start of the daemon runs `bwrap` without the line of `/bin/sh`:
+  on a host where `/bin/sh` cannot open the two pipes by that path the daemon starts, and
+  each job in a sandbox ends with exit code 127 and the line `slot: job <id>: the sandbox
+  did not start: …`. `slot serve --sandbox` does not start on a system without `pidfd_open`
+  (Linux 5.3).
 - The end of a job (`end_left`): when the job's own process has ended and before the daemon
   reaps it, the daemon sends SIGKILL through the handle and waits until the handle says that
   its process has ended. The kernel ends every process of the namespace before init has
