@@ -1920,13 +1920,16 @@ replace or install a program another build needs, or change another build's tree
   with the user bus, and the daemon's socket.
 - The job has its own pid namespace: it sees and signals only its own processes. A process it
   leaves running ends with the job: a server the job started, also one in a session of its
-  own, has ended when the job is finished.
+  own, has ended when the job is finished. The daemon holds the first process of the sandbox
+  from before the job's command starts. A job whose sandbox it cannot hold does not start: it
+  ends with exit code 127 and the line `slot: job <id>: the sandbox did not start: …`.
 - The network is the host's: the compile cache server answers on TCP and cargo may fetch.
 - `SLOT_SANDBOX=bwrap` is set in the job's environment.
 
 Install bubblewrap first (`dnf install -y bubblewrap` on Amazon Linux and Fedora,
 `apt install bubblewrap`, `pacman -S bubblewrap`). Without a `bwrap` that can create the
-sandbox, `slot serve --sandbox` does not start; it never runs a job outside it.
+sandbox, `slot serve --sandbox` does not start; it never runs a job outside it. It needs Linux
+5.3 or newer (`pidfd_open`).
 
 ```sh
 slot serve --sandbox --sandbox-write /srv/pnpm-store

@@ -8692,7 +8692,7 @@ fn what_a_job_left_in_its_process_group_ends_before_the_job_is_reaped() {
     // The command has ended and is not reaped: its number names its group.
     let ended = Id::Pid(Pid::from_raw(group));
     waitid(ended, WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT).unwrap();
-    end_left(group, &AtomicBool::new(false));
+    end_left(1, group, None, &AtomicBool::new(false));
     // A writer that does not wait finds no reader of the FIFO.
     let no_wait = nix::fcntl::OFlag::O_NONBLOCK.bits();
     let mut open = OpenOptions::new();

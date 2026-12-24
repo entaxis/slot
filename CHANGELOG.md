@@ -44,6 +44,14 @@
   finished, and the check of an order is answered after that. A compile cache server or
   another server that is to outlive a job is started outside the jobs. A job without a
   sandbox keeps what it left, as before.
+- Under `slot serve --sandbox`, the daemon holds the first process of each job's sandbox from
+  before the job's command starts, and ends the sandbox through it: after the job's own
+  process, after a cancel and at the run-time limit, in whatever session or process group
+  that process is. A job whose sandbox the daemon cannot hold does not start: exit code 127
+  and the line `slot: job <id>: the sandbox did not start: …`; the check of an order is then
+  refused with `service-failed`. While the daemon waits for what a job left, its log says so
+  once after 10 s (`slot: job <id>: what it left in its sandbox has not ended after 10 s; …`).
+  `slot serve --sandbox` needs Linux 5.3 or newer (`pidfd_open`), and does not start without.
 
 ## 0.66.1 — 2026-12-23
 

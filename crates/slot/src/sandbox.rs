@@ -11,13 +11,25 @@
 //! A job cannot delete, replace or install a program another build needs
 //! (`~/.cargo/bin`, `~/.rustup`, `/usr`), nor change another build's tree.
 //! `docs/design.md` § 27 names each writable path and its reason.
+//!
+//! The daemon holds the first process of each sandbox by a handle of the
+//! process, from before the job's command starts ([`Start`], [`First`]):
+//! with that process ends every process of the sandbox's pid namespace.
 
+use std::fs::{self, File};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::sys::signal::{Signal, killpg};
+use nix::unistd::Pid;
+use rustix::process::{PidfdFlags, pidfd_open, pidfd_send_signal};
 
+use crate::procstat;
 use crate::toolchain;
 
 /// Set in a sandboxed job's environment, so a build can tell.
@@ -112,6 +124,12 @@ impl Sandbox {
             fixed,
         };
         s.probe()?;
+        // The first process of each sandbox is held by a handle of the
+        // process: a system that gives none runs no job in a sandbox.
+        pidfd(std::process::id() as i32).context(
+            "--sandbox needs a handle of a process for each job, and this system gives none \
+             (`pidfd_open`, Linux 5.3)",
+        )?;
         Ok(s)
     }
 
@@ -309,13 +327,17 @@ impl Sandbox {
         }
     }
 
-    /// `argv` run in the sandbox: `bwrap`, its options, `--`, `argv`.
+    /// `argv` run in the sandbox: `bwrap`, its options, `--`, `argv`. The
+    /// options name the two pipes of the sandbox's start by their numbers,
+    /// so the line starts behind [`Start::launch`], which opens them.
     pub fn wrap(&self, job: &Job<'_>, argv: Vec<String>) -> Vec<String> {
         let s = |p: &Path| p.to_string_lossy().into_owned();
         let mut a: Vec<String> = std::iter::once(s(&self.bwrap))
             .chain(self.root())
             .chain(NAMESPACES.iter().map(|x| (*x).to_string()))
             .collect();
+        let pipes = ["--info-fd", INFO_FD, "--block-fd", BLOCK_FD];
+        a.extend(pipes.map(String::from));
         a.extend(["--tmpfs".into(), "/tmp".into()]);
         // Bound, then hidden, then the job's own bound again on top: a
         // writable checkout that holds the workspace root does not show the
@@ -418,48 +440,214 @@ const NAMESPACES: &[&str] = &[
     "--unshare-ipc",
 ];
 
-/// The start of one sandbox, where the daemon holds the first process of
-/// the sandbox before the job's command starts. Here it has no pipe:
-/// [`Start::launch`] leaves a line as it is, and [`Start::hold`] holds no
-/// process and says so.
+/// The descriptor at which `bwrap` has the pipe it names the first process
+/// of the sandbox on (`--info-fd`), as [`Start::launch`] opens it.
+const INFO_FD: &str = "8";
+
+/// The descriptor at which `bwrap` has the pipe it waits at before it
+/// starts the job's command (`--block-fd`).
+const BLOCK_FD: &str = "9";
+
+/// What [`Start::hold`] says of a job whose process ended and named no
+/// first process.
+const ENDED_UNNAMED: &str =
+    "the job's process ended before `bwrap` named the first process of the sandbox";
+
+/// The start of one sandbox: two pipes between the daemon and `bwrap`. On
+/// the one `bwrap` names the first process of the sandbox, the process
+/// every other process of the sandbox's pid namespace ends with. At the
+/// other it waits before it starts the job's command, until the daemon
+/// holds that process ([`Start::hold`]).
+///
+/// The daemon hands a job its standard input, output and error and no other
+/// descriptor. So `bwrap` starts behind a line of `/bin/sh` that opens the
+/// two pipes by the daemon's entry in `/proc` and then becomes `bwrap`
+/// ([`Start::launch`]). The pipes have no name in the file system. A job in
+/// a sandbox sees the `/proc` of its own pid namespace, where the daemon has
+/// no entry.
 #[derive(Debug)]
-pub struct Start;
+pub struct Start {
+    /// Where the daemon reads what `bwrap` names.
+    info_r: File,
+    /// The writing end of that pipe: the launcher opens it by this number.
+    info_w: OwnedFd,
+    /// The reading end of the pipe `bwrap` waits at: the launcher opens it
+    /// by this number.
+    block_r: OwnedFd,
+    /// Where the daemon writes the octet that lets the command start.
+    block_w: File,
+}
 
 impl Start {
-    /// The start of one sandbox.
+    /// The two pipes, open in this process alone: a process it starts does
+    /// not get them.
     pub fn new() -> std::io::Result<Self> {
-        Ok(Self)
+        let (info_r, info_w) = std::io::pipe()?;
+        let (block_r, block_w) = std::io::pipe()?;
+        Ok(Self {
+            info_r: File::from(OwnedFd::from(info_r)),
+            info_w: OwnedFd::from(info_w),
+            block_r: OwnedFd::from(block_r),
+            block_w: File::from(OwnedFd::from(block_w)),
+        })
     }
 
-    /// `argv`, the line the daemon starts.
+    /// `argv`, the line of [`Sandbox::wrap`], behind the line of `/bin/sh`
+    /// that opens the two pipes at the descriptors 8 and 9 and becomes the
+    /// program of `argv`.
     pub fn launch(&self, argv: Vec<String>) -> Vec<String> {
-        argv
+        let at = format!("/proc/{}/fd", std::process::id());
+        let (info, block) = (self.info_w.as_raw_fd(), self.block_r.as_raw_fd());
+        let open = format!("exec \"$@\" {INFO_FD}>{at}/{info} {BLOCK_FD}<{at}/{block}");
+        let mut line = vec!["/bin/sh".into(), "-c".into(), open, "sh".into()];
+        line.extend(argv);
+        line
     }
 
-    /// The first process of the sandbox that the process `job` starts: an
-    /// error, since none is held.
-    pub fn hold(self, _job: i32) -> Result<First, String> {
-        Err("the first process of the sandbox is not held".into())
+    /// Holds the first process of the sandbox that the process `job`
+    /// starts, and lets the job's command start then. `job` is a child of
+    /// this process that is not reaped and leads its process group.
+    ///
+    /// Waits until `bwrap` named the first process, or `job` has ended.
+    /// Takes a handle of the named process ([`First`]) and looks whether it
+    /// is a child of `job`. Only then the octet `bwrap` waits for is
+    /// written.
+    ///
+    /// An error says why no process is held: this system gives no handle of
+    /// a process, `job` ended before a process was named, or the named
+    /// process is no child of `job`. The process group of `job` has got
+    /// SIGKILL then, while `bwrap` waited at its pipe: the command has not
+    /// started, and does not start.
+    pub fn hold(mut self, job: i32) -> Result<First, String> {
+        let held = self.first(job);
+        if held.is_err() {
+            // Before the pipes close with `self`: at the end of its pipe
+            // `bwrap` goes on as at an octet. A process with SIGKILL pending
+            // does not come back from its read.
+            let _ = killpg(Pid::from_raw(job), Signal::SIGKILL);
+        }
+        held
+    }
+
+    /// The handle of the first process, with the octet written.
+    fn first(&mut self, job: i32) -> Result<First, String> {
+        use std::io::Write as _;
+        let own = pidfd(job).map_err(|e| format!("no handle of the job's process: {e}"))?;
+        let named = self.named(&own)?;
+        let first = First::of(named, job)?;
+        let go = self.block_w.write_all(b"\n");
+        go.map_err(|e| format!("the pipe `bwrap` waits at: {e}"))?;
+        Ok(first)
+    }
+
+    /// The number `bwrap` names as the first process of the sandbox. Waits
+    /// until it is there, or until the process behind `own`, the job's own,
+    /// has ended without it.
+    fn named(&mut self, own: &OwnedFd) -> Result<i32, String> {
+        use std::io::Read as _;
+        let mut said = Vec::new();
+        loop {
+            if let Some(pid) = child_pid(&said) {
+                return Ok(pid);
+            }
+            let told = {
+                let mut fds = [
+                    PollFd::new(self.info_r.as_fd(), PollFlags::POLLIN),
+                    PollFd::new(own.as_fd(), PollFlags::POLLIN),
+                ];
+                match poll(&mut fds, PollTimeout::NONE) {
+                    Ok(_) => fds[0].revents().is_some_and(|r| !r.is_empty()),
+                    Err(Errno::EINTR) => continue,
+                    Err(e) => return Err(format!("the pipe `bwrap` names on: {e}")),
+                }
+            };
+            if !told {
+                return Err(ENDED_UNNAMED.to_string());
+            }
+            let mut some = [0u8; 256];
+            match self.info_r.read(&mut some) {
+                Ok(n) if n > 0 => said.extend_from_slice(&some[..n]),
+                Ok(_) => return Err(ENDED_UNNAMED.to_string()),
+                Err(e) => return Err(format!("the pipe `bwrap` names on: {e}")),
+            }
+        }
     }
 }
 
-/// The first process of a job's sandbox, as the daemon holds it. Here it
-/// names no process: none gets a signal, and none has ended.
+/// The number behind `"child-pid":` in what `bwrap` wrote to its info pipe
+/// so far. `None` until something follows the number: then it is complete.
+fn child_pid(said: &[u8]) -> Option<i32> {
+    let said = std::str::from_utf8(said).ok()?;
+    let rest = said.split_once("\"child-pid\":")?.1.trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit())?;
+    rest[..end].parse().ok()
+}
+
+/// A handle of the process `pid` (a pidfd). It names that process and no
+/// other, whatever becomes of the number.
+fn pidfd(pid: i32) -> std::io::Result<OwnedFd> {
+    let pid = rustix::process::Pid::from_raw(pid.max(0));
+    let pid = pid.ok_or(std::io::ErrorKind::InvalidInput)?;
+    Ok(pidfd_open(pid, PidfdFlags::empty())?)
+}
+
+/// The first process of a job's sandbox, held by a handle of the process (a
+/// pidfd) that the daemon took before the job's command started. The handle
+/// names this process whatever the job does: in another session or process
+/// group, and when its number names another process. Every process of the
+/// sandbox's pid namespace has ended when this one has.
 #[derive(Debug)]
-pub struct First;
+pub struct First {
+    handle: OwnedFd,
+}
 
 impl First {
-    /// Sends the process SIGKILL.
-    pub fn kill(&self) {}
+    /// The process `pid` that `bwrap` named, when it is a child of the
+    /// process `parent`; an error says why not. `parent` is a child of this
+    /// process that is not reaped, so its number names it.
+    fn of(pid: i32, parent: i32) -> Result<Self, String> {
+        let named = format!("the first process {pid} of the sandbox");
+        let handle = pidfd(pid).map_err(|e| format!("{named} cannot be held: {e}"))?;
+        let first = Self { handle };
+        // The parent is read by the number. The handle says afterwards
+        // whether the number still names its process: then the line that
+        // was read is of that process.
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let child_of = procstat::parse_stat(pid, &stat).map(|p| p.ppid);
+        if first.number() != Some(pid) {
+            return Err(format!("{named} has ended"));
+        }
+        if child_of != Some(parent) {
+            return Err(format!("{named} is no child of the job's process {parent}"));
+        }
+        Ok(first)
+    }
 
-    /// Whether the process has ended, after a wait of at most `wait`.
-    pub fn ended_within(&self, _wait: Duration) -> bool {
-        false
+    /// The number of the process now; `None` once it was reaped.
+    fn number(&self) -> Option<i32> {
+        let fd = self.handle.as_raw_fd();
+        let info = fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
+        let pid = info.lines().find_map(|line| line.strip_prefix("Pid:"))?;
+        pid.trim().parse().ok().filter(|pid| *pid > 0)
+    }
+
+    /// Sends the process SIGKILL. With it ends every process of its pid
+    /// namespace.
+    pub fn kill(&self) {
+        let _ = pidfd_send_signal(&self.handle, rustix::process::Signal::KILL);
+    }
+
+    /// Whether the process has ended, after a wait of at most `wait`. The
+    /// wait ends when the process does.
+    pub fn ended_within(&self, wait: Duration) -> bool {
+        let ms = u16::try_from(wait.as_millis()).unwrap_or(u16::MAX);
+        let mut fds = [PollFd::new(self.handle.as_fd(), PollFlags::POLLIN)];
+        poll(&mut fds, ms).is_ok_and(|ready| ready > 0)
     }
 
     /// Whether the process has ended.
     pub fn ended(&self) -> bool {
-        false
+        self.ended_within(Duration::ZERO)
     }
 }
 
@@ -858,6 +1046,17 @@ mod tests {
         let (info, block) = line[2].split_once(" 9<").unwrap_or_default();
         let info = info.strip_prefix("exec \"$@\" 8>").unwrap_or_default();
         assert!(info.starts_with(&at) && block.starts_with(&at), "{line:?}");
+    }
+
+    /// The first process is read from what `bwrap` wrote when its number is
+    /// complete: something follows it.
+    #[test]
+    fn the_first_process_is_read_when_its_number_is_complete() {
+        let whole = b"{\n    \"child-pid\": 4711,\n    \"ipc-namespace\": 4026532001\n}\n";
+        assert_eq!(child_pid(whole), Some(4711));
+        assert_eq!(child_pid(b"{ \"child-pid\": 12 }\n"), Some(12));
+        assert_eq!(child_pid(b"{\n    \"child-pid\": 47"), None);
+        assert_eq!(child_pid(b"{\n    \"child"), None);
     }
 
     /// The longest wait of a test for the end of a process that got SIGKILL.

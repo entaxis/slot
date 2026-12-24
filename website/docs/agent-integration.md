@@ -205,10 +205,11 @@ priority = "low"
   a daemon that [runs every job in a sandbox](remote-builds.md#run-every-job-in-a-sandbox): under
   a daemon without one the service stays off. A check in the sandbox writes its copy of the
   commit and no directory above it, also when the daemon's state directory lies in a git
-  checkout. A process it left running has ended when the check is answered. With `HOME` in its
-  `env`, a check in the sandbox can write cargo's download caches (`~/.cargo/registry`,
-  `~/.cargo/git`). `false` lets the check run as the daemon's user where the daemon has no
-  sandbox.
+  checkout. A process it left running has ended when the check is answered. A check whose
+  sandbox does not start has no result: the order is refused with `service-failed`, and the
+  daemon's standard error says why. With `HOME` in its `env`, a check in the sandbox can write
+  cargo's download caches (`~/.cargo/registry`, `~/.cargo/git`). `false` lets the check run as
+  the daemon's user where the daemon has no sandbox.
 - With `slot serve --memory-max`, `systemd-run --user` starts the command of a check in its
   scope. It gets the daemon's `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` to find the user
   bus; the command starts without them unless `env` names them.

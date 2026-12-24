@@ -1976,19 +1976,41 @@ checkout that holds the workspace root does not bring the other workspaces back.
   `bwrap` and the job share (no `--new-session`, no `--die-with-parent`: the latter fires when the
   daemon's spawning thread ends or the daemon re-executes on reload, and would kill jobs a
   handover passes on).
+- The start of a job (`sandbox::Start`): the daemon holds bwrap's init by a handle of the
+  process (a pidfd, `sandbox::First`) from before the job's command starts. `bwrap` gets two
+  pipes for it: on `--info-fd` it names its init (`child-pid`), and at `--block-fd` it waits
+  before it starts the command. The daemon reads the number, opens the handle, looks whether
+  that process is a child of the job's own process (the outer `bwrap`, an unreaped child of
+  the daemon, so its number names it) and then writes the octet `bwrap` waits for. The handle
+  names its process and no other, in whatever session or process group that process is and
+  whatever becomes of its number. A sandbox that is not held does not start: the job's process
+  group gets SIGKILL while `bwrap` waits at its pipe, and the job ends with exit code 127 and
+  the line `slot: job <id>: the sandbox did not start: …` (the job's process ended before it
+  named a process, the named process is no child of it, the system gave no handle), with what
+  `bwrap` wrote to its standard error behind it. The check of an order has no result then
+  (`service-failed`). Until the handle is held the job has no process in the daemon's table,
+  so a handover waits for it. The daemon hands a job its standard input, output and error and
+  no other descriptor, so `bwrap` starts behind a line of `/bin/sh` that opens the two pipes
+  by the daemon's entry in `/proc` and becomes `bwrap`
+  (`exec "$@" 8>/proc/<daemon>/fd/<n> 9</proc/<daemon>/fd/<m>`). The pipes are anonymous and
+  closed in every other process the daemon starts; they have no name in the file system, and
+  a job in a sandbox sees the `/proc` of its own pid namespace, where the daemon has no
+  entry. `slot serve --sandbox` does not start on a system without `pidfd_open` (Linux 5.3).
 - The end of a job (`end_left`): when the job's own process has ended and before the daemon
-  reaps it, the daemon takes every other process of the job's group that has not ended by its
-  open directory in `/proc`, sends SIGKILL to the group and waits until each of them is a
-  zombie or gone. Until the job's process is reaped, its number names that group and no
-  other; an open directory names its process or none. bwrap's init is in the group, and the
-  kernel ends every process of the namespace before init has ended, so no process of the
-  sandbox is left when the job is finished: its output is read to the end, the check of an
-  order is answered and its copy is used again only after that. After a cancel or the
-  run-time limit the daemon's SIGTERM and, 5 s later, its SIGKILL to the group end them, and
-  the daemon waits the same way. A daemon whose jobs a handover took signals none: the job's
-  process stays an unreaped child of the same pid, and the next image does this when it
-  reaps it. `bwrap` gets no descriptor for this (`--sync-fd`, `--info-fd`,
-  `--json-status-fd`): the daemon hands a job its standard input, output and error alone.
+  reaps it, the daemon sends SIGKILL through the handle and waits until the handle says that
+  its process has ended. The kernel ends every process of the namespace before init has
+  ended, so no process of the sandbox is left when the job is finished: its output is read to
+  the end, the check of an order is answered and its copy is used again only after that.
+  Beside the handle the daemon takes every other process of the job's group that has not
+  ended by its open directory in `/proc`, sends SIGKILL to the group and waits until each of
+  them is a zombie or gone. Until the job's process is reaped, its number names that group
+  and no other; an open directory names its process or none. After a cancel or the run-time
+  limit the daemon's SIGTERM to the group and, 5 s later, its SIGKILL to the group and through
+  the handle end them, and the daemon waits the same way. The wait has no bound; after 10 s
+  the daemon's log says once `slot: job <id>: what it left in its sandbox has not ended after
+  10 s; the job ends when it has`. A daemon whose jobs a handover took signals none: the
+  job's process stays an unreaped child of the same pid, and the next image does this when it
+  reaps it, by the job's group.
 - `SLOT_SANDBOX=bwrap` in the job's environment says it is sandboxed.
 
 **Fixed paths** (`--sandbox-fixed-paths`, off by default). A compile cache keys a unit by what

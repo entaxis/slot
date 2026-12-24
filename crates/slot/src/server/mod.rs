@@ -58,6 +58,7 @@ use crate::procstat::{self, Proc, Snapshot, Tracker};
 use crate::proto::{Frame, Request};
 use crate::rewrite::Rewriter;
 use crate::run_limit;
+use crate::sandbox::First;
 use crate::toolchain::{self, Context};
 use crate::types::{
     Event, HeadroomBase, HostCensus, Job, JobState, LOCAL_NODE, LiveJob, Node, NodeKind, NodeState,
@@ -365,6 +366,10 @@ struct Live {
     rewrite: Vec<(String, String)>,
     /// Exit code and CPU seconds once reaped.
     exited: Option<handover::Exited>,
+    /// The first process of the job's sandbox, held from before the job's
+    /// command started ([`crate::sandbox::First`]). `None` for a job that
+    /// runs in no sandbox.
+    first: Option<Arc<First>>,
     /// The client connection.
     conn: Option<u64>,
     /// Queued and at the gate of its cargo target directory
@@ -704,31 +709,86 @@ fn after_no_room(e: &std::io::Error) -> &'static str {
 /// The longest pause between two looks at the processes a job left.
 const LEFT_PAUSE: Duration = Duration::from_millis(50);
 
-/// Ends what a job in a sandbox left behind it, and returns when it has
-/// ended. Called when the job's own process has ended and is not reaped
+/// How long [`end_left`] waits before the daemon's log says that it waits.
+const LEFT_SAID: Duration = Duration::from_secs(10);
+
+/// Ends what the job `job` in a sandbox left behind it, and returns when it
+/// has ended. Called when the job's own process has ended and is not reaped
 /// yet: it leads the process group `group`, and until it is reaped that
 /// number names its group and no other.
 ///
-/// Every other process of the group that has not ended is taken by its
-/// open directory in `/proc` ([`procstat::Held`]), then the group gets
-/// SIGKILL. `bwrap` keeps the first process of the sandbox's pid namespace
-/// in the group of the job, and the kernel ends every process of a pid
-/// namespace, also one in a session of its own, before the first process of
-/// the namespace has ended. So when the taken processes have ended, no
-/// process of the sandbox is left.
+/// `first` is the first process of the sandbox's pid namespace, held by a
+/// handle from before the job's command started
+/// ([`crate::sandbox::First`]): the handle names that process in whatever
+/// session or process group it is. It gets SIGKILL through the handle. The
+/// kernel ends every process of a pid namespace before the first process of
+/// the namespace has ended. So when the handle says that its process has
+/// ended, no process of the sandbox is left.
+///
+/// Beside it, every other process of the group that has not ended is taken
+/// by its open directory in `/proc` ([`procstat::Held`]), the group gets
+/// SIGKILL, and the taken processes are waited for too. A job without a
+/// handle, which a daemon that took none started, ends by its group alone.
 ///
 /// With `asked` the daemon asked the group to end, for a cancel or the
-/// run-time limit, and sends SIGKILL itself when its grace is over: then
-/// the processes are waited for here and not signalled.
-fn end_left(group: i32, asked: &AtomicBool) {
+/// run-time limit, and sends both signals itself when its grace is over:
+/// then the processes are waited for here and not signalled.
+///
+/// The wait has no bound. After [`LEFT_SAID`] the daemon's log names the
+/// job once.
+fn end_left(job: i64, group: i32, first: Option<&First>, asked: &AtomicBool) {
     let left = procstat::group_members(group);
     if !asked.load(Ordering::Relaxed) {
         let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+        if let Some(first) = first {
+            first.kill();
+        }
     }
+    let begun = Instant::now();
+    let mut said = false;
     let mut pause = Duration::from_millis(1);
-    while !left.iter().all(procstat::Held::ended) {
-        std::thread::sleep(pause);
+    loop {
+        let first = first.filter(|first| !first.ended());
+        if first.is_none() && left.iter().all(procstat::Held::ended) {
+            return;
+        }
+        if !said && begun.elapsed() >= LEFT_SAID {
+            said = true;
+            eprintln!(
+                "slot: job {job}: what it left in its sandbox has not ended after {} s; the \
+                 job ends when it has",
+                LEFT_SAID.as_secs()
+            );
+        }
+        // The pause is over at once when the first process ends.
+        if let Some(first) = first {
+            first.ended_within(pause);
+        } else {
+            std::thread::sleep(pause);
+        }
         pause = (pause * 2).min(LEFT_PAUSE);
+    }
+}
+
+/// Ends the process `child` of a job whose sandbox did not start: its
+/// process group gets SIGKILL and the process is reaped. Returns what the
+/// process wrote to its standard error by then, behind a line feed.
+fn unstarted(mut child: std::process::Child) -> String {
+    let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
+    let _ = child.wait();
+    let mut said = Vec::new();
+    if let Some(err) = child.stderr.take() {
+        let mut err = File::from(OwnedFd::from(err));
+        if unblocked(&err) {
+            let _ = err.read_to_end(&mut said);
+        }
+    }
+    let said = String::from_utf8_lossy(&said);
+    let said = said.trim_end();
+    if said.is_empty() {
+        String::new()
+    } else {
+        format!("\n{said}")
     }
 }
 
@@ -1920,6 +1980,7 @@ impl Server {
                     pumps,
                     rewrite,
                     exited: r.exited,
+                    first: None,
                     conn: conn.map(|a| a.id),
                     target_wait: false,
                     // The job record carries its limit and its start: the
@@ -2683,6 +2744,7 @@ impl Server {
                     pumps: Vec::new(),
                     rewrite: vec![(from.clone(), to.clone())],
                     exited: None,
+                    first: None,
                     conn,
                     target_wait: false,
                     overdue: watch::Sender::new(false),
@@ -3097,6 +3159,8 @@ impl Server {
             msg: Some(msg),
             note_wait: false,
         };
+        // The start of the job's sandbox, until its first process is held.
+        let mut start = None;
         // Inside the memory scope: `systemd-run` needs the user bus, which
         // the sandbox hides.
         if let Some(sandbox) = &self.cfg.sandbox {
@@ -3135,7 +3199,18 @@ impl Server {
                 return self.finish(id, &tx, failed(why)).ok();
             }
             sandbox.prepare(&job);
-            argv = sandbox.wrap(&job, argv);
+            // The daemon holds the first process of the sandbox before the
+            // job's command starts: `bwrap` names it on one pipe and waits
+            // at another, and the line in front of it opens both for it.
+            let held = match crate::sandbox::Start::new() {
+                Ok(held) => held,
+                Err(e) => {
+                    let msg = format!("slot: the pipes of the job's sandbox: {e}");
+                    return self.finish(id, &tx, failed(msg)).ok();
+                }
+            };
+            argv = held.launch(sandbox.wrap(&job, argv));
+            start = Some(held);
         }
         // A synced cargo job in a tree view (`--tree-view`, `crate::view`):
         // every tree of its repository builds at the same two paths, so the
@@ -3333,6 +3408,34 @@ impl Server {
         // With it goes the daemon's end of the job's standard input.
         drop(cmd);
         let pid = child.id() as i32;
+        // A job in a sandbox: the first process of the sandbox is held, and
+        // then its command starts. Before that the job has no process in
+        // the table, so a handover waits for it. A sandbox that is not held
+        // has ended with its process group, and the job has no result.
+        let mut first = None;
+        if let Some(start) = start {
+            let hold = tokio::task::spawn_blocking(move || start.hold(pid));
+            tokio::pin!(hold);
+            let held = tokio::select! {
+                held = &mut hold => held,
+                // The client went, or `slot cancel` ended the job, while
+                // its sandbox started: the start ends with the group.
+                () = client_gone(gone.clone()) => {
+                    let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
+                    hold.await
+                }
+            };
+            let held = held.unwrap_or_else(|e| Err(format!("no thread to hold it on: {e}")));
+            match held {
+                Ok(held) => first = Some(Arc::new(held)),
+                Err(why) => {
+                    let ended = tokio::task::spawn_blocking(move || unstarted(child));
+                    let said = ended.await.unwrap_or_default();
+                    let msg = format!("slot: job {id}: the sandbox did not start: {why}{said}");
+                    return self.finish(id, &tx, failed(msg)).ok();
+                }
+            }
+        }
         let pipes = [
             child.stdout.take().map(OwnedFd::from),
             child.stderr.take().map(OwnedFd::from),
@@ -3364,6 +3467,7 @@ impl Server {
             let mut seeded_from = None;
             if let Some(l) = g.active.get_mut(&id) {
                 l.pid = Some(pid);
+                l.first = first;
                 l.job.started_ms = now_ms();
                 l.job.limit_s = limit_s;
                 l.job.state = JobState::Running;
@@ -3404,9 +3508,9 @@ impl Server {
         done
     }
 
-    /// Waits for job `id`'s process `pid` (or kills its group when the
-    /// client goes away), lets its output drain and finishes it. `None`
-    /// when a handover took the job first.
+    /// Waits for job `id`'s process `pid` (or kills its group, and the first
+    /// process of its sandbox, when the client goes away), lets its output
+    /// drain and finishes it. `None` when a handover took the job first.
     async fn supervise(
         self: &Arc<Self>,
         id: i64,
@@ -3421,9 +3525,11 @@ impl Server {
         let told = Arc::clone(&asked);
         let wait = tokio::task::spawn_blocking(move || s.reap(id, pid, &told));
         tokio::pin!(wait);
-        let overdue = {
+        let (overdue, first) = {
             let g = self.inner.lock().expect("server lock");
-            g.active.get(&id).map(|l| l.overdue.subscribe())
+            let l = g.active.get(&id);
+            let first = l.and_then(|l| l.first.clone());
+            (l.map(|l| l.overdue.subscribe()), first)
         };
         let mut cancelled = false;
         // A job past its run-time limit ends the way a cancelled one does.
@@ -3444,6 +3550,11 @@ impl Server {
                 r
             } else {
                 let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
+                // The first process of the job's sandbox, in whatever
+                // process group it is.
+                if let Some(first) = &first {
+                    first.kill();
+                }
                 wait.await
             }
         };
@@ -3536,9 +3647,13 @@ impl Server {
         // ended before the job is reaped and finished. A daemon whose jobs
         // a handover took signals none of them: the next one finds the
         // job's process ended, and does it.
-        let handed_over = self.inner.lock().expect("server lock").handing_over;
+        let (handed_over, first) = {
+            let g = self.inner.lock().expect("server lock");
+            let first = g.active.get(&id).and_then(|l| l.first.clone());
+            (g.handing_over, first)
+        };
         if self.cfg.sandbox.is_some() && !handed_over {
-            end_left(pid, asked);
+            end_left(id, pid, first.as_deref(), asked);
         }
         let mut g = self.inner.lock().expect("server lock");
         if g.handing_over {
