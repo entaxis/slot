@@ -542,6 +542,9 @@ struct Options {
     args: Vec<String>,
     /// Where the daemon's web view listens; `None` is a daemon without it.
     http: Option<SocketAddr>,
+    /// The address of the service in the settings; `None` is a port of this
+    /// machine that is free.
+    listen: Option<SocketAddr>,
 }
 
 impl Options {
@@ -587,6 +590,12 @@ impl Options {
     fn web(mut self) -> Self {
         let bind = TcpListener::bind("127.0.0.1:0").unwrap();
         self.http = Some(bind.local_addr().unwrap());
+        self
+    }
+
+    /// With `addr` as the address of the service in the settings.
+    fn at(mut self, addr: SocketAddr) -> Self {
+        self.listen = Some(addr);
         self
     }
 }
@@ -738,9 +747,10 @@ impl Service {
         let (parent, commit) = tree(&root);
         let files = tls::Files::in_dir(&root.join("tls"));
         tls::generate(&files, CALLER).expect("the test's certificates");
-        let bind = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = bind.local_addr().unwrap();
-        drop(bind);
+        let addr = options.listen.unwrap_or_else(|| {
+            let bind = TcpListener::bind("127.0.0.1:0").unwrap();
+            bind.local_addr().unwrap()
+        });
         let text = settings(&root, addr, &files, checks, &options);
         std::fs::write(root.join("orders.toml"), text).unwrap();
         arrange(&root, &files);
@@ -3500,4 +3510,32 @@ fn a_link_with_the_name_of_the_count_at_the_start_is_replaced_and_not_written() 
     let kept = std::fs::symlink_metadata(&count).unwrap();
     assert!(kept.is_file(), "{kept:?}");
     assert_eq!(std::fs::read_to_string(&count).unwrap(), "0\n");
+}
+
+/// The settings name port 0: the system gives the service a free port, the
+/// daemon says on its standard error which one, and a caller orders a check
+/// there.
+#[test]
+fn a_service_on_port_0_says_the_port_the_system_gave_it() {
+    let zero = Options::default().at("127.0.0.1:0".parse().unwrap());
+    let s = Service::start_with(&[("noted", NOTED)], zero, |_, _| {});
+    let said = || {
+        let log = s.log();
+        // Whole lines alone: the daemon may be writing its last one.
+        let (whole, _) = log.rsplit_once('\n')?;
+        let mut lines = whole.lines();
+        let addr = lines.find_map(|l| l.strip_prefix("slot: orders: listening on "))?;
+        addr.parse::<SocketAddr>().ok()
+    };
+    s.until("the service to say where it listens", || said().is_some());
+    let addr = said().unwrap();
+    assert_ne!(addr.port(), 0, "{}", s.log());
+    let stream = tls::connect(addr, &s.tls).expect("TLS to the service");
+    let mut caller = Caller {
+        stream,
+        pending: Vec::new(),
+    };
+    let answer = caller.ask(&check("o-1", "t1", &s.commit, "noted"));
+    let want = ended("check", "o-1", 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&answer), want, "{}", s.log());
 }
