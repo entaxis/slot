@@ -62,7 +62,9 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
           # Static binaries, for a host with an older glibc or none. rustc links them with the
-          # musl it ships for the target: the runner needs no musl package.
+          # musl it ships for the target. A dependency with a C part (`ring`) needs a C compiler
+          # for the target as well: `musl-gcc` of the runner's package `musl-tools`, which a
+          # step below installs and the build step names to the `cc` crate.
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-22.04
           - target: aarch64-unknown-linux-musl
@@ -85,10 +87,17 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: "22"
+      - name: Install the C compiler of a musl target
+        if: endsWith(matrix.target, '-musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build the web UI, then build and smoke-test slot
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          # The `cc` crate reads the C compiler of a target in CC_<target>, the target's
+          # hyphens written as underscores. A gnu target reads neither of the two.
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
           set -euo pipefail
           (cd ui && pnpm install --frozen-lockfile && pnpm build)

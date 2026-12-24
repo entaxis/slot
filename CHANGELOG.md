@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- The release workflow builds the two static archives (`x86_64-unknown-linux-musl`,
+  `aarch64-unknown-linux-musl`) again. Since the order service slot depends on `ring`, whose C
+  and assembly part needs a C compiler for the target: the workflow installs the package
+  `musl-tools` on the runners of the musl targets and names its `musl-gcc` to the `cc` crate
+  (`CC_x86_64_unknown_linux_musl`, `CC_aarch64_unknown_linux_musl`). Without the two, the build
+  of a musl target stopped in the build script of `ring` with `failed to find tool
+  "x86_64-linux-musl-gcc"`.
+- `gate.yml` has a second check, `static-binary`: for a change to the code it builds `slot` for
+  `x86_64-unknown-linux-musl` with the release's rustc, C compiler, build command and runner, and
+  proves the binary static (`.github/scripts/static-binary.sh`). A static build that fails shows
+  on the pull request, before a tag. A change of prose or of the docs site alone passes the
+  check without building.
+
 ## 0.67.0 — 2026-12-24
 
 - A program can order a named check on one commit of a tree and read the result with the job:

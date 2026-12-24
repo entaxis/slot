@@ -111,6 +111,37 @@ fn steps(rel: &str) -> Vec<Step> {
     out
 }
 
+/// The jobs of a workflow that have steps, in the file's order.
+fn jobs(steps: &[Step]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for step in steps {
+        if out.last() != Some(&step.job) {
+            out.push(step.job.clone());
+        }
+    }
+    out
+}
+
+/// The lines of one job of a workflow: from the line after `  <job>:` to the next job.
+fn job_lines(rel: &str, job: &str) -> Vec<String> {
+    let text = read(rel);
+    let head = format!("  {job}:");
+    text.lines()
+        .skip_while(|l| *l != head)
+        .skip(1)
+        .take_while(|l| l.starts_with("    ") || l.trim().is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// A setting of a job itself, such as `runs-on`.
+fn job_value(rel: &str, job: &str, key: &str) -> Option<String> {
+    let prefix = format!("    {key}: ");
+    job_lines(rel, job)
+        .iter()
+        .find_map(|l| l.strip_prefix(prefix.as_str()).map(str::to_string))
+}
+
 #[test]
 fn rust_toolchain_pins_one_exact_rustc_with_rustfmt_and_clippy() {
     let text = read("rust-toolchain.toml");
@@ -347,30 +378,39 @@ fn required_checks_keep_their_names_and_skip_from_inside() {
         "pages.yml: the job keeps the name `Build documentation`"
     );
 
+    // Every job decides for itself: a job reads no step of another one.
     for rel in [".github/workflows/gate.yml", ".github/workflows/pages.yml"] {
-        let steps = steps(rel);
-        let checkout = &steps[0];
-        assert!(
-            checkout
-                .value("uses")
-                .is_some_and(|u| u.starts_with("actions/checkout@"))
-                && checkout.has("fetch-depth: 2"),
-            "{rel}: the checkout fetches the merge commit's parents (fetch-depth: 2)"
-        );
-        let scope = &steps[1];
-        assert!(
-            scope.has("id: scope")
-                && scope.has("EVENT: ${{ github.event_name }}")
-                && scope.has(SCOPE_RUN),
-            "{rel}: the second step is `id: scope`, running `{SCOPE_RUN}` with EVENT set"
-        );
-        for step in &steps[2..] {
-            let cond = step.value("if").unwrap_or_default();
+        let all = steps(rel);
+        for job in jobs(&all) {
+            let steps: Vec<&Step> = all.iter().filter(|s| s.job == job).collect();
             assert!(
-                cond.contains("steps.scope.outputs.scope"),
-                "{rel}: every step after the decision depends on it: {:?}",
-                step.lines.first()
+                steps.len() > 2,
+                "{rel}, job {job}: a checkout, the decision and what depends on it"
             );
+            let checkout = steps[0];
+            assert!(
+                checkout
+                    .value("uses")
+                    .is_some_and(|u| u.starts_with("actions/checkout@"))
+                    && checkout.has("fetch-depth: 2"),
+                "{rel}, job {job}: the checkout fetches the merge commit's parents (fetch-depth: 2)"
+            );
+            let scope = steps[1];
+            assert!(
+                scope.has("id: scope")
+                    && scope.has("EVENT: ${{ github.event_name }}")
+                    && scope.has(SCOPE_RUN),
+                "{rel}, job {job}: the second step is `id: scope`, running `{SCOPE_RUN}` with \
+                 EVENT set"
+            );
+            for step in &steps[2..] {
+                let cond = step.value("if").unwrap_or_default();
+                assert!(
+                    cond.contains("steps.scope.outputs.scope"),
+                    "{rel}, job {job}: every step after the decision depends on it: {:?}",
+                    step.lines.first()
+                );
+            }
         }
     }
 
@@ -413,6 +453,160 @@ fn required_checks_keep_their_names_and_skip_from_inside() {
             cond.contains("steps.scope.outputs.scope != 'none'"),
             "pages.yml: a planning-only change skips {:?}",
             step.lines.first()
+        );
+    }
+}
+
+const GATE: &str = ".github/workflows/gate.yml";
+
+/// The job of `gate.yml` that builds the static binary. Its id is the name of its check.
+const STATIC_JOB: &str = "static-binary";
+
+/// The musl target that job builds: the one of a release that the gate's runner can run.
+const GATE_MUSL_TARGET: &str = "x86_64-unknown-linux-musl";
+
+/// The condition of a step that runs for a change to the code and for no other.
+const CODE_ONLY: &str = "steps.scope.outputs.scope == 'code'";
+
+/// The command that builds the release binary of one target, in `release.yml` and in the
+/// job of `gate.yml` that builds the static binary.
+const BUILD: &str = r#"cargo build --locked --release --bin slot --target "$TARGET""#;
+
+/// The C compiler of a musl target: the wrapper the package `musl-tools` installs.
+const MUSL_CC: &str = "musl-gcc";
+
+/// The variable in which the `cc` crate reads the C compiler of one target: `CC_` and the
+/// target, its hyphens written as underscores.
+fn cc_variable(target: &str) -> String {
+    format!("CC_{}", target.replace('-', "_"))
+}
+
+/// Whether a step installs the package `musl-tools`.
+fn installs_musl_tools(step: &Step) -> bool {
+    step.lines
+        .iter()
+        .any(|l| l.contains("apt-get install") && l.split_whitespace().any(|w| w == "musl-tools"))
+}
+
+/// A change to the code builds the static binary of one musl target and proves it static
+/// before the merge, the way a release builds it after the tag: with the rustc of
+/// `rust-toolchain.toml`, the same C compiler under the same name, the same build command
+/// and the release's runner. Without this job, a dependency that needs a C compiler for
+/// the musl target first fails in the release of a tag. A change of prose or of the docs
+/// site alone passes the job without building.
+#[test]
+fn the_gate_builds_the_static_binary_and_proves_it_static_on_a_change_to_the_code() {
+    let all = steps(GATE);
+    let proofs: Vec<&Step> = all
+        .iter()
+        .filter(|s| s.contains("static-binary.sh"))
+        .collect();
+    assert_eq!(
+        proofs.len(),
+        1,
+        "gate.yml: one step runs `.github/scripts/static-binary.sh` on a {GATE_MUSL_TARGET} \
+         binary that its job built"
+    );
+    assert_eq!(
+        jobs(&all),
+        ["gate", STATIC_JOB],
+        "gate.yml: the jobs are `gate` and `{STATIC_JOB}`, each named by its id"
+    );
+    assert_eq!(
+        proofs[0].job, STATIC_JOB,
+        "gate.yml: the static binary is built beside the job `gate`, not in it"
+    );
+
+    let (_, runner) = release_matrix()
+        .into_iter()
+        .find(|(target, _)| target == GATE_MUSL_TARGET)
+        .unwrap_or_else(|| panic!("release.yml: the package matrix builds {GATE_MUSL_TARGET}"));
+    assert_eq!(
+        job_value(GATE, STATIC_JOB, "runs-on"),
+        Some(runner),
+        "gate.yml, job {STATIC_JOB}: runs on the runner that builds {GATE_MUSL_TARGET} for a \
+         release"
+    );
+    let timeout = job_value(GATE, STATIC_JOB, "timeout-minutes");
+    assert!(
+        timeout
+            .as_deref()
+            .is_some_and(|t| t.parse::<u32>().is_ok_and(|minutes| minutes > 0)),
+        "gate.yml, job {STATIC_JOB}: has a timeout in minutes: {timeout:?}"
+    );
+    for line in job_lines(GATE, STATIC_JOB) {
+        assert!(
+            !line.contains("secrets."),
+            "gate.yml, job {STATIC_JOB}: reads no secret: `{}`",
+            line.trim()
+        );
+    }
+
+    // The first two steps, the checkout and the decision, are held by
+    // `required_checks_keep_their_names_and_skip_from_inside`.
+    let steps: Vec<&Step> = all.iter().filter(|s| s.job == STATIC_JOB).collect();
+    for step in steps.iter().skip(2) {
+        assert_eq!(
+            step.value("if"),
+            Some(CODE_ONLY),
+            "gate.yml, job {STATIC_JOB}: only a change to the code runs {:?}",
+            step.lines.first()
+        );
+    }
+    let rustc = steps
+        .iter()
+        .find(|s| {
+            s.value("uses")
+                .is_some_and(|u| u.starts_with("dtolnay/rust-toolchain@"))
+        })
+        .unwrap_or_else(|| panic!("gate.yml, job {STATIC_JOB}: installs a rustc"));
+    let targets = format!("targets: {GATE_MUSL_TARGET}");
+    assert!(
+        rustc.has(TOOLCHAIN_FROM_FILE) && rustc.has(&targets),
+        "gate.yml, job {STATIC_JOB}: installs the rustc of rust-toolchain.toml with `{targets}`"
+    );
+
+    let at = |text: &str| -> usize {
+        let found: Vec<usize> = (0..steps.len())
+            .filter(|i| steps[*i].contains(text))
+            .collect();
+        assert_eq!(
+            found.len(),
+            1,
+            "gate.yml, job {STATIC_JOB}: one step holds `{text}`"
+        );
+        found[0]
+    };
+    let build = at(BUILD);
+    let proof = at(r#"sh .github/scripts/static-binary.sh "$bin""#);
+    assert!(
+        steps[..build].iter().any(|s| installs_musl_tools(s)),
+        "gate.yml, job {STATIC_JOB}: a step before the build installs the package `musl-tools`"
+    );
+    let target = format!("TARGET: {GATE_MUSL_TARGET}");
+    let named = format!("{}: {MUSL_CC}", cc_variable(GATE_MUSL_TARGET));
+    assert!(
+        steps[build].has(&target) && steps[build].has(&named),
+        "gate.yml, job {STATIC_JOB}: the build step builds {GATE_MUSL_TARGET} and names its C \
+         compiler to the `cc` crate as the release does (`{target}`, `{named}`)"
+    );
+    assert!(
+        steps[proof].has(&target) && steps[proof].has(r#"bin="target/$TARGET/release/slot""#),
+        "gate.yml, job {STATIC_JOB}: the proof reads the binary the build wrote"
+    );
+    assert!(
+        build <= proof,
+        "gate.yml, job {STATIC_JOB}: the proof runs after the build"
+    );
+    if build == proof {
+        let lines: Vec<&str> = steps[proof].lines.iter().map(|l| l.trim()).collect();
+        let built = lines.iter().position(|l| l.starts_with("cargo build "));
+        let proven = lines
+            .iter()
+            .position(|l| l.starts_with("sh .github/scripts/static-binary.sh "));
+        assert!(
+            built.is_some() && built < proven,
+            "gate.yml, job {STATIC_JOB}: the proof runs after `cargo build` in its step"
         );
     }
 }
@@ -553,12 +747,14 @@ fn the_release_builds_smoke_tests_and_packages_four_targets() {
 fn the_release_proves_each_musl_binary_static_and_runs_it_in_alpine() {
     let steps = package_steps();
     let proofs: Vec<usize> = (0..steps.len())
-        .filter(|i| steps[*i].value("if") == Some(MUSL_ONLY))
+        .filter(|i| {
+            steps[*i].value("if") == Some(MUSL_ONLY) && steps[*i].contains("static-binary.sh")
+        })
         .collect();
     assert_eq!(
         proofs.len(),
         1,
-        "release.yml, job package: one step has `if: {MUSL_ONLY}`"
+        "release.yml, job package: one step with `if: {MUSL_ONLY}` runs static-binary.sh"
     );
     let proof = &steps[proofs[0]];
     let build = place(
@@ -615,6 +811,53 @@ fn the_release_proves_each_musl_binary_static_and_runs_it_in_alpine() {
             line.trim()
         );
     }
+}
+
+/// A dependency with a C part (`ring`) is compiled for a musl target by a C compiler for
+/// that target. The runner has one once the package `musl-tools` is installed, and the
+/// `cc` crate takes it where `CC_<target>` names it. A musl target built without the two
+/// stops in that dependency's build script (`failed to find tool "x86_64-linux-musl-gcc"`).
+#[test]
+fn the_release_builds_each_musl_target_with_the_c_compiler_of_musl_tools() {
+    let musl: Vec<String> = release_matrix()
+        .into_iter()
+        .map(|(target, _)| target)
+        .filter(|target| target.ends_with("-musl"))
+        .collect();
+    assert_eq!(
+        musl.len(),
+        2,
+        "release.yml: the package matrix builds two musl targets: {musl:?}"
+    );
+    let steps = package_steps();
+    let build = place(&steps, BUILD);
+    let mut missing: Vec<String> = Vec::new();
+    match steps[..build].iter().find(|s| installs_musl_tools(s)) {
+        None => missing
+            .push("a step before the build that installs the package `musl-tools`".to_string()),
+        Some(install) => {
+            let cond = install.value("if");
+            assert!(
+                cond.is_none_or(|c| c == MUSL_ONLY),
+                "release.yml, job package: every musl target installs `musl-tools`, but the \
+                 step has `if: {}`",
+                cond.unwrap_or_default()
+            );
+        }
+    }
+    for target in &musl {
+        let named = format!("{}: {MUSL_CC}", cc_variable(target));
+        if !steps[build].has(&named) {
+            missing.push(format!(
+                "`{named}` in the `env:` of the build step, the C compiler of {target} as the \
+                 `cc` crate reads it"
+            ));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "release.yml, job package: the musl targets {musl:?} are built without {missing:#?}"
+    );
 }
 
 /// The bundle job fails when an archive of a release target is missing, and writes

@@ -60,3 +60,45 @@ jobs:
       - name: Run the docs checks, without the code's build and tests
         if: steps.scope.outputs.scope == 'docs'
         run: task site && task site-ux
+
+  # A release carries static binaries, and only the release of a tag built one. This job builds
+  # the x86_64 one for every change to the code, with the release's rustc, C compiler, build
+  # command and runner: a static build that fails shows before the merge, not after the tag.
+  # The web UI is not built; the binary then serves a placeholder page.
+  static-binary:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Decide which checks this change needs
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+        run: sh .github/scripts/pr-scope.sh "$EVENT" >> "$GITHUB_OUTPUT"
+      - name: Read the rustc pinned in rust-toolchain.toml
+        id: rustc
+        if: steps.scope.outputs.scope == 'code'
+        run: sed -n 's/^channel = "\(.*\)"$/channel=\1/p' rust-toolchain.toml >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
+        if: steps.scope.outputs.scope == 'code'
+        with:
+          toolchain: ${{ steps.rustc.outputs.channel }}
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl
+      - name: Install the C compiler of the musl target
+        if: steps.scope.outputs.scope == 'code'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build the static binary and prove that it loads no library
+        if: steps.scope.outputs.scope == 'code'
+        shell: bash
+        env:
+          TARGET: x86_64-unknown-linux-musl
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --bin slot --target "$TARGET"
+          bin="target/$TARGET/release/slot"
+          sh .github/scripts/static-binary.sh "$bin"
