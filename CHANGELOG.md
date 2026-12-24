@@ -4,9 +4,10 @@
 
 - A connection that arrives while the daemon has no free file descriptor waits at the socket
   until one is free.
-- The pool hands out its slots also while the system refuses the daemon's `poll` on the
-  jobserver FIFO, as it does under a limit of open files of 0. The daemon says so once in its
-  journal (`slot: jobserver: poll: …`) and reads the tokens without it.
+- The pool hands out its slots and the daemon reads the output of its jobs also while the system
+  refuses the daemon's `poll` on the jobserver FIFO and on a job's output pipes, as it does under
+  a limit of open files of 0. The daemon says so once in its journal (`slot: jobserver: poll: …`,
+  `slot: pump: poll: …`) and reads the tokens and the output without it.
 
 ## 0.66.1 — 2026-12-23
 

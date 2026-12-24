@@ -6307,6 +6307,17 @@ fn polled(pipe: &File) -> nix::Result<bool> {
     poll(&mut fds, PUMP_POLL_MS).map(|ready| ready > 0)
 }
 
+/// Makes `pipe`, a pump's end of an output pipe, non-blocking: a read of it
+/// then returns at once when no output is there. Whether it is so.
+fn unblocked(pipe: &File) -> bool {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    let Ok(flags) = fcntl(pipe, FcntlArg::F_GETFL) else {
+        return false;
+    };
+    let flags = OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK;
+    fcntl(pipe, FcntlArg::F_SETFL(flags)).is_ok()
+}
+
 /// Copies one output pipe of a job to its client and its ring until the end
 /// of the stream, or until `pause` is set: then it returns the pipe, so a
 /// handover can pass it on with no byte read and not sent. `look` is its
@@ -6339,15 +6350,34 @@ fn pump(
         };
         let _ = tx.send(f);
     };
+    // Whether the last look was refused: said once, until one is not.
+    let mut refused = false;
     loop {
         if pause.load(Ordering::SeqCst) {
             emit(rw.finish());
             return (t, Some(OwnedFd::from(p)));
         }
+        // A look the system refuses does not end the pump. It waits as long
+        // as a look lasts and reads without one, from a pipe that does not
+        // block: a pipe it cannot make so is not read without a look.
         match look(&p) {
-            Ok(false) | Err(nix::errno::Errno::EINTR) => continue,
-            Ok(true) => {}
-            Err(_) => break,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Ok(output) => {
+                refused = false;
+                if !output {
+                    continue;
+                }
+            }
+            Err(e) => {
+                if !refused {
+                    eprintln!("slot: pump: poll: {e}; the output is read without it");
+                }
+                refused = true;
+                std::thread::sleep(Duration::from_millis(u64::from(PUMP_POLL_MS)));
+                if !unblocked(&p) {
+                    continue;
+                }
+            }
         }
         match p.read(&mut buf) {
             Ok(0) => break,
