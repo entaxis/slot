@@ -980,8 +980,8 @@ impl Orders {
                  the target directory of the check; in the sandbox the check does not run",
                 w.id
             );
-            let refusal = frame::COMMIT_NOT_CHECKABLE;
-            return Ok(frame::refusal(Some(frame::CHECK), Some(w.id.as_str()), refusal));
+            let (order, id) = (Some(frame::CHECK), Some(w.id.as_str()));
+            return Ok(frame::refusal(order, id, frame::COMMIT_NOT_CHECKABLE));
         }
         // The copy is no repository: the project of its job is the
         // repository of the settings and is not asked of git, so no git
