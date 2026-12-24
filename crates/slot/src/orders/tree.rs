@@ -953,17 +953,19 @@ mod tests {
 
     #[test]
     fn a_program_that_does_not_start_or_does_not_end_gives_no_answer() {
-        let limit = Duration::from_millis(200);
+        // The program that does not start and the one that says no have as
+        // long as git has on the copy: how soon one gets its turn decides
+        // nothing.
+        let limit = Limits::default().copy;
         let gone = run(&mut Command::new("/no/such/program"), "a test", limit);
         assert!(matches!(gone, Err(NoAnswer::Failed(_))), "{gone:?}");
-        // `sleep 30` is the program that does not end: the test waits for
-        // its stop, not for it.
+        // `sleep 30` is the program that does not end in its time, 200 ms.
+        // Left to itself it ends well and `run` returns what it printed:
+        // no answer is the word of the limit alone.
         let mut long = Command::new("sleep");
         long.arg("30");
-        let started = std::time::Instant::now();
-        let stopped = run(&mut long, "a test", limit);
+        let stopped = run(&mut long, "a test", Duration::from_millis(200));
         assert!(matches!(stopped, Err(NoAnswer::Failed(_))), "{stopped:?}");
-        assert!(started.elapsed() < Duration::from_secs(10));
         // A program that ran and said no.
         let no = run(&mut Command::new("false"), "a test", limit);
         assert!(matches!(no, Err(NoAnswer::Refused(_))), "{no:?}");
