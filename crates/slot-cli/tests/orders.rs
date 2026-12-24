@@ -2051,7 +2051,11 @@ fn a_check_for_a_sandbox_under_a_daemon_with_one_runs_in_it() {
 /// from its start and stays when the command ended, as the first process of
 /// a sandbox stays while a process runs there. It ends when a line comes
 /// through the FIFO. While the file `other-first` is there, the program
-/// names itself as the first process: a process of another parent.
+/// names itself as the first process: a process of another parent. While
+/// the file `no-name` is there, it names no process, and notes its own
+/// number and the descriptor it waits at in the file `waits`
+/// ([`waiting_sandbox`]). In both the first process stays in the group of
+/// the program, as that of `bwrap` does until the command runs.
 const SANDBOX: &str = r#"#!/bin/sh
 printf '%s\t%s\n' "$PWD" "$(printf '%s ' "$@" | tr '\n' ' ')" >> 'ROOT/sandbox-calls'
 info= block=
@@ -2065,21 +2069,27 @@ done
 shift
 kept=
 case "$PWD" in */copy) if [ -p 'ROOT/first' ]; then kept='ROOT/first'; fi ;; esac
+lead=setsid
+if [ -e 'ROOT/other-first' ] || [ -e 'ROOT/no-name' ]; then lead=; fi
 mkfifo "ROOT/sandbox-go-$$"
 exec 7<>"ROOT/sandbox-go-$$"
-rm -f "ROOT/sandbox-go-$$"
-setsid sh -c '
+$lead sh -c '
   if [ -n "$2" ]; then exec 3<>"$2"; fi
   if [ -n "$1" ]; then read line 0<&"$1"; fi
   echo go 1>&7
   exec 7>&-
   if [ -n "$2" ]; then exec > /dev/null 2>&1; read line 0<&3; fi
-' sh "$block" "$kept" &
+' sh "$block" "$kept" 7<>"ROOT/sandbox-go-$$" &
 named=$!
 if [ -e 'ROOT/other-first' ]; then named=$$; fi
-if [ -n "$info" ]; then printf '{ "child-pid": %s }\n' "$named" 1>&"$info"; fi
+if [ -e 'ROOT/no-name' ]; then named=; fi
+if [ -n "$info" ] && [ -n "$named" ]; then
+  printf '{ "child-pid": %s }\n' "$named" 1>&"$info"
+fi
+if [ -n "$block" ] && [ -z "$named" ]; then echo "$$ $block" > 'ROOT/waits'; fi
 read line 0<&7
 exec 7>&-
+rm -f "ROOT/sandbox-go-$$"
 if [ -n "$info" ]; then eval "exec $info>&-"; fi
 if [ -n "$block" ]; then eval "exec $block<&-"; fi
 exec "$@"
@@ -2425,6 +2435,75 @@ fn a_check_does_not_start_when_the_first_process_of_its_sandbox_has_another_pare
     assert_eq!(s.lines("runs"), 0, "the command ran\n{}", s.log());
     // The daemon's log says why the sandbox did not start.
     let said = "is no child of the job's process";
+    assert!(s.log().contains(said), "{}", s.log());
+}
+
+/// The process of [`SANDBOX`] that waits with no first process named, and
+/// the descriptor of the pipe it waits at, once it noted both.
+fn waiting_sandbox(s: &Service) -> Option<(String, String)> {
+    let noted = std::fs::read_to_string(s.root().join("waits")).ok()?;
+    let (process, pipe) = noted.strip_suffix('\n')?.split_once(' ')?;
+    Some((process.to_string(), pipe.to_string()))
+}
+
+/// Whether the pipe behind `pipe`, a reader that does not wait, has not
+/// ended and holds nothing to read: a process that reads it waits on.
+fn has_not_ended(mut pipe: &std::fs::File) -> bool {
+    let found = pipe.read(&mut [0u8; 1]);
+    found.is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+/// Writes a line into the pipe behind `pipe`, opened again by this
+/// process's own descriptor of it: a process that waits there goes on.
+fn let_go(pipe: &std::fs::File) {
+    use std::os::fd::AsRawFd as _;
+    let own = format!("/proc/self/fd/{}", pipe.as_raw_fd());
+    if let Ok(mut writer) = std::fs::OpenOptions::new().write(true).open(own) {
+        let _ = writer.write_all(b"\n");
+    }
+}
+
+#[test]
+fn a_check_does_not_run_when_the_daemon_is_killed_while_its_sandbox_starts() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let options = Options::default().check("noted", "sandbox = true\n");
+    let mut s = with_sandbox(options, &[("noted", NOTED)]);
+    std::fs::write(s.root().join("no-name"), "").unwrap();
+    let mut caller = s.caller();
+    caller.send(&check("o-1", "t1", &s.commit, "noted"));
+    s.until("the sandbox to wait", || waiting_sandbox(&s).is_some());
+    let (process, pipe) = waiting_sandbox(&s).unwrap();
+    // The daemon ends before it let the command start.
+    s.daemon.kill().unwrap();
+    s.daemon.wait().unwrap();
+    // The pipe the sandbox waits at has not ended with the daemon: a reader
+    // that does not wait finds no end of it, and no line.
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true).custom_flags(O_NONBLOCK);
+    let pipe = open.open(format!("/proc/{process}/fd/{pipe}")).ok();
+    let waits = pipe.as_ref().is_some_and(has_not_ended);
+    let ran = s.lines("runs");
+    // A sandbox that still waits gets its line then, and ends.
+    if let Some(pipe) = &pipe {
+        let_go(pipe);
+    }
+    assert!(waits, "the sandbox went on\n{}", s.log());
+    assert_eq!(ran, 0, "the command ran\n{}", s.log());
+}
+
+#[test]
+fn a_check_cancelled_while_its_sandbox_starts_has_no_result_and_does_not_run() {
+    let options = Options::default().web().check("noted", "sandbox = true\n");
+    let s = with_sandbox(options, &[("noted", NOTED)]);
+    std::fs::write(s.root().join("no-name"), "").unwrap();
+    let mut caller = s.caller();
+    caller.send(&check("o-1", "t1", &s.commit, "noted"));
+    s.until("the sandbox to wait", || waiting_sandbox(&s).is_some());
+    cancel(&s, job_of(&s.ask(&look("o-1"))));
+    let want = refused("check", "o-1", "service-failed");
+    assert_eq!(parsed(&caller.line()), want, "{}", s.log());
+    assert_eq!(s.lines("runs"), 0, "the command ran\n{}", s.log());
+    let said = "was cancelled before its command started";
     assert!(s.log().contains(said), "{}", s.log());
 }
 
