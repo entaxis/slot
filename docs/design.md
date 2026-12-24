@@ -2513,9 +2513,11 @@ looks at each part of the way from the copy to it without following a link
 (`tree::remove_left_link`). The first part that is a symbolic link is removed, the link and not
 what it names, unless `ls-files -s -z` prints it with the mode of a link: then the commit holds
 it, and it stays as the commit has it. So a link that a check left where the commit ignores its
-name is gone before the next check, and under a sandbox the job of a commit that holds such a
-link ends before its command starts (§ 27): the order is refused with `service-failed`, each
-time.
+name is gone before the next check. Under a sandbox the order for a commit that holds such a
+link is refused with `commit-not-checkable` before a job is made: a job there writes its target
+directory by its path in the copy (§ 27). The refusal is saved as the first answer of its id,
+so the caller tells it from `service-failed`, after which the same order may be sent again.
+The answer names no path; the daemon's log names the id and the link.
 
 **The rights on the copy.** A check may leave a directory that the daemon's user cannot write or
 read. Before a step empties a directory, the daemon gives its user the rights to read, write and

@@ -72,6 +72,12 @@ pub const CHECK_UNKNOWN: &str = "check-unknown";
 /// answer of its id.
 pub const COMMIT_NOT_HELD: &str = "commit-not-held";
 
+/// Refusal: the commit cannot be checked in the daemon's sandbox: it holds
+/// a symbolic link on the way from its top directory to the target
+/// directory of the check. A lasting one: it is the first answer of its id,
+/// and every order for that commit and that check gets it.
+pub const COMMIT_NOT_CHECKABLE: &str = "commit-not-checkable";
+
 /// Refusal: the pool takes no job for the check: the daemon is stopping,
 /// or the check needs a device this host has not.
 pub const POOL_CANNOT_TAKE: &str = "pool-cannot-take";

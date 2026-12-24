@@ -960,13 +960,29 @@ impl Orders {
             // a check left on the way to it goes.
             let target = crate::evict::target_dir(&argv, &vars, &at);
             let written = target.as_deref().and_then(|t| t.strip_prefix(&at).ok());
+            let mut link = None;
             if let Some(written) = written {
-                tree::remove_left_link(&home, written, &held, limits)?;
+                link = tree::remove_left_link(&home, written, &held, limits)?;
             }
             tree::keep_at_start(&home, at_start)?;
-            Ok::<_, String>(at_start)
+            Ok::<_, String>((at_start, link))
         });
-        let changed_at_start = renewed.await.map_err(|e| e.to_string())??;
+        let (changed_at_start, link) = renewed.await.map_err(|e| e.to_string())??;
+        // In the sandbox a job writes its target directory by its path in
+        // the copy. With a link of the commit on that path the check does
+        // not run and no job is made: the order has an answer that says the
+        // commit cannot be checked, and it is the first answer of its id.
+        // The link is named in the log alone.
+        if let Some(link) = link.filter(|_| server.cfg.sandbox.is_some()) {
+            let at = link.display();
+            eprintln!(
+                "slot: orders: order {}: the commit holds the symbolic link `{at}` on the way to \
+                 the target directory of the check; in the sandbox the check does not run",
+                w.id
+            );
+            let refusal = frame::COMMIT_NOT_CHECKABLE;
+            return Ok(frame::refusal(Some(frame::CHECK), Some(w.id.as_str()), refusal));
+        }
         // The copy is no repository: the project of its job is the
         // repository of the settings and is not asked of git, so no git
         // command but the service's own runs there. The record of the job

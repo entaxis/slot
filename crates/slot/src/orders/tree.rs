@@ -451,7 +451,8 @@ fn is_link(staged: &[u8], path: &[u8]) -> bool {
 /// `home` to `written`: a path in the copy, relative to it, that the next
 /// check writes through a bind of its own, its target directory. The first
 /// part of the path that is a link is removed, the link and never what it
-/// names, unless the commit holds it: that one stays as the commit has it.
+/// names, unless the commit holds it: that one stays as the commit has it,
+/// and its path is returned. `None` when no link is on the way any more.
 /// The daemon's user gets the rights on the directories that hold the link
 /// ([`rights`]). For the copy that [`renew`] brought to its commit: there a
 /// link at a path of the commit is the commit's own. git holds `lock` when
@@ -462,23 +463,24 @@ pub fn remove_left_link(
     written: &Path,
     lock: &File,
     limits: Limits,
-) -> Result<(), String> {
+) -> Result<Option<PathBuf>, String> {
     places(home)?;
     let copy = copy(home);
     let Some((at, below)) = link_on_the_way(&copy, written) else {
-        return Ok(());
+        return Ok(None);
     };
     let paths = ["ls-files", "-s", "-z"];
     let staged = on_copy(home, lock, &paths, "the paths of the commit", limits.copy)?;
     if is_link(&staged, &below) {
-        return Ok(());
+        return Ok(Some(at));
     }
     let mut named = below;
     named.push(0);
     rights::give(&copy, &named)?;
     let gone = std::fs::remove_file(&at);
     let at = at.display();
-    gone.map_err(|e| format!("the copy of the commit: `{at}`: {e}"))
+    gone.map_err(|e| format!("the copy of the commit: `{at}`: {e}"))?;
+    Ok(None)
 }
 
 /// Brings the copy in `home` to `commit`, whose objects are in `objects`:

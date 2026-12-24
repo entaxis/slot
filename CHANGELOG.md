@@ -32,8 +32,9 @@
   checkout (`CARGO_TARGET_DIR`, `--target-dir`), cargo's home, Go's caches and the paths of
   `--sandbox-write` are bound as before, a link in them too. For the check of an order the
   daemon removes such a link from its copy of the commit before the check, the link and not
-  what it names, when a check left it there; with one that the commit holds, the order of a
-  check in the sandbox is refused with `service-failed` each time.
+  what it names, when a check left it there. With one that the commit holds, the order of a
+  check under a daemon with a sandbox is refused with `commit-not-checkable`: no job is made,
+  the answer is the first of its id, and the daemon's standard error names the link.
 
 ## 0.66.1 — 2026-12-23
 

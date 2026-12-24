@@ -234,8 +234,7 @@ sends, for at most 10 min, drops it and closes.
   over the run-time limit, 130 cancelled while it ran). The result stands for a command that
   started. A check whose program is not found is no job, and a job that ended before its command
   started has no result: no free file descriptor, no process, a launcher that is not found, a
-  cancel in the queue, and in the sandbox a symbolic link on the way from the copy to the
-  check's target directory. The order is then refused with `service-failed`, the daemon's standard
+  cancel in the queue. The order is then refused with `service-failed`, the daemon's standard
   error names the id and the reason, and the same order starts the check again. With `slot serve
   --memory-max` or `--sandbox` a launcher starts the command, and the exit code can be the
   launcher's.
@@ -256,8 +255,10 @@ sends, for at most 10 min, drops it and closes.
 - One thing that is ignored does not stay: a symbolic link that a check left in the place of a
   check's target directory, or of a directory between the copy and it. It is removed before
   the next check, the link and not what it names. A link there that the commit itself holds
-  stays; a check in the sandbox is then refused with `service-failed` each time, and the
-  daemon's standard error names the link.
+  stays. Under a daemon with a sandbox the order is then refused with `commit-not-checkable`:
+  no job is made, the answer is saved as the first of its id, and an order with another id for
+  that commit and that check reads the same. The daemon's standard error names the link; the
+  answer does not.
 - The files of the copy are what the object store of the tree's repository holds under the name
   of the commit. git does not compare a file's content with its name when it writes the file,
   and slot does not either.
@@ -286,10 +287,11 @@ sends, for at most 10 min, drops it and closes.
   reads `running` and the processes that keep it so. A check that the daemon runs itself is
   waited for without a limit.
 
-A refusal is `"ok":false` with the name of the refusal and nothing else. Only `commit-not-held`
-for a new id is saved as the first answer of that id; after every other one the same order may be
-sent again. An id that has a job keeps it: `commit-not-held` for an order that was interrupted
-saves nothing, and the question about the id reads `interrupted` as before.
+A refusal is `"ok":false` with the name of the refusal and nothing else. Two are saved as the
+first answer of their id: `commit-not-held` for a new id, and `commit-not-checkable`. After every
+other one the same order may be sent again. An id that has a job keeps it: `commit-not-held` for
+an order that was interrupted saves nothing, and the question about the id reads `interrupted`
+as before.
 
 | refusal | when |
 |---|---|
@@ -302,6 +304,7 @@ saves nothing, and the question about the id reads `interrupted` as before.
 | `tree-unknown` | no repository of the settings has that tree, more than one has, or git names no commit in it; for the last two the daemon's standard error says which |
 | `check-unknown` | the tree's repository has no check of that name |
 | `commit-not-held` | the tree holds another commit |
+| `commit-not-checkable` | the daemon runs its jobs in a sandbox, and the commit holds a symbolic link on the way from its top directory to the check's target directory; the same commit and check are refused again under any id |
 | `pool-cannot-take` | the daemon is stopping, the check needs a device this host has not, `open_orders` orders are open, or 16 git processes ask about trees; a full pool queues the job instead |
 | `service-failed` | the daemon could not carry the order out: git did not start or did not end in its time, the copy could not be made, the command did not start, a row could not be saved, or the tree stayed taken for 10 min by a process from before the daemon started |
 
