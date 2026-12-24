@@ -1996,10 +1996,12 @@ checkout that holds the workspace root does not bring the other workspaces back.
   the line `slot: job <id>: the sandbox did not start: …` (the job's process ended before it
   named a process, the named process is no child of it, the system gave no handle), with what
   `bwrap` wrote to its standard error behind it. The check of an order has no result then
-  (`service-failed`). Until the handle is held the job has no process in the daemon's table,
-  so a handover waits for it. The daemon hands a job its standard input, output and error and
-  no other descriptor, so `bwrap` starts behind a line of `/bin/sh` that opens the two pipes
-  by the daemon's entry in `/proc` and becomes `bwrap`
+  (`service-failed`). Until the handle is held the job has no process in the daemon's table:
+  a reload waits for it as for every job that starts (§ 15.2), and the daemon does not
+  re-execute meanwhile. A cancel in that time ends the start with the job's process group.
+  The wait for the name has no bound of its own. The daemon hands a job its standard input,
+  output and error and no other descriptor, so `bwrap` starts behind a line of `/bin/sh` that
+  opens the two pipes by the daemon's entry in `/proc` and becomes `bwrap`
   (`exec "$@" 8>/proc/<daemon>/fd/<n> 9</proc/<daemon>/fd/<m>`). The pipes are anonymous and
   closed in every other process the daemon starts; they have no name in the file system, and
   a job in a sandbox sees the `/proc` of its own pid namespace, where the daemon has no

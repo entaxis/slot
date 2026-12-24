@@ -1043,7 +1043,9 @@ impl Orders {
             Some(JobEnd::Ran(exit)) => exit,
             // A job that ended before its command started has no result:
             // no descriptor for the lock or the pipes, no process, a
-            // launcher that is not found, a job cancelled in the queue.
+            // launcher that is not found, a sandbox whose first process
+            // the daemon does not hold, a job cancelled in the queue or
+            // while its sandbox started.
             Some(JobEnd::NotStarted) => {
                 let job = w.job;
                 let cancelled = *stopped.borrow();
