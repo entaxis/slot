@@ -674,18 +674,31 @@ const LAST_JOB_ID: &str = "last-job-id";
 /// it had no room for.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
-/// Whether `accept` failed for lack of open files or memory, which ends
-/// when a connection or a job does.
+/// Whether `accept` failed for lack of open files, of memory or of watches
+/// of the daemon's user (`ENOSPC`, the limit
+/// `fs.epoll.max_user_watches`), which ends when a connection or a job
+/// does.
 fn no_room(e: &std::io::Error) -> bool {
-    use nix::errno::Errno;
-    let room = [Errno::EMFILE, Errno::ENFILE, Errno::ENOBUFS, Errno::ENOMEM];
+    use nix::errno::Errno::{EMFILE, ENFILE, ENOBUFS, ENOMEM, ENOSPC};
+    let room = [EMFILE, ENFILE, ENOBUFS, ENOMEM, ENOSPC];
     room.iter().any(|no| e.raw_os_error() == Some(*no as i32))
 }
 
 /// What the journal says became of the connection of an `accept` that
-/// failed with `e` for lack of room ([`no_room`]).
-fn after_no_room(_e: &std::io::Error) -> &'static str {
-    "the connection waits"
+/// failed with `e` for lack of room ([`no_room`]). `accept` takes a
+/// connection from the socket and then registers it with the daemon's
+/// poller. Without a free file the first step fails, and the connection
+/// waits at the socket until the daemon takes it. Without a free watch the
+/// second fails: the connection is taken, and it is closed when the error
+/// returns, so its client reads the end of the connection and a `slot`
+/// client sends its job again. Without memory either step may have failed.
+fn after_no_room(e: &std::io::Error) -> &'static str {
+    use nix::errno::Errno::{ENOMEM, ENOSPC};
+    match e.raw_os_error() {
+        Some(no) if no == ENOSPC as i32 => "the connection is closed",
+        Some(no) if no == ENOMEM as i32 => "the connection waits or is closed",
+        _ => "the connection waits",
+    }
 }
 
 /// The highest job number written to `path`; 0 without one.
@@ -1294,7 +1307,7 @@ impl Server {
         reload_now |= handover::take_hup();
         let mut idle_check = tokio::time::interval(Duration::from_millis(500));
         let mut upgrade = false;
-        // Whether the last connection could not be taken.
+        // Whether the last `accept` failed for lack of room.
         let mut full = false;
         loop {
             let reload = tokio::select! {
@@ -1306,7 +1319,9 @@ impl Server {
                             let arriving = Arc::clone(&self.arriving);
                             tokio::spawn(async move { s.handle(stream, arriving).await });
                         }
-                        // The connection waits at the socket until a file is free.
+                        // The connection waits at the socket, or it was taken
+                        // and is closed (`after_no_room`). The daemon takes
+                        // the next one after a pause.
                         Err(e) if no_room(&e) => {
                             if !full {
                                 eprintln!("slot: accept: {e}; {}", after_no_room(&e));

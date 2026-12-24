@@ -15,6 +15,11 @@
   it and above every number in the job log.
 - A connection that arrives while the daemon has no free file descriptor waits at the socket
   until one is free.
+- The daemon goes on taking connections when it cannot register one for lack of a watch
+  (`ENOSPC`, the limit `fs.epoll.max_user_watches` of its user). That connection is closed, and
+  a `slot` client sends its job again. The line `slot: accept: …` of the journal ends with what
+  holds: `the connection waits`, `the connection is closed`, or, without memory,
+  `the connection waits or is closed`.
 - The pool hands out its slots and the daemon reads the output of its jobs also while the system
   refuses the daemon's `poll` on the jobserver FIFO and on a job's output pipes, as it does under
   a limit of open files of 0. The daemon says so once in its journal (`slot: jobserver: poll: …`,
