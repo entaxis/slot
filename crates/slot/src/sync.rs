@@ -3265,6 +3265,72 @@ mod tests {
         assert_eq!(names(t.path()), ["jobs"]);
     }
 
+    /// A directory with the name of the file a rewrite is written to keeps
+    /// the rewrite from being made. No entry is made then, and the file of
+    /// the process keeps the lines it had: none before its first entry.
+    /// When one of two entries ends then, the file stays as it was. With
+    /// the directory gone, the next rewrite holds the entries that run.
+    #[test]
+    fn a_rewrite_that_cannot_be_made_leaves_the_file_with_the_lines_it_had() {
+        let t = tempfile::tempdir().unwrap();
+        let jobs = t.path().join("jobs");
+        let me = std::process::id().to_string();
+        let file = jobs.join(&me);
+        let held = t.path().join(format!("jobs.{me}.new"));
+        let names = |dir: &Path| {
+            let mut found = Vec::new();
+            for entry in std::fs::read_dir(dir).unwrap() {
+                found.push(entry.unwrap().file_name().to_string_lossy().into_owned());
+            }
+            found.sort();
+            found
+        };
+        let lines = || std::fs::read_to_string(file.as_path()).ok();
+        // Before the first entry: no entry and no file, and beside the
+        // registry the directory alone.
+        std::fs::create_dir(&held).unwrap();
+        let first = TreeJob::register(&jobs, Path::new("/w/tree"));
+        assert!(first.is_none(), "an entry without its line in the file");
+        let within = names(&jobs);
+        assert!(within.is_empty(), "in the registry: {within:?}");
+        let beside = [String::from("jobs"), format!("jobs.{me}.new")];
+        assert_eq!(names(t.path()), beside, "beside the registry");
+        // With one entry: no second entry, and the file holds the line of
+        // the first.
+        std::fs::remove_dir(&held).unwrap();
+        let of_tree = TreeJob::register(&jobs, Path::new("/w/tree")).unwrap();
+        std::fs::create_dir(&held).unwrap();
+        let second = TreeJob::register(&jobs, Path::new("/w/root"));
+        assert!(second.is_none(), "an entry without its line in the file");
+        assert_eq!(
+            lines().as_deref(),
+            Some("/w/tree\n"),
+            "the file after an entry that was not made"
+        );
+        // With two entries of which the first ends: the file is as it was.
+        std::fs::remove_dir(&held).unwrap();
+        let of_root = TreeJob::register(&jobs, Path::new("/w/root")).unwrap();
+        std::fs::create_dir(&held).unwrap();
+        drop(of_tree);
+        assert_eq!(
+            lines().as_deref(),
+            Some("/w/tree\n/w/root\n"),
+            "the file after one of its two entries ended"
+        );
+        // The directory is gone: the next rewrite holds the entries that
+        // run, and nothing of it stays beside the registry.
+        std::fs::remove_dir(&held).unwrap();
+        let of_other = TreeJob::register(&jobs, Path::new("/w/other")).unwrap();
+        assert_eq!(
+            lines().as_deref(),
+            Some("/w/root\n/w/other\n"),
+            "the file after the next entry"
+        );
+        assert_eq!(names(t.path()), ["jobs"], "beside the registry");
+        drop(of_root);
+        drop(of_other);
+    }
+
     /// A live job that landed one directory's files at a path of a node
     /// keeps a job that would land another's there from claiming it, on
     /// that node only; the same files may land again; an entry of a pid
