@@ -6352,14 +6352,16 @@ fn pump(
     };
     // Whether the last look was refused: said once, until one is not.
     let mut refused = false;
+    // As long as a look lasts: the wait of a pump that has none.
+    let wait = Duration::from_millis(u64::from(PUMP_POLL_MS));
     loop {
         if pause.load(Ordering::SeqCst) {
             emit(rw.finish());
             return (t, Some(OwnedFd::from(p)));
         }
-        // A look the system refuses does not end the pump. It waits as long
-        // as a look lasts and reads without one, from a pipe that does not
-        // block: a pipe it cannot make so is not read without a look.
+        // A look the system refuses does not end the pump. It reads without
+        // one, from a pipe that does not block. A pipe it cannot make so is
+        // not read without a look: the pump waits and looks again.
         match look(&p) {
             Err(nix::errno::Errno::EINTR) => continue,
             Ok(output) => {
@@ -6373,8 +6375,8 @@ fn pump(
                     eprintln!("slot: pump: poll: {e}; the output is read without it");
                 }
                 refused = true;
-                std::thread::sleep(Duration::from_millis(u64::from(PUMP_POLL_MS)));
                 if !unblocked(&p) {
+                    std::thread::sleep(wait);
                     continue;
                 }
             }
@@ -6382,6 +6384,10 @@ fn pump(
         match p.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => emit(rw.push(&buf[..n])),
+            // No output in a pipe that does not block. After a refused look
+            // the pump waits here; after a look that worked, the next look
+            // is the wait.
+            Err(e) if e.kind() == ErrorKind::WouldBlock && refused => std::thread::sleep(wait),
             Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
             Err(_) => break,
         }

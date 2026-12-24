@@ -813,12 +813,15 @@ with these differences:
   refuses, as it does under a limit of open files of 0, does not end the reader: the daemon says
   so once in its journal, and the reader waits the 100 ms and reads the descriptor without it.
 - Pumps poll their pipe with a 100 ms timeout and return the pipe when paused. A pump whose poll
-  the system refuses does not end either: the daemon says so once in its journal, the pump makes
-  its end of the pipe non-blocking, and it waits the 100 ms and reads without the poll. Client
-  writers keep serialized frames in a byte buffer and write what the socket takes; a handover
-  takes the unsent bytes (`Conn.pending`), so a client blocked on a full socket costs nothing and
-  no frame is cut. Every connection is registered with a duplicate of its socket, which survives
-  `exec`.
+  the system refuses does not end either: the daemon says so once in its journal, and the pump
+  makes its end of the pipe non-blocking and reads without the poll. It waits the 100 ms only
+  when such a read finds the pipe empty or the pipe cannot be made non-blocking; while a poll
+  works, it adds no wait of its own. The pipe stays non-blocking across a handover: a daemon of
+  an older version that takes it polls before each read as this one does, and a read that finds
+  the pipe empty does not end its pump. Client writers keep serialized frames in a byte buffer
+  and write what the socket takes; a handover takes the unsent bytes (`Conn.pending`), so a
+  client blocked on a full socket costs nothing and no frame is cut. Every connection is
+  registered with a duplicate of its socket, which survives `exec`.
 - One flag under the server lock, `handing_over`, orders everything: a job's slot claim, its
   `Start` frame, its reaping (`waitpid` after `waitid(WNOWAIT)`) and its finish (log line,
   token release, `Exit` frame) each happen under the lock and check it. A job is in the table
