@@ -515,7 +515,10 @@ mod tests {
         // The half line is cut off: the file ends with the row of `o-1`,
         // whose last field is its caller.
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.ends_with("\"at_ms\":1,\"caller\":\"c-1\"}\n"), "{text}");
+        assert!(
+            text.ends_with("\"at_ms\":1,\"caller\":\"c-1\"}\n"),
+            "{text}"
+        );
         // The next row is on a line of its own.
         rows.save("o-3", &check("unit"), 8, 2, "c-1").unwrap();
         drop(rows);
