@@ -70,6 +70,9 @@
   On a host where `/bin/sh` cannot open the daemon's pipes under `/proc/<daemon>/fd`, the
   daemon starts and each job in a sandbox ends with exit code 127 and the line
   `slot: job <id>: the sandbox did not start: …`.
+- While a job runs on a node, it is named for its tree and for every other root of its workspace
+  (`--root`, `.slot.toml` `roots`): a sync of any of them by another job of this machine keeps
+  the node's extra files there.
 
 ## 0.66.1 — 2026-12-23
 

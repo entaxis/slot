@@ -429,27 +429,84 @@ pub fn tree_jobs_dir() -> Option<std::path::PathBuf> {
     crate::paths::runtime_dir().map(|d| d.join(TREE_JOBS_DIR))
 }
 
-/// A running remote job's entry in the tree-job registry: the file
-/// `<dir>/<pid>` holds its tree. Removed when dropped.
+/// A running remote job's entry in the tree-job registry: one line of the
+/// file `<dir>/<pid>`, which holds a line for each path the job names, its
+/// tree and every other root. The line goes when the entry is dropped, and
+/// the file with its last line.
 #[derive(Debug)]
 pub struct TreeJob {
-    path: std::path::PathBuf,
+    dir: std::path::PathBuf,
+    top: std::path::PathBuf,
+}
+
+/// A registry and a path this process names in it.
+type Named = (std::path::PathBuf, std::path::PathBuf);
+
+/// What this process names in the tree-job registries, in the order of its
+/// entries: its file in a registry is written from this list.
+static OWN_TREE_JOBS: std::sync::Mutex<Vec<Named>> = std::sync::Mutex::new(Vec::new());
+
+/// [`OWN_TREE_JOBS`], also after a thread ended in a panic while it held
+/// the list.
+fn own_tree_jobs() -> std::sync::MutexGuard<'static, Vec<Named>> {
+    match OWN_TREE_JOBS.lock() {
+        Ok(own) => own,
+        Err(left) => left.into_inner(),
+    }
+}
+
+/// Writes this process's file in the registry `dir` from `own`: a line for
+/// each path it names there, in the order it named them, and no file when
+/// it names none.
+fn write_tree_jobs(dir: &Path, own: &[Named]) -> std::io::Result<()> {
+    let path = dir.join(std::process::id().to_string());
+    let mut body = String::new();
+    for (registry, top) in own {
+        if registry == dir {
+            body.push_str(&top.to_string_lossy());
+            body.push('\n');
+        }
+    }
+    if body.is_empty() {
+        std::fs::remove_file(path)
+    } else {
+        std::fs::write(path, body)
+    }
 }
 
 impl TreeJob {
-    /// Names `top` as the tree of this process's job in `dir`.
+    /// Names `top` as a tree of this process's job in `dir`, beside the
+    /// paths the process names there already.
     pub fn register(dir: &Path, top: &Path) -> Option<Self> {
         std::fs::create_dir_all(dir).ok()?;
-        let path = dir.join(std::process::id().to_string());
-        std::fs::write(&path, format!("{}\n", top.display())).ok()?;
-        Some(Self { path })
+        let mut own = own_tree_jobs();
+        own.push((dir.to_path_buf(), top.to_path_buf()));
+        if write_tree_jobs(dir, &own).is_err() {
+            own.pop();
+            return None;
+        }
+        Some(Self {
+            dir: dir.to_path_buf(),
+            top: top.to_path_buf(),
+        })
     }
 }
 
 impl Drop for TreeJob {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let mut own = own_tree_jobs();
+        let mine = |(dir, top): &Named| *dir == self.dir && *top == self.top;
+        if let Some(i) = own.iter().position(mine) {
+            own.remove(i);
+        }
+        let _ = write_tree_jobs(&self.dir, &own);
     }
+}
+
+/// Whether the entry `text` of the tree-job registry names `want`: `want`
+/// is one of its lines, or all of it.
+fn entry_names(text: &str, want: &str) -> bool {
+    text.trim_end_matches('\n') == want || text.lines().any(|line| line == want)
 }
 
 /// Whether the process `pid` exists.
@@ -463,8 +520,9 @@ fn alive(pid: u32) -> bool {
     )
 }
 
-/// The pid of another live job in `dir` whose tree is `top`; `own` is not
-/// another. An entry of a process that ended is removed.
+/// The pid of another live job in `dir` that names `top`, as its tree or
+/// as another of its roots; `own` is not another. An entry of a process
+/// that ended is removed.
 pub fn other_tree_job(dir: &Path, top: &Path, own: u32) -> Option<u32> {
     let want = top.to_string_lossy();
     let mut other = None;
@@ -479,7 +537,7 @@ pub fn other_tree_job(dir: &Path, top: &Path, own: u32) -> Option<u32> {
             let _ = std::fs::remove_file(e.path());
             continue;
         }
-        if std::fs::read_to_string(e.path()).is_ok_and(|t| t.trim_end_matches('\n') == want) {
+        if std::fs::read_to_string(e.path()).is_ok_and(|t| entry_names(&t, &want)) {
             other = Some(pid);
         }
     }
