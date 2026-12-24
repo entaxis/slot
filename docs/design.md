@@ -1915,8 +1915,11 @@ the package and the sysctl; it never runs a job outside the sandbox. It prints
   `~/.cargo/bin`, `/usr`, `/usr/local` and every other workspace are read-only.
 - A pid namespace and an IPC namespace of its own (`--unshare-pid --unshare-ipc`), a fresh
   `/proc` and a minimal `/dev` with a private `/dev/shm`. The job sees only its own processes
-  and cannot signal one outside. bwrap's own init is pid 1; when it ends, every process left in
-  the namespace ends with it.
+  and cannot signal one outside. bwrap's own init is pid 1. It stays while a process of the
+  namespace runs, also after the job's command ended, and when it ends the kernel has ended
+  every process of the namespace. The daemon ends it with the job: what a job left running, a
+  server it started or a process in a session of its own, has ended when the job is finished
+  ("The daemon's view of a job" below).
 - The network of the host. A build needs no other: the compile cache server answers on
   `127.0.0.1:4226`, and cargo may fetch crates. Tests should need no network (workspace
   `AGENTS.md`), which a sandbox does not enforce.
@@ -1973,6 +1976,19 @@ checkout that holds the workspace root does not bring the other workspaces back.
   `bwrap` and the job share (no `--new-session`, no `--die-with-parent`: the latter fires when the
   daemon's spawning thread ends or the daemon re-executes on reload, and would kill jobs a
   handover passes on).
+- The end of a job (`end_left`): when the job's own process has ended and before the daemon
+  reaps it, the daemon takes every other process of the job's group that has not ended by its
+  open directory in `/proc`, sends SIGKILL to the group and waits until each of them is a
+  zombie or gone. Until the job's process is reaped, its number names that group and no
+  other; an open directory names its process or none. bwrap's init is in the group, and the
+  kernel ends every process of the namespace before init has ended, so no process of the
+  sandbox is left when the job is finished: its output is read to the end, the check of an
+  order is answered and its copy is used again only after that. After a cancel or the
+  run-time limit the daemon's SIGTERM and, 5 s later, its SIGKILL to the group end them, and
+  the daemon waits the same way. A daemon whose jobs a handover took signals none: the job's
+  process stays an unreaped child of the same pid, and the next image does this when it
+  reaps it. `bwrap` gets no descriptor for this (`--sync-fd`, `--info-fd`,
+  `--json-status-fd`): the daemon hands a job its standard input, output and error alone.
 - `SLOT_SANDBOX=bwrap` in the job's environment says it is sandboxed.
 
 **Fixed paths** (`--sandbox-fixed-paths`, off by default). A compile cache keys a unit by what

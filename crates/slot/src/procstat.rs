@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::os::fd::AsRawFd;
 
 /// Clock ticks per second on Linux.
 pub const CLK_TCK: f64 = 100.0;
@@ -83,6 +84,84 @@ pub fn total_cpu_seconds(pid: i32) -> Option<f64> {
         .map(|x| x.parse::<i64>().unwrap_or(0).max(0) as u64)
         .sum();
     Some(sum as f64 / CLK_TCK)
+}
+
+/// The state and the process group of a `/proc/<pid>/stat` line.
+pub fn parse_group(stat: &str) -> Option<(char, i32)> {
+    let rest = stat.get(stat.rfind(')')? + 2..)?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let group = fields.nth(1)?.parse().ok()?;
+    Some((state, group))
+}
+
+/// Whether `state` of a `/proc/<pid>/stat` line is that of a process that
+/// has ended: a zombie (`Z`), or one that is being reaped (`X`).
+fn over(state: char) -> bool {
+    matches!(state, 'Z' | 'X')
+}
+
+/// A process, named by the open directory `/proc/<pid>` of it. A number
+/// names another process once its own has ended and was reaped. The open
+/// directory names this process or none: a file in it is read for this
+/// process, and is not there any more once the process was reaped.
+#[derive(Debug)]
+pub struct Held {
+    dir: fs::File,
+}
+
+impl Held {
+    /// The process `pid`, if it is in the process group `group` and has not
+    /// ended. Its number is looked at first. Then its directory is opened
+    /// and the process is asked again through it: what answers there is the
+    /// process the directory names.
+    fn member(pid: i32, group: i32) -> Option<Self> {
+        let by_number = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        if parse_group(&by_number)?.1 != group {
+            return None;
+        }
+        let dir = fs::File::open(format!("/proc/{pid}")).ok()?;
+        let held = Self { dir };
+        let (state, of) = held.stat()?;
+        (of == group && !over(state)).then_some(held)
+    }
+
+    /// The state and the process group of the process; `None` once it was
+    /// reaped.
+    fn stat(&self) -> Option<(char, i32)> {
+        let fd = self.dir.as_raw_fd();
+        let stat = fs::read_to_string(format!("/proc/self/fd/{fd}/stat")).ok()?;
+        parse_group(&stat)
+    }
+
+    /// Whether the process has ended: it is a zombie, or it was reaped. The
+    /// first process of a pid namespace gets that state after the kernel
+    /// ended every other process of the namespace.
+    pub fn ended(&self) -> bool {
+        self.stat().is_none_or(|(state, _)| over(state))
+    }
+}
+
+/// The processes of the process group `group` that have not ended, without
+/// its leader: one pass over `/proc`.
+pub fn group_members(group: i32) -> Vec<Held> {
+    let Ok(dir) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut left = Vec::new();
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<i32>().ok()) else {
+            continue;
+        };
+        if pid == group {
+            continue;
+        }
+        if let Some(held) = Held::member(pid, group) {
+            left.push(held);
+        }
+    }
+    left
 }
 
 /// One pass over `/proc`.
@@ -395,6 +474,29 @@ pub fn load1() -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_state_and_the_group_of_a_stat_line_are_read_behind_the_name() {
+        // A name with a blank and a parenthesis in it.
+        let line = "4242 (a) b) S 1 4200 4200 0 -1 4194560 1 0";
+        assert_eq!(parse_group(line), Some(('S', 4200)));
+        let zombie = "7 (sh) Z 1 7 7 0 -1 0";
+        assert_eq!(parse_group(zombie), Some(('Z', 7)));
+        assert_eq!(parse_group("7 (sh"), None);
+        assert_eq!(parse_group("7 (sh) Z 1"), None);
+    }
+
+    /// This process is a member of its own process group, by its number and
+    /// by its open directory, and has not ended.
+    #[test]
+    fn a_process_that_runs_is_held_as_a_member_of_its_group() {
+        let me = i32::try_from(std::process::id()).unwrap();
+        let stat = fs::read_to_string("/proc/self/stat").unwrap();
+        let (_, group) = parse_group(&stat).unwrap();
+        let held = Held::member(me, group).expect("this process");
+        assert!(!held.ended());
+        assert!(Held::member(me, group + 1).is_none());
+    }
 
     #[test]
     fn the_boot_time_is_read_from_btime() {

@@ -1918,7 +1918,9 @@ replace or install a program another build needs, or change another build's tree
   files, the Go build and module caches, and each path given with `--sandbox-write <path>`.
 - Hidden: the other workspaces, the other jobs' target directories, the user's runtime directory
   with the user bus, and the daemon's socket.
-- The job has its own pid namespace: it sees and signals only its own processes.
+- The job has its own pid namespace: it sees and signals only its own processes. A process it
+  leaves running ends with the job: a server the job started, also one in a session of its
+  own, has ended when the job is finished.
 - The network is the host's: the compile cache server answers on TCP and cargo may fetch.
 - `SLOT_SANDBOX=bwrap` is set in the job's environment.
 

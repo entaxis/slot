@@ -701,10 +701,36 @@ fn after_no_room(e: &std::io::Error) -> &'static str {
     }
 }
 
-/// Called for a job in a sandbox when its own process has ended and is not
-/// reaped yet: `group` is its process group, and `asked` says whether the
-/// daemon asked the group to end.
-fn end_left(_group: i32, _asked: &AtomicBool) {}
+/// The longest pause between two looks at the processes a job left.
+const LEFT_PAUSE: Duration = Duration::from_millis(50);
+
+/// Ends what a job in a sandbox left behind it, and returns when it has
+/// ended. Called when the job's own process has ended and is not reaped
+/// yet: it leads the process group `group`, and until it is reaped that
+/// number names its group and no other.
+///
+/// Every other process of the group that has not ended is taken by its
+/// open directory in `/proc` ([`procstat::Held`]), then the group gets
+/// SIGKILL. `bwrap` keeps the first process of the sandbox's pid namespace
+/// in the group of the job, and the kernel ends every process of a pid
+/// namespace, also one in a session of its own, before the first process of
+/// the namespace has ended. So when the taken processes have ended, no
+/// process of the sandbox is left.
+///
+/// With `asked` the daemon asked the group to end, for a cancel or the
+/// run-time limit, and sends SIGKILL itself when its grace is over: then
+/// the processes are waited for here and not signalled.
+fn end_left(group: i32, asked: &AtomicBool) {
+    let left = procstat::group_members(group);
+    if !asked.load(Ordering::Relaxed) {
+        let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+    }
+    let mut pause = Duration::from_millis(1);
+    while !left.iter().all(procstat::Held::ended) {
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(LEFT_PAUSE);
+    }
+}
 
 /// The highest job number written to `path`; 0 without one.
 fn read_last_id(path: &Path) -> i64 {
@@ -3390,7 +3416,10 @@ impl Server {
         requeue: bool,
     ) -> Option<Ran> {
         let s = Arc::clone(self);
-        let wait = tokio::task::spawn_blocking(move || s.reap(id, pid));
+        // Whether this daemon asked the job's process group to end.
+        let asked = Arc::new(AtomicBool::new(false));
+        let told = Arc::clone(&asked);
+        let wait = tokio::task::spawn_blocking(move || s.reap(id, pid, &told));
         tokio::pin!(wait);
         let overdue = {
             let g = self.inner.lock().expect("server lock");
@@ -3409,6 +3438,7 @@ impl Server {
         let result = if let Some(r) = stopped {
             r
         } else {
+            asked.store(true, Ordering::Relaxed);
             let _ = killpg(Pid::from_raw(pid), Signal::SIGTERM);
             if let Ok(r) = tokio::time::timeout(Duration::from_secs(5), &mut wait).await {
                 r
@@ -3483,8 +3513,10 @@ impl Server {
     /// Waits for job `id`'s process to exit, reads its CPU time while it is
     /// still a zombie, then reaps it, unless a handover took the table:
     /// then the zombie stays for the next process. A job a handover found
-    /// reaped already gets its recorded exit.
-    fn reap(&self, id: i64, pid: i32) -> Option<handover::Exited> {
+    /// reaped already gets its recorded exit. Under a sandbox, what the job
+    /// left has ended before it is reaped ([`end_left`]); `asked` says
+    /// whether this daemon asked the job's process group to end.
+    fn reap(&self, id: i64, pid: i32, asked: &AtomicBool) -> Option<handover::Exited> {
         if let Some(e) = self
             .inner
             .lock()
@@ -3500,8 +3532,13 @@ impl Server {
             waitid(Id::Pid(p), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT)
         {}
         let cpu = procstat::total_cpu_seconds(pid);
-        if self.cfg.sandbox.is_some() {
-            end_left(pid, &AtomicBool::new(false));
+        // What a job in a sandbox left behind it ends with the job, and has
+        // ended before the job is reaped and finished. A daemon whose jobs
+        // a handover took signals none of them: the next one finds the
+        // job's process ended, and does it.
+        let handed_over = self.inner.lock().expect("server lock").handing_over;
+        if self.cfg.sandbox.is_some() && !handed_over {
+            end_left(pid, asked);
         }
         let mut g = self.inner.lock().expect("server lock");
         if g.handing_over {

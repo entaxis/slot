@@ -39,6 +39,11 @@
   daemon's standard error names the link.
 - Under `slot serve --sandbox`, the check of an order writes its copy of the commit and no
   directory above it, also when the daemon's state directory lies in a git checkout.
+- Under `slot serve --sandbox`, a process that a job left running ends with the job: a server
+  the job started, also one in a session of its own (`setsid`), has ended when the job is
+  finished, and the check of an order is answered after that. A compile cache server or
+  another server that is to outlive a job is started outside the jobs. A job without a
+  sandbox keeps what it left, as before.
 
 ## 0.66.1 — 2026-12-23
 
