@@ -457,9 +457,12 @@ fn own_tree_jobs() -> std::sync::MutexGuard<'static, Vec<Named>> {
 
 /// Writes this process's file in the registry `dir` from `own`: a line for
 /// each path it names there, in the order it named them, and no file when
-/// it names none.
+/// it names none. The file is replaced by a rename of one written beside
+/// the registry, `<dir>.<pid>.new`: a look reads the file as it was or as
+/// it is, and a write that fails leaves it as it was.
 fn write_tree_jobs(dir: &Path, own: &[Named]) -> std::io::Result<()> {
-    let path = dir.join(std::process::id().to_string());
+    let pid = std::process::id();
+    let path = dir.join(pid.to_string());
     let mut body = String::new();
     for (registry, top) in own {
         if registry == dir {
@@ -468,10 +471,16 @@ fn write_tree_jobs(dir: &Path, own: &[Named]) -> std::io::Result<()> {
         }
     }
     if body.is_empty() {
-        std::fs::remove_file(path)
-    } else {
-        std::fs::write(path, body)
+        return std::fs::remove_file(path);
     }
+    let mut name = dir.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{pid}.new"));
+    let new = dir.with_file_name(name);
+    let renamed = std::fs::write(&new, body).and_then(|()| std::fs::rename(&new, path));
+    if renamed.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    renamed
 }
 
 impl TreeJob {
@@ -3223,6 +3232,37 @@ mod tests {
         drop(of_root);
         assert_eq!(other_tree_job(&jobs, root, 1), None);
         assert!(!jobs.join(me.to_string()).exists());
+    }
+
+    /// The file of a process is replaced as a whole: after each entry made
+    /// and each entry ended the registry holds the one file of the process,
+    /// or none after the last, and the directory of the registry holds
+    /// nothing else beside it.
+    #[test]
+    fn a_rewrite_of_an_entry_leaves_one_file_and_nothing_beside_the_registry() {
+        let t = tempfile::tempdir().unwrap();
+        let jobs = t.path().join("jobs");
+        let me = std::process::id().to_string();
+        let names = |dir: &Path| {
+            let mut found = Vec::new();
+            for entry in std::fs::read_dir(dir).unwrap() {
+                found.push(entry.unwrap().file_name().to_string_lossy().into_owned());
+            }
+            found.sort();
+            found
+        };
+        let of_tree = TreeJob::register(&jobs, Path::new("/w/tree")).unwrap();
+        assert_eq!(names(&jobs), [me.as_str()]);
+        assert_eq!(names(t.path()), ["jobs"]);
+        let of_root = TreeJob::register(&jobs, Path::new("/w/root")).unwrap();
+        assert_eq!(names(&jobs), [me.as_str()]);
+        assert_eq!(names(t.path()), ["jobs"]);
+        drop(of_tree);
+        assert_eq!(names(&jobs), [me.as_str()]);
+        assert_eq!(names(t.path()), ["jobs"]);
+        drop(of_root);
+        assert!(names(&jobs).is_empty(), "{:?}", names(&jobs));
+        assert_eq!(names(t.path()), ["jobs"]);
     }
 
     /// A live job that landed one directory's files at a path of a node
