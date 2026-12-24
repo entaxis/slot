@@ -20,11 +20,11 @@ use std::fs::{self, File};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use nix::errno::Errno;
-use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::poll::{PollFd, PollFlags, poll};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use rustix::process::{PidfdFlags, pidfd_open, pidfd_send_signal};
@@ -453,6 +453,10 @@ const BLOCK_FD: &str = "9";
 const ENDED_UNNAMED: &str =
     "the job's process ended before `bwrap` named the first process of the sandbox";
 
+/// How long [`Start::hold`] waits for `bwrap` to name the first process of
+/// the sandbox. Nothing of the job has run by then.
+const NAME_WAIT: Duration = Duration::from_secs(60);
+
 /// The start of one sandbox: two pipes between the daemon and `bwrap`. On
 /// the one `bwrap` names the first process of the sandbox, the process
 /// every other process of the sandbox's pid namespace ends with. At the
@@ -514,18 +518,24 @@ impl Start {
     /// starts, and lets the job's command start then. `job` is a child of
     /// this process that is not reaped and leads its process group.
     ///
-    /// Waits until `bwrap` named the first process, or `job` has ended.
-    /// Takes a handle of the named process ([`First`]) and looks whether it
-    /// is a child of `job`. Only then the octet `bwrap` waits for is
-    /// written.
+    /// Waits until `bwrap` named the first process, at most 60 s, or until
+    /// `job` has ended. Takes a handle of the named process ([`First`]) and
+    /// looks whether it is a child of `job`. Only then the octet `bwrap`
+    /// waits for is written.
     ///
     /// An error says why no process is held: this system gives no handle of
-    /// a process, `job` ended before a process was named, or the named
-    /// process is no child of `job`. The process group of `job` has got
-    /// SIGKILL then, while `bwrap` waited at its pipe: the command has not
-    /// started, and does not start.
-    pub fn hold(mut self, job: i32) -> Result<First, String> {
-        let held = self.first(job);
+    /// a process, `job` ended before a process was named, no process was
+    /// named in that time, or the named process is no child of `job`. The
+    /// process group of `job` has got SIGKILL then, while `bwrap` waited at
+    /// its pipe: the command has not started, and does not start.
+    pub fn hold(self, job: i32) -> Result<First, String> {
+        self.hold_within(job, NAME_WAIT)
+    }
+
+    /// [`Self::hold`] with `wait` as the longest wait for the first process
+    /// to be named.
+    fn hold_within(mut self, job: i32, wait: Duration) -> Result<First, String> {
+        let held = self.first(job, wait);
         if held.is_err() {
             // No octet comes. `bwrap` waits on at its pipe, which does not
             // end with the ends of this process: its process group ends
@@ -535,21 +545,12 @@ impl Start {
         held
     }
 
-    /// [`Self::hold`] with `wait` as the longest wait for the first process
-    /// to be named. Here the wait of [`Self::hold`] has no bound, and this
-    /// holds no process: the process group of `job` gets SIGKILL.
-    #[cfg(test)]
-    fn hold_within(self, job: i32, _wait: Duration) -> Result<First, String> {
-        let _ = killpg(Pid::from_raw(job), Signal::SIGKILL);
-        drop(self);
-        Err("the wait for the first process has no bound".to_string())
-    }
-
-    /// The handle of the first process, with the octet written.
-    fn first(&mut self, job: i32) -> Result<First, String> {
+    /// The handle of the first process, with the octet written. `wait` is
+    /// the longest wait for its name.
+    fn first(&mut self, job: i32, wait: Duration) -> Result<First, String> {
         use std::io::Write as _;
         let own = pidfd(job).map_err(|e| format!("no handle of the job's process: {e}"))?;
-        let named = self.named(&own)?;
+        let named = self.named(&own, wait)?;
         let first = First::of(named, job)?;
         let go = self.block_w.write_all(b"\n");
         go.map_err(|e| format!("the pipe `bwrap` waits at: {e}"))?;
@@ -557,34 +558,48 @@ impl Start {
     }
 
     /// The number `bwrap` names as the first process of the sandbox. Waits
-    /// until it is there, or until the process behind `own`, the job's own,
-    /// has ended without it.
-    fn named(&mut self, own: &OwnedFd) -> Result<i32, String> {
+    /// until it is there, at most `wait`, or until the process behind
+    /// `own`, the job's own, has ended without it.
+    fn named(&mut self, own: &OwnedFd, wait: Duration) -> Result<i32, String> {
         use std::io::Read as _;
+        let until = Instant::now() + wait;
         let mut said = Vec::new();
         loop {
             if let Some(pid) = child_pid(&said) {
                 return Ok(pid);
             }
-            let told = {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let named = "`bwrap` named no first process of the sandbox";
+                return Err(format!("{named} within {wait:?}"));
+            }
+            // One look waits whole milliseconds, at least one and at most
+            // what a poll takes; the next look says whether the wait is over.
+            let ms = u16::try_from(left.as_millis()).unwrap_or(u16::MAX).max(1);
+            let (told, ended) = {
                 let mut fds = [
                     PollFd::new(self.info_r.as_fd(), PollFlags::POLLIN),
                     PollFd::new(own.as_fd(), PollFlags::POLLIN),
                 ];
-                match poll(&mut fds, PollTimeout::NONE) {
-                    Ok(_) => fds[0].revents().is_some_and(|r| !r.is_empty()),
+                match poll(&mut fds, ms) {
+                    Ok(_) => {
+                        let told = fds[0].revents().is_some_and(|r| !r.is_empty());
+                        let ended = fds[1].revents().is_some_and(|r| !r.is_empty());
+                        (told, ended)
+                    }
                     Err(Errno::EINTR) => continue,
                     Err(e) => return Err(format!("the pipe `bwrap` names on: {e}")),
                 }
             };
-            if !told {
+            if told {
+                let mut some = [0u8; 256];
+                match self.info_r.read(&mut some) {
+                    Ok(n) if n > 0 => said.extend_from_slice(&some[..n]),
+                    Ok(_) => return Err(ENDED_UNNAMED.to_string()),
+                    Err(e) => return Err(format!("the pipe `bwrap` names on: {e}")),
+                }
+            } else if ended {
                 return Err(ENDED_UNNAMED.to_string());
-            }
-            let mut some = [0u8; 256];
-            match self.info_r.read(&mut some) {
-                Ok(n) if n > 0 => said.extend_from_slice(&some[..n]),
-                Ok(_) => return Err(ENDED_UNNAMED.to_string()),
-                Err(e) => return Err(format!("the pipe `bwrap` names on: {e}")),
             }
         }
     }
