@@ -2002,10 +2002,15 @@ checkout that holds the workspace root does not bring the other workspaces back.
   The wait for the name has no bound of its own. The daemon hands a job its standard input,
   output and error and no other descriptor, so `bwrap` starts behind a line of `/bin/sh` that
   opens the two pipes by the daemon's entry in `/proc` and becomes `bwrap`
-  (`exec "$@" 8>/proc/<daemon>/fd/<n> 9</proc/<daemon>/fd/<m>`). The pipes are anonymous and
+  (`exec "$@" 8>/proc/<daemon>/fd/<n> 9<>/proc/<daemon>/fd/<m>`). The pipes are anonymous and
   closed in every other process the daemon starts; they have no name in the file system, and
   a job in a sandbox sees the `/proc` of its own pid namespace, where the daemon has no
-  entry. `slot serve --sandbox` does not start on a system without `pidfd_open` (Linux 5.3).
+  entry. The pipe `bwrap` waits at is open in `bwrap` for reading and writing (`9<>`), so it
+  does not end when the daemon closes its ends of it or ends itself: without the octet
+  `bwrap` waits on, and the command does not start. A daemon that ends while a sandbox
+  starts, by a signal too, leaves a `bwrap` that waits and has run nothing; the command of
+  the job has the pipe at no descriptor. `slot serve --sandbox` does not start on a system
+  without `pidfd_open` (Linux 5.3).
 - The end of a job (`end_left`): when the job's own process has ended and before the daemon
   reaps it, the daemon sends SIGKILL through the handle and waits until the handle says that
   its process has ended. The kernel ends every process of the namespace before init has

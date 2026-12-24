@@ -1926,7 +1926,8 @@ replace or install a program another build needs, or change another build's tree
   to outlive a job is started outside the jobs. The daemon holds the first process of the
   sandbox from before the job's command starts. A job whose sandbox it cannot hold does not
   start: it ends with exit code 127 and the line `slot: job <id>: the sandbox did not start:
-  …`.
+  …`. When the daemon ends while a job's sandbox starts, the job's command does not start:
+  what stays is a `bwrap` that waits and has run nothing.
 - The network is the host's: the compile cache server answers on TCP and cargo may fetch.
 - `SLOT_SANDBOX=bwrap` is set in the job's environment.
 

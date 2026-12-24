@@ -465,6 +465,10 @@ const ENDED_UNNAMED: &str =
 /// ([`Start::launch`]). The pipes have no name in the file system. A job in
 /// a sandbox sees the `/proc` of its own pid namespace, where the daemon has
 /// no entry.
+///
+/// `bwrap` has the pipe it waits at open for reading and writing. So that
+/// pipe does not end when the daemon closes its ends of it, or ends itself:
+/// without the octet `bwrap` waits on, and the command does not start.
 #[derive(Debug)]
 pub struct Start {
     /// Where the daemon reads what `bwrap` names.
@@ -494,11 +498,13 @@ impl Start {
 
     /// `argv`, the line of [`Sandbox::wrap`], behind the line of `/bin/sh`
     /// that opens the two pipes at the descriptors 8 and 9 and becomes the
-    /// program of `argv`.
+    /// program of `argv`. The pipe `bwrap` names on is open there for
+    /// writing, the pipe it waits at for reading and writing (`9<>`).
     pub fn launch(&self, argv: Vec<String>) -> Vec<String> {
         let at = format!("/proc/{}/fd", std::process::id());
-        let (info, block) = (self.info_w.as_raw_fd(), self.block_r.as_raw_fd());
-        let open = format!("exec \"$@\" {INFO_FD}>{at}/{info} {BLOCK_FD}<{at}/{block}");
+        let info = format!("{INFO_FD}>{at}/{}", self.info_w.as_raw_fd());
+        let block = format!("{BLOCK_FD}<>{at}/{}", self.block_r.as_raw_fd());
+        let open = format!("exec \"$@\" {info} {block}");
         let mut line = vec!["/bin/sh".into(), "-c".into(), open, "sh".into()];
         line.extend(argv);
         line
@@ -521,9 +527,9 @@ impl Start {
     pub fn hold(mut self, job: i32) -> Result<First, String> {
         let held = self.first(job);
         if held.is_err() {
-            // Before the pipes close with `self`: at the end of its pipe
-            // `bwrap` goes on as at an octet. A process with SIGKILL pending
-            // does not come back from its read.
+            // No octet comes. `bwrap` waits on at its pipe, which does not
+            // end with the ends of this process: its process group ends
+            // here, so no `bwrap` stays that waits.
             let _ = killpg(Pid::from_raw(job), Signal::SIGKILL);
         }
         held

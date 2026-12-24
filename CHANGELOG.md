@@ -50,7 +50,9 @@
   that process is. A reload of the daemon passes the hold on with the running job. A job
   whose sandbox the daemon cannot hold does not start: exit code 127
   and the line `slot: job <id>: the sandbox did not start: …`; the check of an order is then
-  refused with `service-failed`. While the daemon waits for what a job left, its log says so
+  refused with `service-failed`. When the daemon ends while a job's sandbox starts, the
+  job's command does not start: what stays is a `bwrap` that waits and has run nothing.
+  While the daemon waits for what a job left, its log says so
   once after 10 s (`slot: job <id>: what it left in its sandbox has not ended after 10 s; …`).
   `slot serve --sandbox` needs Linux 5.3 or newer (`pidfd_open`), and does not start without.
 
