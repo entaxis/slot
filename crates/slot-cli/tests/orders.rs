@@ -1702,9 +1702,12 @@ fn an_answer_nobody_takes_ends_the_connection() {
     });
     let why = ended.recv_timeout(Duration::from_secs(30));
     assert!(why.is_ok(), "the connection stays:\n{}", s.log());
-    // The service takes orders as before.
+    // The service takes orders as before. A line has the 300 ms too: a
+    // caller whose line comes after them is closed unread, and the next
+    // one sends the line again.
     let unknown = refused("look", "o-1", "id-unknown");
-    assert_eq!(parsed(&s.ask(&look("o-1"))), unknown);
+    let looked = served(&s, &look("o-1"));
+    assert_eq!(parsed(&looked), unknown, "{}", s.log());
 }
 
 #[test]
@@ -2075,8 +2078,9 @@ fn first_read(s: &Service, order: &str) -> String {
 }
 
 /// What the first caller that is served reads after it sent the line
-/// `order`: a caller beyond the connections of the service is closed
-/// unread, and the next one sends the line again.
+/// `order`: a caller beyond the connections of the service, or one whose
+/// line comes after the time the service waits for it, is closed unread,
+/// and the next one sends the line again.
 fn served(s: &Service, order: &str) -> String {
     let read = std::cell::RefCell::new(String::new());
     s.until("a caller to be served", || {
