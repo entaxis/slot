@@ -1989,9 +1989,11 @@ checkout that holds the workspace root does not bring the other workspaces back.
 - The start of a job (`sandbox::Start`): the daemon holds bwrap's init by a handle of the
   process (a pidfd, `sandbox::First`) from before the job's command starts. `bwrap` gets two
   pipes for it: on `--info-fd` it names its init (`child-pid`), and at `--block-fd` it waits
-  before it starts the command. The daemon reads the number, opens the handle, looks whether
-  that process is a child of the job's own process (the outer `bwrap`, an unreaped child of
-  the daemon, so its number names it) and then writes the octet `bwrap` waits for. The handle
+  before it starts the command. The daemon reads what `bwrap` writes on `--info-fd` to its
+  closing brace: `bwrap` has written all of it then, and closes its end. From that the daemon
+  takes the number, opens the handle, looks whether that process is a child of the job's own
+  process (the outer `bwrap`, an unreaped child of the daemon, so its number names it) and
+  then writes the octet `bwrap` waits for. The handle
   names its process and no other, in whatever session or process group that process is and
   whatever becomes of its number. A sandbox that is not held does not start: the job's process
   group gets SIGKILL while `bwrap` waits at its pipe, and the job ends with exit code 127 and
@@ -2002,8 +2004,9 @@ checkout that holds the workspace root does not bring the other workspaces back.
   process in the daemon's table: a reload waits for it as for every job that starts
   (§ 15.2), and the daemon does not re-execute meanwhile. A cancel in that time ends the
   start with the job's process group. The daemon waits 60 s for the name
-  (`sandbox::NAME_WAIT`); nothing of the job has run by then, and a sandbox that named no
-  process does not start. The daemon hands a job its standard input,
+  (`sandbox::NAME_WAIT`), one time from the start of the wait to the closing brace; nothing
+  of the job has run by then, and a sandbox that named no process to that brace does not
+  start. The daemon hands a job its standard input,
   output and error and no other descriptor, so `bwrap` starts behind a line of `/bin/sh` that
   opens the two pipes by the daemon's entry in `/proc` and becomes `bwrap`
   (`exec "$@" 8>/proc/<daemon>/fd/<n> 9<>/proc/<daemon>/fd/<m>`). The pipes are anonymous and

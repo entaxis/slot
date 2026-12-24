@@ -518,7 +518,8 @@ impl Start {
     /// starts, and lets the job's command start then. `job` is a child of
     /// this process that is not reaped and leads its process group.
     ///
-    /// Waits until `bwrap` named the first process, at most 60 s, or until
+    /// Waits until `bwrap` named the first process, to the closing brace of
+    /// what it writes on its pipe, at most 60 s for all of it, or until
     /// `job` has ended. Takes a handle of the named process ([`First`]) and
     /// looks whether it is a child of `job`. Only then the octet `bwrap`
     /// waits for is written.
@@ -558,13 +559,16 @@ impl Start {
     }
 
     /// The number `bwrap` names as the first process of the sandbox. Waits
-    /// until it is there, at most `wait`, or until the process behind
+    /// until `bwrap` wrote it and the closing brace of what it writes on
+    /// its pipe, at most `wait` for all of it, or until the process behind
     /// `own`, the job's own, has ended without it.
     fn named(&mut self, own: &OwnedFd, wait: Duration) -> Result<i32, String> {
         use std::io::Read as _;
         let until = Instant::now() + wait;
         let mut said = Vec::new();
         loop {
+            // The number counts with the closing brace: `bwrap` has written
+            // all it writes on this pipe then, and this end of it may close.
             if let Some(pid) = child_pid(&said) {
                 return Ok(pid);
             }
@@ -606,12 +610,15 @@ impl Start {
 }
 
 /// The number behind `"child-pid":` in what `bwrap` wrote to its info pipe
-/// so far. `None` until something follows the number: then it is complete.
+/// so far. `None` until the closing brace of what it writes there is read:
+/// the number is taken from the text before the brace, so it is complete,
+/// and `bwrap` has written all it writes on that pipe.
 fn child_pid(said: &[u8]) -> Option<i32> {
     let said = std::str::from_utf8(said).ok()?;
-    let rest = said.split_once("\"child-pid\":")?.1.trim_start();
-    let end = rest.find(|c: char| !c.is_ascii_digit())?;
-    rest[..end].parse().ok()
+    let (whole, _) = said.split_once('}')?;
+    let rest = whole.split_once("\"child-pid\":")?.1.trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit());
+    rest[..end.unwrap_or(rest.len())].parse().ok()
 }
 
 /// A handle of the process `pid` (a pidfd). It names that process and no
