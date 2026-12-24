@@ -1244,7 +1244,11 @@ mod tests {
         assert_eq!(orders.found("t1", "o-2", start + limit), over);
         assert_eq!(orders.found("t1", "o-3", start + limit), over);
         assert_eq!(orders.found("t2", "o-2", start + limit), Found::Free);
-        // The lock is given back and taken again: the time starts anew.
+        // The lock is given back and taken again: the time starts anew. It
+        // is given back by name, before its file is dropped: a child that
+        // another test of this process forks keeps a copy of the descriptor
+        // until it execs, and a lock lives with the copy.
+        lock.unlock().unwrap();
         drop(lock);
         let later = start + limit + second;
         assert_eq!(orders.found("t1", "o-2", later), Found::Free);
