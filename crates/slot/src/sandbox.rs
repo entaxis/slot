@@ -53,8 +53,10 @@ pub enum Create {
 pub struct Job<'a> {
     /// The job's working directory.
     pub cwd: &'a Path,
-    /// The root of the job's synced workspace (`<ws-root>/<id>`); `None`
-    /// for a local job.
+    /// The tree the daemon names for the job: the root of its synced
+    /// workspace (`<ws-root>/<id>`), or the copy of the commit for the
+    /// check of an order. `None` for any other local job: its tree is the
+    /// checkout that holds its working directory.
     pub workspace: Option<&'a Path>,
     /// The job's Cargo target directory, when the daemon knows it.
     pub target_dir: Option<PathBuf>,

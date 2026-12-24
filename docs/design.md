@@ -1926,7 +1926,7 @@ daemon creates it (column *created*):
 
 | path | why | created |
 |---|---|---|
-| the job's checkout: `<ws-root>/<id>` for a synced workspace; for a local job the nearest ancestor of its directory with a `.git` entry below the home directory (a home kept in git is not a checkout), else the directory | a build writes generated files and `Cargo.lock` in its tree | no |
+| the job's checkout: `<ws-root>/<id>` for a synced workspace; for the check of an order its copy of the commit (§ 29), whatever directory holds the daemon's state directory; for any other local job the nearest ancestor of its directory with a `.git` entry below the home directory (a home kept in git is not a checkout), else the directory | a build writes generated files and `Cargo.lock` in its tree | no |
 | the job's target directory: `<cache-root>/target/<id>`, or for a local job `--target-dir`, `CARGO_TARGET_DIR` or the workspace's `target/` | what cargo builds | yes |
 | `/tmp`, a private tmpfs; `TMPDIR=/tmp` in the job's environment | temporary files of compilers and tests; gone with the job, so nothing is left to clean and no job reads another's | (tmpfs) |
 | `$CARGO_HOME/registry`, `$CARGO_HOME/git` | cargo's download cache of crates and git dependencies, shared by every build | when `CARGO_HOME` exists |

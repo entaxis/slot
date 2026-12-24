@@ -3071,6 +3071,15 @@ impl Server {
         if let Some(sandbox) = &self.cfg.sandbox {
             env = crate::sandbox::Sandbox::env(env);
             let workspace = req.workspace.as_ref().and_then(|w| self.tree(w).ok());
+            // The check of an order writes its copy of the commit and no
+            // directory above it: the order service runs it there, and the
+            // copy is its tree whatever holds the daemon's state directory.
+            let of_order = self.orders.as_ref().is_some_and(|o| o.runs(id));
+            let tree = if of_order {
+                Some(cwd.as_path())
+            } else {
+                workspace.as_deref()
+            };
             let target_dir = match &req.workspace {
                 // The hold process of a gated job builds nothing.
                 _ if install || gated => None,
@@ -3079,7 +3088,7 @@ impl Server {
             };
             let job = crate::sandbox::Job {
                 cwd: &cwd,
-                workspace: workspace.as_deref(),
+                workspace: tree,
                 target_dir,
                 env: &env,
                 ws_root: &self.cfg.ws_root,

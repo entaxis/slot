@@ -37,6 +37,8 @@
   one that the commit holds, the order of a check under a daemon with a sandbox is refused
   with `commit-not-checkable`: no job is made, the answer is the first of its id, and the
   daemon's standard error names the link.
+- Under `slot serve --sandbox`, the check of an order writes its copy of the commit and no
+  directory above it, also when the daemon's state directory lies in a git checkout.
 
 ## 0.66.1 — 2026-12-23
 

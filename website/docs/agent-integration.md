@@ -203,9 +203,11 @@ priority = "low"
 - A check runs the commit's own code: its build scripts, its tests, whatever the command starts.
   So each check says `sandbox = true` or `sandbox = false`; the key has no default. `true` is for
   a daemon that [runs every job in a sandbox](remote-builds.md#run-every-job-in-a-sandbox): under
-  a daemon without one the service stays off. With `HOME` in its `env`, a check in the sandbox
-  can write cargo's download caches (`~/.cargo/registry`, `~/.cargo/git`). `false` lets the check
-  run as the daemon's user where the daemon has no sandbox.
+  a daemon without one the service stays off. A check in the sandbox writes its copy of the
+  commit and no directory above it, also when the daemon's state directory lies in a git
+  checkout. With `HOME` in its `env`, a check in the sandbox can write cargo's download caches
+  (`~/.cargo/registry`, `~/.cargo/git`). `false` lets the check run as the daemon's user where
+  the daemon has no sandbox.
 - With `slot serve --memory-max`, `systemd-run --user` starts the command of a check in its
   scope. It gets the daemon's `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` to find the user
   bus; the command starts without them unless `env` names them.
