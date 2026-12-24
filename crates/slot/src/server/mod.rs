@@ -713,9 +713,10 @@ const LEFT_PAUSE: Duration = Duration::from_millis(50);
 const LEFT_SAID: Duration = Duration::from_secs(10);
 
 /// Ends what the job `job` in a sandbox left behind it, and returns when it
-/// has ended. Called when the job's own process has ended and is not reaped
-/// yet: it leads the process group `group`, and until it is reaped that
-/// number names its group and no other.
+/// has ended. Called when the job's own process has ended, or is to end
+/// with its group because its sandbox did not start ([`unstarted`]), and is
+/// not reaped yet: it leads the process group `group`, and until it is
+/// reaped that number names its group and no other.
 ///
 /// `first` is the first process of the sandbox's pid namespace, held by a
 /// handle from before the job's command started
@@ -771,11 +772,14 @@ fn end_left(job: i64, group: i32, first: Option<&First>, asked: &AtomicBool) {
     }
 }
 
-/// Ends the process `child` of a job whose sandbox did not start: its
-/// process group gets SIGKILL and the process is reaped. Returns what the
-/// process wrote to its standard error by then, behind a line feed.
-fn unstarted(mut child: std::process::Child) -> String {
-    let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
+/// Ends the process `child` of the job `job`, whose sandbox did not start:
+/// its process group gets SIGKILL, every other process of the group has
+/// ended ([`end_left`]), and then the process is reaped. So when the job is
+/// finished, no process of that start has a file of the job open: none
+/// holds the lock of an order, which is the job's standard input. Returns
+/// what the process wrote to its standard error by then, behind a line feed.
+fn unstarted(job: i64, mut child: std::process::Child) -> String {
+    end_left(job, child.id() as i32, None, &AtomicBool::new(false));
     let _ = child.wait();
     let mut said = Vec::new();
     if let Some(err) = child.stderr.take() {
@@ -3456,7 +3460,7 @@ impl Server {
             match held {
                 Ok(held) => first = Some(Arc::new(held)),
                 Err(why) => {
-                    let ended = tokio::task::spawn_blocking(move || unstarted(child));
+                    let ended = tokio::task::spawn_blocking(move || unstarted(id, child));
                     let said = ended.await.unwrap_or_default();
                     let msg = format!("slot: job {id}: the sandbox did not start: {why}{said}");
                     return self.finish(id, &tx, failed(msg)).ok();

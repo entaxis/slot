@@ -1999,8 +1999,12 @@ checkout that holds the workspace root does not bring the other workspaces back.
   group gets SIGKILL while `bwrap` waits at its pipe, and the job ends with exit code 127 and
   the line `slot: job <id>: the sandbox did not start: …` (the job's process ended before it
   named a process, it named none within 60 s, the named process is no child of it, the system
-  gave no handle), with what `bwrap` wrote to its standard error behind it. The check of an
-  order has no result then (`service-failed`). Until the handle is held the job has no
+  gave no handle), with what `bwrap` wrote to its standard error behind it. The daemon
+  finishes that job when every process of the group has ended (`unstarted`, by `end_left`):
+  none of them has a file of the job open then, so no process of the start holds the lock of
+  an order, which is the job's standard input. The check of an order whose sandbox did not
+  start has no result (`service-failed`), and its answer comes when the job is finished.
+  Until the handle is held the job has no
   process in the daemon's table: a reload waits for it as for every job that starts
   (§ 15.2), and the daemon does not re-execute meanwhile. A cancel in that time ends the
   start with the job's process group. The daemon waits 60 s for the name

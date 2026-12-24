@@ -50,9 +50,11 @@
   that process is. A reload of the daemon passes the hold on with the running job. A job
   whose sandbox the daemon cannot hold does not start: exit code 127 and the line
   `slot: job <id>: the sandbox did not start: …`; the check of an order is then refused with
-  `service-failed`. The daemon waits 60 s for `bwrap` to name that process; a sandbox that
-  named none by then does not start. When the daemon ends while a job's sandbox starts, the
-  job's command does not start: what stays is a `bwrap` that waits and has run nothing.
+  `service-failed`. Such a job is finished, and the order answered, when every process of
+  the job's process group has ended. The daemon waits 60 s for `bwrap` to name that process;
+  a sandbox that named none by then does not start. When the daemon ends while a job's
+  sandbox starts, the job's command does not start: what stays is a `bwrap` that waits and
+  has run nothing.
   Under the units slot ships (`contrib/slot.service` with `KillMode=mixed`, the
   `slot-node.service` of a build node with `KillMode=control-group`) systemd ends it with
   the rest of the unit. Without such a unit (a daemon started by hand, `KillMode=process`),
