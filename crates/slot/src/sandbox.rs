@@ -1092,13 +1092,17 @@ mod tests {
         assert!(info.starts_with(&at) && block.starts_with(&at), "{line:?}");
     }
 
-    /// The first process is read from what `bwrap` wrote when its number is
-    /// complete: something follows it.
+    /// The first process is read from what `bwrap` wrote when its closing
+    /// brace is there, in one piece with the number or after it. Until then
+    /// no number is read from it.
     #[test]
-    fn the_first_process_is_read_when_its_number_is_complete() {
+    fn the_first_process_is_read_when_the_closing_brace_is_there() {
         let whole = b"{\n    \"child-pid\": 4711,\n    \"ipc-namespace\": 4026532001\n}\n";
         assert_eq!(child_pid(whole), Some(4711));
         assert_eq!(child_pid(b"{ \"child-pid\": 12 }\n"), Some(12));
+        assert_eq!(child_pid(b"{\"child-pid\":12}"), Some(12));
+        let part = b"{\n    \"child-pid\": 4711,\n    \"ipc-namespace\": 40";
+        assert_eq!(child_pid(part), None);
         assert_eq!(child_pid(b"{\n    \"child-pid\": 47"), None);
         assert_eq!(child_pid(b"{\n    \"child"), None);
     }
@@ -1271,5 +1275,115 @@ echo ran > ran"#;
         assert!(why.contains("named no first process"), "{why}");
         assert_eq!(job.wait().unwrap().signal(), Some(Signal::SIGKILL as i32));
         assert!(!dir.path().join("ran").exists());
+    }
+
+    /// A stand-in for `bwrap` as [`NAMES_FIRST`] that names the first
+    /// process in two parts: the number, and after a pause of its own the
+    /// rest with the closing brace. Then it closes the descriptor 8, waits
+    /// for a line at the descriptor 9 and writes the file `ran`.
+    const NAMES_IN_PARTS: &str = r#"mkfifo first up
+setsid sh -c 'exec 3<>first; echo up > up; read line 0<&3' &
+read line < up
+printf '{ "child-pid": %s,' "$!" 1>&8
+sleep 0.3
+printf ' "pid-namespace": 1 }\n' 1>&8
+exec 8>&-
+read line 0<&9
+echo ran > ran"#;
+
+    /// What a sandbox names is read to its closing brace: a sandbox that
+    /// writes the number of its first process and the rest later is held
+    /// when the rest is there. It writes all of it, and its command starts.
+    #[test]
+    fn a_sandbox_that_names_its_first_process_in_parts_is_held_and_its_command_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = Reader(dir.path().join("first"));
+        let start = Start::new().unwrap();
+        let mut job = launched(&start, NAMES_IN_PARTS, dir.path());
+        let first = start.hold(job.id() as i32);
+        // The pause is the stand-in's. It wrote its last part, the command
+        // ran, and its process ended.
+        let status = job.wait().unwrap();
+        assert!(status.success(), "{status:?}");
+        assert!(dir.path().join("ran").exists());
+        let first = first.expect("the first process is held");
+        assert!(reader.is_there() && !first.ended());
+        first.kill();
+        assert!(first.ended_within(LONG));
+    }
+
+    /// Whether the stand-in of `start` wrote at its descriptor 8, after a
+    /// wait of at most 30 s for it.
+    fn wrote(start: &Start) -> bool {
+        let mut fds = [PollFd::new(start.info_r.as_fd(), PollFlags::POLLIN)];
+        poll(&mut fds, 30_000u16).is_ok_and(|ready| ready > 0)
+    }
+
+    /// A stand-in for `bwrap` that writes the number of a first process and
+    /// no closing brace, and then a space every 100 ms for 30 s.
+    const NAMES_WITHOUT_END: &str = r#"printf '{ "child-pid": 1,' 1>&8
+i=0
+while [ "$i" -lt 300 ]; do
+  printf ' ' 1>&8
+  sleep 0.1
+  i=$((i + 1))
+done"#;
+
+    /// The time of a start is one time for all that a sandbox writes: a
+    /// sandbox that writes on without the closing brace is not held when
+    /// that time is over, and the job's process group gets SIGKILL.
+    #[test]
+    fn a_sandbox_that_writes_on_and_names_no_end_is_not_held_after_the_time_of_its_start() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let start = Start::new().unwrap();
+        let mut job = launched(&start, NAMES_WITHOUT_END, dir.path());
+        let there = wrote(&start);
+        let time = Duration::from_secs(1);
+        let held = start.hold_within(job.id() as i32, time);
+        let why = held.err().unwrap_or_default();
+        assert!(there, "the stand-in wrote");
+        assert!(why.contains("named no first process"), "{why}");
+        assert_eq!(job.wait().unwrap().signal(), Some(Signal::SIGKILL as i32));
+    }
+
+    /// A stand-in for `bwrap` that writes the number of a first process,
+    /// closes the descriptor 8 without a closing brace, waits for a line at
+    /// the descriptor 9 and then writes the file `ran`, as the command.
+    const NAMES_HALF: &str = r#"printf '{ "child-pid": 1,' 1>&8
+exec 8>&-
+read line 0<&9
+echo ran > ran"#;
+
+    /// A sandbox that closes its pipe before the closing brace of what it
+    /// names is not held: when the time of its start is over, the job's
+    /// process group gets SIGKILL, and the command does not start.
+    #[test]
+    fn a_sandbox_that_closes_its_pipe_before_the_end_of_what_it_names_is_not_held() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let start = Start::new().unwrap();
+        let mut job = launched(&start, NAMES_HALF, dir.path());
+        let there = wrote(&start);
+        let short = Duration::from_millis(200);
+        let held = start.hold_within(job.id() as i32, short);
+        let why = held.err().unwrap_or_default();
+        assert!(there, "the stand-in wrote");
+        assert!(why.contains("named no first process"), "{why}");
+        assert_eq!(job.wait().unwrap().signal(), Some(Signal::SIGKILL as i32));
+        assert!(!dir.path().join("ran").exists());
+    }
+
+    /// A sandbox whose process ends before the closing brace of what it
+    /// names is not held.
+    #[test]
+    fn a_sandbox_that_ends_before_the_end_of_what_it_names_is_not_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = Start::new().unwrap();
+        let half = "printf '{ \"child-pid\": 1,' 1>&8\nexit 3";
+        let mut job = launched(&start, half, dir.path());
+        let why = start.hold(job.id() as i32).err().unwrap_or_default();
+        assert!(why.contains("ended before"), "{why}");
+        assert_eq!(job.wait().unwrap().code(), Some(3));
     }
 }

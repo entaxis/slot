@@ -2055,7 +2055,10 @@ fn a_check_for_a_sandbox_under_a_daemon_with_one_runs_in_it() {
 /// the file `no-name` is there, it names no process, and notes its own
 /// number and the descriptor it waits at in the file `waits`
 /// ([`waiting_sandbox`]). In both the first process stays in the group of
-/// the program, as that of `bwrap` does until the command runs.
+/// the program, as that of `bwrap` does until the command runs. While the
+/// file `in-parts` is there, the program names the first process in two
+/// parts: the number, and after a pause of its own the rest of what it
+/// writes there, with the closing brace.
 const SANDBOX: &str = r#"#!/bin/sh
 printf '%s\t%s\n' "$PWD" "$(printf '%s ' "$@" | tr '\n' ' ')" >> 'ROOT/sandbox-calls'
 info= block=
@@ -2083,7 +2086,11 @@ $lead sh -c '
 named=$!
 if [ -e 'ROOT/other-first' ]; then named=$$; fi
 if [ -e 'ROOT/no-name' ]; then named=; fi
-if [ -n "$info" ] && [ -n "$named" ]; then
+if [ -n "$info" ] && [ -n "$named" ] && [ -e 'ROOT/in-parts' ]; then
+  printf '{ "child-pid": %s,' "$named" 1>&"$info"
+  sleep 0.3
+  printf ' "pid-namespace": 1 }\n' 1>&"$info"
+elif [ -n "$info" ] && [ -n "$named" ]; then
   printf '{ "child-pid": %s }\n' "$named" 1>&"$info"
 fi
 if [ -n "$block" ] && [ -z "$named" ]; then echo "$$ $block" > 'ROOT/waits'; fi
@@ -2422,6 +2429,19 @@ fn a_handed_over_check_in_a_sandbox_ends_with_the_first_process_of_its_sandbox()
     s.release();
     s.await_state("o-1", "ended");
     assert!(!first.is_held(), "the first process stays\n{}", s.log());
+}
+
+#[test]
+fn a_check_runs_when_its_sandbox_names_its_first_process_in_parts() {
+    let options = Options::default().check("noted", "sandbox = true\n");
+    let s = with_sandbox(options, &[("noted", NOTED)]);
+    std::fs::write(s.root().join("in-parts"), "").unwrap();
+    // The pause is the sandbox's. It writes all it names, and the command
+    // runs and ends with 0.
+    let answer = s.ask(&check("o-1", "t1", &s.commit, "noted"));
+    let want = ended("check", "o-1", 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    assert_eq!(s.lines("runs"), 1, "{}", s.log());
 }
 
 #[test]
