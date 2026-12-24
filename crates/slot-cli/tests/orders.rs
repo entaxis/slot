@@ -2075,11 +2075,12 @@ const IN_SANDBOX: &str = "sandbox = true\nenv = [\"PATH\", \"CARGO_TARGET_DIR\"]
 /// directory and notes its run in the file `runs`.
 const BUILT: &str = r#"echo built > "$CARGO_TARGET_DIR/made" && echo run >> "$d/runs""#;
 
-/// Orders the check `build` twice for a commit that holds the link `out`
-/// to a directory of the test. The target directory of the check is
-/// `target`, a path in the copy of the commit that goes through the link.
-/// Each time the order is refused; the daemon names the link, the sandbox
-/// does not start, and nothing is made where the link leads.
+/// Orders the check `build` for a commit that holds the link `out` to a
+/// directory of the test: under two ids, and under the first again. The
+/// target directory of the check is `target`, a path in the copy of the
+/// commit that goes through the link. Each order is refused with
+/// `commit-not-checkable` and nothing else; the daemon's log names the link,
+/// the sandbox does not start, and nothing is made where the link leads.
 fn assert_a_link_of_the_commit_is_refused(target: &str) {
     let options = Options::default()
         .env("CARGO_TARGET_DIR", target)
@@ -2091,22 +2092,61 @@ fn assert_a_link_of_the_commit_is_refused(target: &str) {
         std::os::unix::fs::symlink(&elsewhere, repo.join("out")).unwrap();
     });
     let link = s.root().join("state/orders-1/trees/linked/copy/out");
-    let want = refused("check", "o-1", "service-failed");
-    for _ in 0..2 {
-        let answer = s.ask(&check("o-1", "linked", &commit, "build"));
+    for id in ["o-1", "o-2", "o-1"] {
+        let answer = s.ask(&check(id, "linked", &commit, "build"));
+        let want = refused("check", id, "commit-not-checkable");
         assert_eq!(parsed(&answer), want, "{}", s.log());
         // The link of the commit is in the copy as the commit has it.
         assert_eq!(std::fs::read_link(&link).unwrap(), elsewhere);
     }
-    // The daemon's log names the id and the link: the job ended before its
-    // command started.
-    let said = said_of(&s, "o-1");
-    let named = format!("`{}` is a symbolic link", link.display());
-    assert!(said.contains("ended before its command started"), "{said}");
-    assert!(said.contains(&named), "{said}");
+    // The daemon's log names the id and the link; the answer names neither
+    // the link nor where it leads.
+    let named = format!("the commit holds the symbolic link `{}`", link.display());
+    for id in ["o-1", "o-2"] {
+        let said = said_of(&s, id);
+        assert!(said.contains(&named), "{said}");
+    }
     assert_eq!(s.sandbox_calls(), Vec::<String>::new(), "{}", s.log());
     assert_eq!(s.lines("runs"), 0);
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+}
+
+/// Whether a sandbox can be made on this machine. Where none can, the line
+/// that says the test `test` did not run goes to the standard error of the
+/// test program itself, past what is kept of a test's output.
+fn can_sandbox(test: &str) -> bool {
+    if slot::sandbox::Sandbox::find(Vec::new(), false).is_ok() {
+        return true;
+    }
+    let line = format!("test {test} did not run: no sandbox can be made on this machine\n");
+    let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    false
+}
+
+#[test]
+fn a_link_above_the_target_directory_leads_nothing_out_of_the_real_sandbox() {
+    if !can_sandbox("a_link_above_the_target_directory_leads_nothing_out_of_the_real_sandbox") {
+        return;
+    }
+    // `--sandbox` and a view of trees do not go together.
+    let wanted = Options::default()
+        .arg("--sandbox")
+        .env("CARGO_TARGET_DIR", "out/target")
+        .check("build", IN_SANDBOX)
+        .without("SLOT_TREE_VIEW");
+    let s = Service::start_with(&[("build", BUILT)], wanted, |_, _| {});
+    s.ready();
+    let elsewhere = s.root().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let commit = s.tree_with("linked", |repo| {
+        std::os::unix::fs::symlink(&elsewhere, repo.join("out")).unwrap();
+    });
+    let answer = s.ask(&check("o-1", "linked", &commit, "build"));
+    let want = refused("check", "o-1", "commit-not-checkable");
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    // Nothing is made where the link leads, and the command did not run.
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    assert_eq!(s.lines("runs"), 0);
 }
 
 #[test]
