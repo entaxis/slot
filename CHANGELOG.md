@@ -30,7 +30,10 @@
   `slot: refused: … is a symbolic link on the way to the job's target directory …`, before the
   daemon creates the directory and before `bwrap` starts. A target directory outside the
   checkout (`CARGO_TARGET_DIR`, `--target-dir`), cargo's home, Go's caches and the paths of
-  `--sandbox-write` are bound as before, a link in them too.
+  `--sandbox-write` are bound as before, a link in them too. For the check of an order the
+  daemon removes such a link from its copy of the commit before the check, the link and not
+  what it names, when a check left it there; with one that the commit holds, the order of a
+  check in the sandbox is refused with `service-failed` each time.
 
 ## 0.66.1 — 2026-12-23
 

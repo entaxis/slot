@@ -22,6 +22,12 @@
 //! directories of the commit's files, and what git lists as not the
 //! commit's and not ignored.
 //!
+//! A check may leave a symbolic link in the place of the directory that a
+//! check writes through a bind of its own, its target directory, or of a
+//! directory on the way to it. Such a link is removed when the copy is at
+//! its commit, before the check: the link, and not what it names. A link
+//! that the commit holds stays as the commit has it.
+//!
 //! The home of a tree and the copy in it are directories the daemon made.
 //! Before the copy is made, and before the changed files are counted, both
 //! are looked at without following a link: a link or a file in the place
@@ -43,7 +49,7 @@ use std::io::{Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -401,6 +407,78 @@ fn real(path: &Path) -> Result<(), String> {
 fn places(home: &Path) -> Result<(), String> {
     let looked = real(home).and_then(|()| real(&copy(home)));
     looked.map_err(|why| format!("the copy of the commit: {why}"))
+}
+
+/// The first symbolic link on the way from the directory `copy` to
+/// `written`, a path relative to it: its path, and its path in the copy as
+/// git prints one. No part is followed. `None` where every part is a
+/// directory, and where the way ends at a part that is something else, is
+/// not there or cannot be looked at. A path that leaves the copy has none.
+fn link_on_the_way(copy: &Path, written: &Path) -> Option<(PathBuf, Vec<u8>)> {
+    let mut at = copy.to_path_buf();
+    let mut below: Vec<u8> = Vec::new();
+    for part in written.components() {
+        let Component::Normal(part) = part else {
+            return None;
+        };
+        at.push(part);
+        if !below.is_empty() {
+            below.push(b'/');
+        }
+        below.extend_from_slice(part.as_bytes());
+        let meta = std::fs::symlink_metadata(&at).ok()?;
+        if meta.file_type().is_symlink() {
+            return Some((at, below));
+        }
+        if !meta.is_dir() {
+            return None;
+        }
+    }
+    None
+}
+
+/// Whether `path` is a symbolic link of the commit in what
+/// `git ls-files -s -z` printed: the mode of a link is 120000.
+fn is_link(staged: &[u8], path: &[u8]) -> bool {
+    staged.split(|b| *b == 0).any(|record| {
+        let tab = record.iter().position(|b| *b == b'\t');
+        let link = record.starts_with(b"120000 ");
+        tab.is_some_and(|tab| link && record[tab + 1..] == *path)
+    })
+}
+
+/// Removes a symbolic link that a check left on the way from the copy in
+/// `home` to `written`: a path in the copy, relative to it, that the next
+/// check writes through a bind of its own, its target directory. The first
+/// part of the path that is a link is removed, the link and never what it
+/// names, unless the commit holds it: that one stays as the commit has it.
+/// The daemon's user gets the rights on the directories that hold the link
+/// ([`rights`]). For the copy that [`renew`] brought to its commit: there a
+/// link at a path of the commit is the commit's own. git holds `lock` when
+/// it is asked for the paths of the commit, and the home and the copy are
+/// looked at first (`places`).
+pub fn remove_left_link(
+    home: &Path,
+    written: &Path,
+    lock: &File,
+    limits: Limits,
+) -> Result<(), String> {
+    places(home)?;
+    let copy = copy(home);
+    let Some((at, below)) = link_on_the_way(&copy, written) else {
+        return Ok(());
+    };
+    let paths = ["ls-files", "-s", "-z"];
+    let staged = on_copy(home, lock, &paths, "the paths of the commit", limits.copy)?;
+    if is_link(&staged, &below) {
+        return Ok(());
+    }
+    let mut named = below;
+    named.push(0);
+    rights::give(&copy, &named)?;
+    let gone = std::fs::remove_file(&at);
+    let at = at.display();
+    gone.map_err(|e| format!("the copy of the commit: `{at}`: {e}"))
 }
 
 /// Brings the copy in `home` to `commit`, whose objects are in `objects`:

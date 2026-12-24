@@ -2506,6 +2506,17 @@ directory the daemon made; one that is a link or a file fails the order with `se
 the daemon's log names the path, and nothing is made, removed or counted there or where a link
 leads.
 
+**A link on the way to the target directory.** When the copy is at its commit, the daemon works
+out the check's target directory as the pool does for the job (`evict::target_dir`, from the
+check's `argv`, its variables and the files of the commit). Where that is a path in the copy, it
+looks at each part of the way from the copy to it without following a link
+(`tree::remove_left_link`). The first part that is a symbolic link is removed, the link and not
+what it names, unless `ls-files -s -z` prints it with the mode of a link: then the commit holds
+it, and it stays as the commit has it. So a link that a check left where the commit ignores its
+name is gone before the next check, and under a sandbox the job of a commit that holds such a
+link ends before its command starts (§ 27): the order is refused with `service-failed`, each
+time.
+
 **The rights on the copy.** A check may leave a directory that the daemon's user cannot write or
 read. Before a step empties a directory, the daemon gives its user the rights to read, write and
 search it, added to those it has (`orders::rights`): slot's git directory before it is removed;

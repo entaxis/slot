@@ -940,11 +940,29 @@ impl Orders {
             Some(Err(e)) => return Err(format!("the lock of the order: {e}")),
             None => return Err("the order is not carried out by this daemon".into()),
         };
+        // The names the check takes over from the daemon's environment,
+        // and nothing else of it.
+        let taken = w.named.env.iter().filter_map(|name| {
+            let value = std::env::var(name).ok()?;
+            Some(format!("{name}={value}"))
+        });
+        let env: Vec<String> = taken.collect();
+        let copy = tree::copy(&w.home);
         let (home, objects, commit) = (w.home.clone(), w.objects.clone(), w.check.commit.clone());
         let limits = self.limits;
         let held = Arc::clone(&lock);
+        let (argv, vars, at) = (w.named.argv.clone(), env.clone(), copy.clone());
         let renewed = tokio::task::spawn_blocking(move || {
             let at_start = tree::renew(&home, &objects, &commit, &held, limits)?;
+            // The target directory of the check where it is a path in the
+            // copy, as the pool works it out for the job from the files of
+            // the commit: a sandbox binds it by that path, so a link that
+            // a check left on the way to it goes.
+            let target = crate::evict::target_dir(&argv, &vars, &at);
+            let written = target.as_deref().and_then(|t| t.strip_prefix(&at).ok());
+            if let Some(written) = written {
+                tree::remove_left_link(&home, written, &held, limits)?;
+            }
             tree::keep_at_start(&home, at_start)?;
             Ok::<_, String>(at_start)
         });
@@ -953,17 +971,11 @@ impl Orders {
         // repository of the settings and is not asked of git, so no git
         // command but the service's own runs there. The record of the job
         // carries it, for every reader of the job log.
-        crate::project::set(&tree::copy(&w.home), &w.repository);
-        // The names the check takes over from the daemon's environment,
-        // and nothing else of it.
-        let taken = w.named.env.iter().filter_map(|name| {
-            let value = std::env::var(name).ok()?;
-            Some(format!("{name}={value}"))
-        });
+        crate::project::set(&copy, &w.repository);
         let req = Request {
             argv: w.named.argv.clone(),
-            cwd: tree::copy(&w.home).to_string_lossy().into_owned(),
-            env: taken.collect(),
+            cwd: copy.to_string_lossy().into_owned(),
+            env,
             repo: w.repository.clone(),
             client: crate::orders::client(&w.id),
             priority: Some(w.named.priority),

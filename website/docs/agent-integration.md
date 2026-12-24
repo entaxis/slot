@@ -253,6 +253,11 @@ sends, for at most 10 min, drops it and closes.
   the `.gitignore` files of the commit ignore is not counted: `changed_at_start` is 0 over the
   build output of an earlier commit. `changed_at_start` is counted when the copy is made,
   before the job waits for its slots.
+- One thing that is ignored does not stay: a symbolic link that a check left in the place of a
+  check's target directory, or of a directory between the copy and it. It is removed before
+  the next check, the link and not what it names. A link there that the commit itself holds
+  stays; a check in the sandbox is then refused with `service-failed` each time, and the
+  daemon's standard error names the link.
 - The files of the copy are what the object store of the tree's repository holds under the name
   of the commit. git does not compare a file's content with its name when it writes the file,
   and slot does not either.
