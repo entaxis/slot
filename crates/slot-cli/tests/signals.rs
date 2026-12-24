@@ -60,7 +60,9 @@ impl Daemon {
             .unwrap();
         let d = Self { child, dir };
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !d.socket().exists() {
+        // The daemon takes a connection at its socket: `bind` makes the
+        // file of the socket, and `listen` is a call of its own after it.
+        while std::os::unix::net::UnixStream::connect(d.socket()).is_err() {
             assert!(Instant::now() < deadline, "daemon did not start");
             std::thread::sleep(Duration::from_millis(20));
         }

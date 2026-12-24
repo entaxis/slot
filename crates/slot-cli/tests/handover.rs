@@ -983,8 +983,10 @@ fn start_with_soft_nofile(soft: u64) -> Daemon {
         .spawn()
         .unwrap();
     let d = Daemon { child, dir };
+    // The daemon takes a connection at its socket: `bind` makes the file of
+    // the socket, and `listen` is a call of its own after it.
     d.wait_until("the daemon to start", Duration::from_secs(10), |d| {
-        d.socket().exists()
+        std::os::unix::net::UnixStream::connect(d.socket()).is_ok()
     });
     d
 }

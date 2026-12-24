@@ -754,7 +754,11 @@ impl Service {
             parent,
             options,
         };
-        s.until("the daemon's socket", || s.socket().exists());
+        // The daemon takes a connection at its socket: `bind` makes the
+        // file of the socket, and `listen` is a call of its own after it.
+        s.until("the daemon's socket", || {
+            UnixStream::connect(s.socket()).is_ok()
+        });
         s
     }
 

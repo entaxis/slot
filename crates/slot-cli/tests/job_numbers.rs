@@ -2,6 +2,7 @@
 //! highest number it gave to the file `last-job-id` there before the job
 //! uses it, and a daemon that starts gives numbers above it.
 
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -68,6 +69,12 @@ fn until(what: &str, mut ok: impl FnMut() -> bool) {
     }
 }
 
+/// Whether the daemon takes a connection at `socket`: `bind` makes the file
+/// of the socket, and `listen` is a call of its own after it.
+fn listens(socket: &Path) -> bool {
+    UnixStream::connect(socket).is_ok()
+}
+
 /// A job of the daemon in `root` that runs `script` with `$d` set to `root`.
 fn job(root: &Path, script: &str) -> Process {
     let client = Command::new(SLOT)
@@ -109,7 +116,7 @@ fn a_daemon_that_starts_gives_job_numbers_above_every_number_given_before() {
     let root = dir.path().canonicalize().unwrap();
     let socket = root.join("sock");
     let mut daemon = serve(&root);
-    until("the daemon's socket", || socket.exists());
+    until("the daemon's socket", || listens(&socket));
     // The first job writes its number and runs until the file `go` is
     // there or the test's directory is gone. The `sleep 0.01` paces the
     // loop; no assertion waits on it.
@@ -134,7 +141,7 @@ fn a_daemon_that_starts_gives_job_numbers_above_every_number_given_before() {
     // job the next number.
     std::fs::remove_file(&socket).unwrap();
     let _daemon = serve(&root);
-    until("the socket of the second daemon", || socket.exists());
+    until("the socket of the second daemon", || listens(&socket));
     let mut second = job(&root, r#"echo "$SLOT_JOB" > "$d/second""#);
     assert!(second.ended("the second job").success());
     assert_eq!(text(&root, "second"), "2");
