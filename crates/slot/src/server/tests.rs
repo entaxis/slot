@@ -34,8 +34,10 @@ fn start_cfg(tokens: usize, change: impl FnOnce(&mut Config)) -> Fixture {
             .unwrap()
             .block_on(async move { s.run().await })
     });
+    // The daemon takes connections when a connect succeeds: `bind` makes
+    // the file of the socket, and `listen` is a call of its own after it.
     for _ in 0..200 {
-        if cfg.socket.exists() {
+        if UnixStream::connect(&cfg.socket).is_ok() {
             break;
         }
         // The poll interval of a bounded wait.
