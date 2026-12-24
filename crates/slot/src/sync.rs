@@ -3125,6 +3125,48 @@ mod tests {
         assert!(!jobs.join(me.to_string()).exists());
     }
 
+    /// A job with more roots than its tree names each of them: the look
+    /// for any of them finds it, and its file holds a line for each.
+    #[test]
+    fn a_job_names_its_tree_and_each_of_its_roots() {
+        let t = tempfile::tempdir().unwrap();
+        let jobs = t.path().join("jobs");
+        let (tree, root) = (Path::new("/w/tree"), Path::new("/w/root"));
+        let me = std::process::id();
+        let held = [
+            TreeJob::register(&jobs, tree).unwrap(),
+            TreeJob::register(&jobs, root).unwrap(),
+        ];
+        assert_eq!(other_tree_job(&jobs, tree, 1), Some(me), "its tree");
+        assert_eq!(other_tree_job(&jobs, root, 1), Some(me), "its root");
+        assert_eq!(other_tree_job(&jobs, Path::new("/w"), 1), None);
+        assert_eq!(other_tree_job(&jobs, tree, me), None, "its own entry");
+        assert_eq!(
+            std::fs::read_to_string(jobs.join(me.to_string())).unwrap(),
+            "/w/tree\n/w/root\n"
+        );
+        drop(held);
+        assert!(!jobs.join(me.to_string()).exists());
+    }
+
+    /// The entries of a job end one by one: a path whose entry ended is
+    /// named no longer, the others are.
+    #[test]
+    fn a_job_that_ends_one_entry_still_names_its_other_paths() {
+        let t = tempfile::tempdir().unwrap();
+        let jobs = t.path().join("jobs");
+        let (tree, root) = (Path::new("/w/tree"), Path::new("/w/root"));
+        let me = std::process::id();
+        let of_tree = TreeJob::register(&jobs, tree).unwrap();
+        let of_root = TreeJob::register(&jobs, root).unwrap();
+        drop(of_tree);
+        assert_eq!(other_tree_job(&jobs, root, 1), Some(me), "its root");
+        assert_eq!(other_tree_job(&jobs, tree, 1), None, "its tree");
+        drop(of_root);
+        assert_eq!(other_tree_job(&jobs, root, 1), None);
+        assert!(!jobs.join(me.to_string()).exists());
+    }
+
     /// A live job that landed one directory's files at a path of a node
     /// keeps a job that would land another's there from claiming it, on
     /// that node only; the same files may land again; an entry of a pid

@@ -6,18 +6,22 @@
 //! Each blocking job holds its path until the test writes to its FIFO; a
 //! queued job's ssh notes every call made before the job it waits for
 //! ended.
+//!
+//! A job that runs on the node is named in the tree-job registry for its
+//! tree and for each other root (`sync::TreeJob`): a sync of any of them
+//! by another job keeps what the job wrote there.
 
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Stdio};
 
 use super::super::node_view::{rows, serve, until};
-use super::super::{Daemon, SAME_PATH, SLOT, forced_ssh_with, remote_command};
+use super::super::{Daemon, SAME_PATH, SLOT, forced_ssh_with, git, remote_command};
 use super::{node, with_branch_worktree};
 
 /// The checkouts of [`with_branch_worktree`], its node, and the runtime
 /// directory every client of the test shares, which holds the landing
-/// registry.
+/// registry and the tree-job registry.
 struct Bench {
     root: PathBuf,
     a: PathBuf,
@@ -61,12 +65,18 @@ impl Bench {
     /// waits until the test writes to the FIFO `<root>/<name>`, then
     /// creates `<root>/<name>.ended`; started, and returned once it runs.
     fn holder(&self, args: &[&str], name: &str) -> Held {
+        self.holder_after(args, name, ":")
+    }
+
+    /// [`Bench::holder`] whose job runs the shell command `first` before
+    /// it prints `held`.
+    fn holder_after(&self, args: &[&str], name: &str, first: &str) -> Held {
         let gate = self.root.join(name);
         let made = Command::new("mkfifo").arg(&gate).status().unwrap();
         assert!(made.success(), "mkfifo {}", gate.display());
         let ended = self.root.join(format!("{name}.ended"));
         let script = format!(
-            "echo held; read x < {}; touch {}",
+            "{first}; echo held; read x < {}; touch {}",
             gate.display(),
             ended.display()
         );
@@ -372,4 +382,73 @@ fn a_job_queued_first_for_a_path_goes_before_later_jobs() {
         "",
         "sent before the --root-from job ended"
     );
+}
+
+/// While a job runs on the node, a sync of any of its roots by another job
+/// keeps what the job wrote there. The first job has two roots beside its
+/// tree, `specs` with the files of `wt-specs` and `tools`, and makes a
+/// file at `specs` that `wt-specs` does not hold; the second job, with the
+/// same roots, syncs `specs`, and the file is still there.
+#[test]
+fn a_sync_keeps_what_a_running_job_wrote_in_each_of_its_roots() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let b = Bench::new(&root);
+    let tools = root.join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    git(&tools, &["init", "-q"]);
+    std::fs::write(tools.join("tool.txt"), "a tool\n").unwrap();
+    let args = ["--root", "../tools", "--root-from", "../specs=../wt-specs"];
+    let made = b.specs.join("made-by-the-job");
+    let held = b.holder_after(&args, "first", &format!("touch {}", made.display()));
+    assert!(made.is_file(), "the job made no file");
+    let argv = [&args[..], &["echo", "second"]].concat();
+    let mut child = b.spawn(&b.ssh, &argv).spawn().unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let synced = format!("(root {}, files of {})", b.specs.display(), b.wt.display());
+    let mut seen = String::new();
+    while !seen.contains(&synced) {
+        let mut line = String::new();
+        assert!(err.read_line(&mut line).unwrap() > 0, "{seen}");
+        seen.push_str(&line);
+    }
+    let kept = made.is_file();
+    held.release();
+    let (code, out, rest) = finish(child, err);
+    assert_eq!(code, Some(0), "{seen}{rest}");
+    assert_eq!(out, "second\n", "{seen}{rest}");
+    assert!(kept, "the file the first job made is gone: {seen}{rest}");
+}
+
+/// A job with a root beside its tree is named for the tree too: the second
+/// job says that its sync keeps the node's extra files for the first
+/// before it reports the tree as synced.
+#[test]
+fn a_sync_of_the_tree_of_a_running_job_with_a_root_keeps_its_extra_files() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let b = Bench::new(&root);
+    let held = b.holder(&[], "first");
+    let mut child = b.spawn(&b.ssh, &["echo", "second"]).spawn().unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let keeps = format!(
+        "slot: sync keeps the server's extra files: job of pid {} runs in this tree ",
+        held.child.id()
+    );
+    // The first line of the first sync, the tree's: that it keeps, or that
+    // the tree is synced.
+    let mut seen = String::new();
+    let first = loop {
+        let mut line = String::new();
+        assert!(err.read_line(&mut line).unwrap() > 0, "{seen}");
+        seen.push_str(&line);
+        if line.starts_with(&keeps) || line.starts_with("slot: synced to node in ") {
+            break line;
+        }
+    };
+    held.release();
+    let (code, out, rest) = finish(child, err);
+    assert_eq!(code, Some(0), "{seen}{rest}");
+    assert_eq!(out, "second\n", "{seen}{rest}");
+    assert!(first.starts_with(&keeps), "{seen}{rest}");
 }
