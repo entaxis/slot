@@ -529,6 +529,16 @@ impl Start {
         held
     }
 
+    /// [`Self::hold`] with `wait` as the longest wait for the first process
+    /// to be named. Here the wait of [`Self::hold`] has no bound, and this
+    /// holds no process: the process group of `job` gets SIGKILL.
+    #[cfg(test)]
+    fn hold_within(self, job: i32, _wait: Duration) -> Result<First, String> {
+        let _ = killpg(Pid::from_raw(job), Signal::SIGKILL);
+        drop(self);
+        Err("the wait for the first process has no bound".to_string())
+    }
+
     /// The handle of the first process, with the octet written.
     fn first(&mut self, job: i32) -> Result<First, String> {
         use std::io::Write as _;
@@ -1047,7 +1057,8 @@ mod tests {
 
     /// The launcher of a start is a line of `/bin/sh` that opens the two
     /// pipes by this process's entry in `/proc`, at the numbers `bwrap` is
-    /// told, and becomes the program behind it.
+    /// told, and becomes the program behind it. The pipe `bwrap` waits at
+    /// is open there for reading and writing.
     #[test]
     fn the_launcher_opens_the_pipes_by_this_process_in_proc() {
         let start = Start::new().unwrap();
@@ -1055,7 +1066,7 @@ mod tests {
         assert_eq!(line[..2], ["/bin/sh", "-c"], "{line:?}");
         assert_eq!(line[3..], ["sh", "bwrap", "--", "true"], "{line:?}");
         let at = format!("/proc/{}/fd/", std::process::id());
-        let (info, block) = line[2].split_once(" 9<").unwrap_or_default();
+        let (info, block) = line[2].split_once(" 9<>").unwrap_or_default();
         let info = info.strip_prefix("exec \"$@\" 8>").unwrap_or_default();
         assert!(info.starts_with(&at) && block.starts_with(&at), "{line:?}");
     }
@@ -1179,5 +1190,65 @@ echo ran > ran"#;
         let why = start.hold(job.id() as i32).err().unwrap_or_default();
         assert!(why.contains("ended before"), "{why}");
         assert_eq!(job.wait().unwrap().code(), Some(3));
+    }
+
+    /// A stand-in for `bwrap` that says at the descriptor 8 that it is up,
+    /// waits for a line at the descriptor 9 and then writes the file `ran`,
+    /// as the command.
+    const WAITS: &str = "echo up 1>&8\nread line 0<&9\necho ran > ran";
+
+    /// The pipe `bwrap` waits at does not end when the process that started
+    /// the sandbox closes its ends of the two pipes, as the end of that
+    /// process does: `bwrap` waits on, and the command does not start.
+    #[test]
+    fn a_sandbox_whose_starter_closed_the_pipes_waits_and_its_command_does_not_start() {
+        use std::io::Read as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::process::ExitStatusExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let start = Start::new().unwrap();
+        let mut job = launched(&start, WAITS, dir.path());
+        // The stand-in is up when its line is there: it has the two pipes.
+        let up = {
+            let mut fds = [PollFd::new(start.info_r.as_fd(), PollFlags::POLLIN)];
+            poll(&mut fds, 30_000u16).is_ok_and(|ready| ready > 0)
+        };
+        drop(start);
+        // A reader of the stand-in's pipe that does not wait finds no end
+        // of it, and no line: the stand-in waits on.
+        let no_wait = nix::fcntl::OFlag::O_NONBLOCK.bits();
+        let mut open = std::fs::OpenOptions::new();
+        open.read(true).custom_flags(no_wait);
+        let pipe = open.open(format!("/proc/{}/fd/9", job.id()));
+        let found = pipe.and_then(|mut pipe| pipe.read(&mut [0u8; 1]));
+        let waits = found.is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock);
+        // The stand-in ends with its process group, as a job does.
+        let _ = killpg(Pid::from_raw(job.id() as i32), Signal::SIGKILL);
+        let status = job.wait().unwrap();
+        assert!(up, "the stand-in is up");
+        assert!(waits, "the pipe of the start ended with its starter");
+        assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
+        assert!(!dir.path().join("ran").exists());
+    }
+
+    /// A stand-in for `bwrap` that names no process: it waits for a line at
+    /// the descriptor 9 and then writes the file `ran`, as the command.
+    const NAMES_NOTHING: &str = "read line 0<&9\necho ran > ran";
+
+    /// A sandbox that names no first process within the time of its start
+    /// is not held: the job's process group gets SIGKILL, and the command
+    /// does not start.
+    #[test]
+    fn a_sandbox_that_names_no_first_process_in_the_time_of_its_start_is_not_held() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let start = Start::new().unwrap();
+        let mut job = launched(&start, NAMES_NOTHING, dir.path());
+        let short = Duration::from_millis(200);
+        let held = start.hold_within(job.id() as i32, short);
+        let why = held.err().unwrap_or_default();
+        assert!(why.contains("named no first process"), "{why}");
+        assert_eq!(job.wait().unwrap().signal(), Some(Signal::SIGKILL as i32));
+        assert!(!dir.path().join("ran").exists());
     }
 }

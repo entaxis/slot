@@ -553,4 +553,80 @@ mod tests {
         let p = write(dir.path(), &newer).unwrap();
         assert!(read(&p).is_err());
     }
+
+    /// What a job of the test runs: it starts a process in a session of its
+    /// own that holds the FIFO `first` open, says its number and stays until
+    /// a line comes there, and ends itself.
+    const LEAVES_FIRST: &str = "mkfifo first\n\
+        setsid sh -c 'exec 3<>first; echo $$; read line 0<&3' &";
+
+    /// A handover that is read and not used ends the first process of a
+    /// job's sandbox through its handle, in a session of its own too.
+    #[test]
+    fn a_handover_that_is_given_up_ends_the_first_process_of_a_sandbox_by_its_handle() {
+        use nix::poll::{PollFd, PollFlags, poll};
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Stdio;
+        let dir = tempfile::tempdir().unwrap();
+        let mut sh = Command::new("sh");
+        sh.args(["-c", LEAVES_FIRST]).current_dir(dir.path());
+        sh.process_group(0).stdin(Stdio::null());
+        sh.stdout(Stdio::piped());
+        let mut job = sh.spawn().unwrap();
+        // The first process says its number when it holds the FIFO.
+        let mut said = String::new();
+        let out = job.stdout.take().unwrap();
+        BufReader::new(out).read_line(&mut said).unwrap();
+        let named = said.trim().parse::<i32>().ok();
+        let first = named.and_then(rustix::process::Pid::from_raw);
+        let first = first.expect("the number of the first process");
+        let flags = rustix::process::PidfdFlags::empty();
+        let handle = rustix::process::pidfd_open(first, flags).unwrap();
+        let seen = handle.try_clone().unwrap();
+        let number = raw(&handle);
+        // The record of a running job whose sandbox has this first process.
+        let running: Running = serde_json::from_value(serde_json::json!({
+            "job": {
+                "id": 1,
+                "argv": ["true"],
+                "cwd": "/",
+                "repo": "",
+                "toolchain": "",
+                "remote": false,
+                "tokens": 1,
+                "state": "running",
+                "enqueued_ms": 0,
+                "started_ms": 0,
+                "ended_ms": 0,
+                "exit": 0,
+                "cpu_s": 0.0,
+                "compile_server_cpu_s": 0.0,
+                "peak_rss": 0,
+            },
+            "pid": job.id(),
+            "held": 1,
+            "first": number,
+        }))
+        .unwrap();
+        let state = State {
+            running: vec![running],
+            ..State::default()
+        };
+        let fds = HashMap::from([(number, handle)]);
+        abandon(Inherited { state, fds });
+        // The handle says when its process has ended.
+        let mut look = [PollFd::new(seen.as_fd(), PollFlags::POLLIN)];
+        let ended = poll(&mut look, 30_000u16);
+        // A process that still reads the FIFO gets its line, and ends.
+        let no_wait = nix::fcntl::OFlag::O_NONBLOCK.bits();
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).custom_flags(no_wait);
+        if let Ok(mut fifo) = open.open(dir.path().join("first")) {
+            let _ = fifo.write_all(b"end\n");
+        }
+        let _ = job.wait();
+        assert_eq!(ended, Ok(1));
+    }
 }
