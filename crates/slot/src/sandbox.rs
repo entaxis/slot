@@ -251,34 +251,41 @@ impl Sandbox {
         .collect()
     }
 
-    /// Why `job` does not start: its target directory lies in its checkout,
+    /// Why `job` does not start: a path it may write lies in its checkout,
     /// and a part of the path from the checkout to it is a symbolic link or
-    /// cannot be looked at. The sandbox gives a job that directory as a
-    /// directory of its checkout, bound by its path. Each part below the
-    /// checkout is looked at without following a link, and the look ends at
-    /// a part that is not there: the daemon makes the rest as directories
-    /// ([`Sandbox::prepare`]). The daemon asks before it makes anything for
-    /// the job and before it starts `bwrap`.
+    /// cannot be looked at. That is its target directory there, and cargo's
+    /// home, a Go cache or a path of `--sandbox-write` that is named in the
+    /// checkout. The sandbox gives a job such a path as a path of its
+    /// checkout, bound by its name. Each part below the checkout is looked
+    /// at without following a link, and the look ends at a part that is not
+    /// there: the daemon makes the rest as [`Sandbox::prepare`] says. The
+    /// daemon asks before it makes anything for the job and before it
+    /// starts `bwrap`.
     ///
-    /// `None` for every other job. A path the machine's user names is not
-    /// looked at: a target directory outside the checkout, cargo's home,
-    /// Go's caches, `--sandbox-write`.
+    /// `None` for every other job. A path outside the checkout is not
+    /// looked at: the machine's user names it.
     pub fn refusal(&self, job: &Job<'_>) -> Option<String> {
         let writable = self.writable(job);
-        let tree = &writable.first().filter(|w| w.why == TREE_WHY)?.path;
-        let target = job.target_dir.as_ref()?;
-        if !writable.iter().any(|w| &w.path == target) {
+        let (tree, rest) = writable.split_first()?;
+        if tree.why != TREE_WHY {
             return None;
         }
-        let below = target.strip_prefix(tree).ok()?;
-        let (part, found) = link_below(tree, below)?;
-        Some(format!(
-            "slot: refused: `{}` {found} on the way to the job's target directory `{}`; in the \
-             sandbox a job writes that directory in its checkout, and no part of the path below \
-             the checkout is a link",
-            part.display(),
-            target.display()
-        ))
+        rest.iter().find_map(|w| {
+            let below = w.path.strip_prefix(&tree.path).ok()?;
+            let (part, found) = link_below(&tree.path, below)?;
+            let what = if job.target_dir.as_ref() == Some(&w.path) {
+                "the job's target directory"
+            } else {
+                "a path the job writes,"
+            };
+            Some(format!(
+                "slot: refused: `{}` {found} on the way to {what} `{}`; in the sandbox a job \
+                 writes that path in its checkout, and no part of the path below the checkout \
+                 is a link",
+                part.display(),
+                w.path.display()
+            ))
+        })
     }
 
     /// Creates what [`Sandbox::writable`] says the daemon creates.

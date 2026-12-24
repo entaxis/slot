@@ -1945,9 +1945,11 @@ creates it and before it starts `bwrap`, it looks at each part of the path from 
 the target directory without following a link (`Sandbox::refusal`). With a symbolic link there,
 or a part it cannot look at, the job does not start: it ends with exit code 127 and
 `slot: refused: … is a symbolic link on the way to the job's target directory …`. The look ends
-at a part that is not there; the daemon creates the rest. The paths the machine's user names are
-not looked at and are bound as they are named: a target directory outside the checkout, cargo's
-home, Go's caches, each `--sandbox-write` path.
+at a part that is not there; the daemon creates the rest. The same look and the same end hold
+for every other path the job may write that lies in its checkout: cargo's home, a Go cache or a
+`--sandbox-write` path named there (`… on the way to a path the job writes, …`). Outside the
+checkout these paths and a target directory are the machine's user's to name: they are not
+looked at and are bound as they are named.
 
 **Hidden**, an empty tmpfs over each, then the job's own paths bound again on top: the workspace
 root (other synced workspaces), `<cache-root>/target` (other jobs' target directories), and the

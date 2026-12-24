@@ -1938,7 +1938,9 @@ A job whose target directory lies in its checkout does not start when `target`, 
 between the checkout and it, is a symbolic link: it ends with exit code 127 and
 `slot: refused: … is a symbolic link on the way to the job's target directory …`. To build into
 another directory, name it with `CARGO_TARGET_DIR` or `--target-dir`: a target directory outside
-the checkout is bound as it is named.
+the checkout is bound as it is named. The same holds for cargo's home (`CARGO_HOME`), a Go cache
+(`GOCACHE`, `GOMODCACHE`, `GOPATH`) and a `--sandbox-write` path: named in the checkout behind a
+symbolic link, the job does not start; named outside the checkout, it is bound as it is named.
 
 With `--sandbox-fixed-paths` as well, a job sees its checkout at `/work/src` and its target
 directory at `/work/target` (`CARGO_TARGET_DIR=/work/target`), so every worktree of a repository

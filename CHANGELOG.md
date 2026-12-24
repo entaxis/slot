@@ -28,13 +28,15 @@
   when no part of the path from the checkout to that directory is a symbolic link. With a link
   there (`target` itself or a directory above it) the job ends with exit code 127 and the line
   `slot: refused: … is a symbolic link on the way to the job's target directory …`, before the
-  daemon creates the directory and before `bwrap` starts. A target directory outside the
-  checkout (`CARGO_TARGET_DIR`, `--target-dir`), cargo's home, Go's caches and the paths of
-  `--sandbox-write` are bound as before, a link in them too. For the check of an order the
-  daemon removes such a link from its copy of the commit before the check, the link and not
-  what it names, when a check left it there. With one that the commit holds, the order of a
-  check under a daemon with a sandbox is refused with `commit-not-checkable`: no job is made,
-  the answer is the first of its id, and the daemon's standard error names the link.
+  daemon creates the directory and before `bwrap` starts. The same holds for cargo's home, a
+  Go cache and a `--sandbox-write` path that are named in the checkout. Outside the checkout a
+  target directory (`CARGO_TARGET_DIR`, `--target-dir`), cargo's home, Go's caches and the
+  paths of `--sandbox-write` are bound as before, a link in them too. For the check of an
+  order the daemon removes a link on the way to the target directory from its copy of the
+  commit before the check, the link and not what it names, when a check left it there. With
+  one that the commit holds, the order of a check under a daemon with a sandbox is refused
+  with `commit-not-checkable`: no job is made, the answer is the first of its id, and the
+  daemon's standard error names the link.
 
 ## 0.66.1 — 2026-12-23
 

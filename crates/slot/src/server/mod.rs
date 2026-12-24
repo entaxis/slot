@@ -3087,9 +3087,10 @@ impl Server {
                 socket: &self.cfg.socket,
                 fifo: self.pool.path(),
             };
-            // A link on the way to the target directory in the checkout:
-            // the job ends before the daemon makes anything for it, and no
-            // sandbox starts.
+            // A link on the way to a path the job writes in its checkout,
+            // its target directory or a cache named there: the job ends
+            // before the daemon makes anything for it, and no sandbox
+            // starts.
             if let Some(why) = sandbox.refusal(&job) {
                 return self.finish(id, &tx, failed(why)).ok();
             }
