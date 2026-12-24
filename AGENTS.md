@@ -102,6 +102,12 @@ and reads no secret; a change of prose or of `website/` alone passes it without 
 static build that fails then shows on the pull request, not in the release of a tag.
 `crates/slot-docs/tests/ci/mod.rs` holds the job to the release's musl rows and build.
 
+The order service takes three orders, `check`, `look` and `show`. `show` names the file
+`<state-dir>/orders-1/output/<id>` that holds the end of an ended check's output
+(`crates/slot/src/orders/output.rs`; settings `output_octets` and `kept_outputs` of `orders.toml`).
+Its tests are the tests of `crates/slot-cli/tests/orders.rs` whose names contain `show` or
+`output`: `cargo test -p b10x-slot-cli --test orders -- show output`.
+
 - A test client that starts a job removes a caller's `SLOT_NODE` and `SLOT_PLACED`. Check the suite
   under a pin with `slot env SLOT_NODE=build-9 cargo test --workspace --locked` (`SLOT_ENV` did not
   carry `SLOT_NODE` to a node job).

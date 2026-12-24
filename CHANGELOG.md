@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.68.0 — 2026-12-24
+
 - The order service has a third order, `show`: for the id of an ended check it answers the path,
   the length and the SHA-256 of a file with the output of the check's command, and how many
   octets a limit left out (`left_out`). A program that orders a check reads there the names of

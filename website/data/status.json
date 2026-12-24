@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
   "asOf": "2026-12-24",
-  "source": "CHANGELOG.md 0.1.0 to 0.67.1 and docs/design.md sections 10 to 26",
+  "source": "CHANGELOG.md 0.1.0 to 0.68.0 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -287,7 +287,7 @@
       "area": "Agents",
       "label": "A program orders a check",
       "status": "shipped",
-      "detail": "A program that can only open a TLS connection orders a named check on one commit of a tree by an id of its own and reads the result with the job; the check runs as a job of the pool in a copy of the commit, and the same order again reads the first answer. The service listens on a loopback address, asks every caller for a certificate, says on the daemon's standard error where it listens, and is off unless its settings file is there: orders.toml, or the file slot serve --orders-file names (0.67.0).",
+      "detail": "A program that can only open a TLS connection orders a named check on one commit of a tree by an id of its own and reads the result with the job; the check runs as a job of the pool in a copy of the commit, and the same order again reads the first answer. The service listens on a loopback address, asks every caller for a certificate, says on the daemon's standard error where it listens, and is off unless its settings file is there: orders.toml, or the file slot serve --orders-file names (0.67.0). The order show names a file with the output of an ended check, for the caller that ordered it (0.68.0).",
       "href": "/docs/agent-integration#a-program-orders-a-check"
     },
     {
