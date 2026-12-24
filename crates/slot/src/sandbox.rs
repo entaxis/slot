@@ -14,6 +14,7 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
@@ -417,6 +418,51 @@ const NAMESPACES: &[&str] = &[
     "--unshare-ipc",
 ];
 
+/// The start of one sandbox, where the daemon holds the first process of
+/// the sandbox before the job's command starts. Here it has no pipe:
+/// [`Start::launch`] leaves a line as it is, and [`Start::hold`] holds no
+/// process and says so.
+#[derive(Debug)]
+pub struct Start;
+
+impl Start {
+    /// The start of one sandbox.
+    pub fn new() -> std::io::Result<Self> {
+        Ok(Self)
+    }
+
+    /// `argv`, the line the daemon starts.
+    pub fn launch(&self, argv: Vec<String>) -> Vec<String> {
+        argv
+    }
+
+    /// The first process of the sandbox that the process `job` starts: an
+    /// error, since none is held.
+    pub fn hold(self, _job: i32) -> Result<First, String> {
+        Err("the first process of the sandbox is not held".into())
+    }
+}
+
+/// The first process of a job's sandbox, as the daemon holds it. Here it
+/// names no process: none gets a signal, and none has ended.
+#[derive(Debug)]
+pub struct First;
+
+impl First {
+    /// Sends the process SIGKILL.
+    pub fn kill(&self) {}
+
+    /// Whether the process has ended, after a wait of at most `wait`.
+    pub fn ended_within(&self, _wait: Duration) -> bool {
+        false
+    }
+
+    /// Whether the process has ended.
+    pub fn ended(&self) -> bool {
+        false
+    }
+}
+
 /// The git checkout that holds `cwd`: the nearest ancestor with a `.git`
 /// entry below every home directory in `homes` (a home kept in git is not
 /// a checkout to build in), else `cwd` itself.
@@ -779,5 +825,148 @@ mod tests {
         assert_eq!(toolchain::get(&e, "TMPDIR"), Some("/tmp"));
         assert_eq!(toolchain::get(&e, ENV), Some("bwrap"));
         assert_eq!(toolchain::get(&e, "A"), Some("1"));
+    }
+
+    /// `bwrap` gets the two pipes of its start by their numbers.
+    #[test]
+    fn the_command_line_names_the_pipes_of_the_start() {
+        let e = env(&["HOME=/h"]);
+        let job = Job {
+            cwd: Path::new("/h/repo"),
+            workspace: None,
+            target_dir: None,
+            env: &e,
+            ws_root: Path::new("/ws"),
+            cache_root: Path::new("/c"),
+            socket: Path::new("/s"),
+            fifo: Path::new("/f"),
+        };
+        let line = sandbox(&[]).wrap(&job, env(&["true"])).join(" ");
+        assert!(line.contains(" --info-fd 8 --block-fd 9 "), "{line}");
+    }
+
+    /// The launcher of a start is a line of `/bin/sh` that opens the two
+    /// pipes by this process's entry in `/proc`, at the numbers `bwrap` is
+    /// told, and becomes the program behind it.
+    #[test]
+    fn the_launcher_opens_the_pipes_by_this_process_in_proc() {
+        let start = Start::new().unwrap();
+        let line = start.launch(env(&["bwrap", "--", "true"]));
+        assert_eq!(line[..2], ["/bin/sh", "-c"], "{line:?}");
+        assert_eq!(line[3..], ["sh", "bwrap", "--", "true"], "{line:?}");
+        let at = format!("/proc/{}/fd/", std::process::id());
+        let (info, block) = line[2].split_once(" 9<").unwrap_or_default();
+        let info = info.strip_prefix("exec \"$@\" 8>").unwrap_or_default();
+        assert!(info.starts_with(&at) && block.starts_with(&at), "{line:?}");
+    }
+
+    /// The longest wait of a test for the end of a process that got SIGKILL.
+    const LONG: Duration = Duration::from_secs(30);
+
+    /// `script` started with `sh` behind the launcher of `start`, as the
+    /// daemon starts `bwrap`: a child of this process that leads a process
+    /// group, with the pipes of the start at the descriptors 8 and 9.
+    fn launched(start: &Start, script: &str, dir: &Path) -> std::process::Child {
+        use std::os::unix::process::CommandExt as _;
+        let line = start.launch(env(&["sh", "-c", script]));
+        let mut sh = Command::new(&line[0]);
+        sh.args(&line[1..]).current_dir(dir).process_group(0);
+        sh.stdin(std::process::Stdio::null()).spawn().unwrap()
+    }
+
+    /// A FIFO that a process of a test reads until a line comes. A process
+    /// that still reads when the test ends gets its line, and ends.
+    struct Reader(PathBuf);
+
+    impl Reader {
+        /// Opens the FIFO for writing without waiting for a reader: the
+        /// error `ENXIO` says that no process has it open for reading.
+        fn writer(&self) -> std::io::Result<std::fs::File> {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let no_wait = nix::fcntl::OFlag::O_NONBLOCK.bits();
+            let mut open = std::fs::OpenOptions::new();
+            open.write(true).custom_flags(no_wait);
+            open.open(&self.0)
+        }
+
+        /// Whether a process has the FIFO open for reading.
+        fn is_there(&self) -> bool {
+            let found = self.writer();
+            let no_reader = found.as_ref().err().and_then(std::io::Error::raw_os_error);
+            no_reader != Some(nix::errno::Errno::ENXIO as i32)
+        }
+    }
+
+    impl Drop for Reader {
+        fn drop(&mut self) {
+            use std::io::Write as _;
+            if let Ok(mut fifo) = self.writer() {
+                let _ = fifo.write_all(b"end\n");
+            }
+        }
+    }
+
+    /// What a stand-in for `bwrap` does at its start: a first process in a
+    /// session of its own holds the FIFO `first` open and stays. The
+    /// stand-in names it on the descriptor 8, waits for a line at the
+    /// descriptor 9 and then writes the file `ran`, as the command.
+    const NAMES_FIRST: &str = r#"mkfifo first up
+setsid sh -c 'exec 3<>first; echo up > up; read line 0<&3' &
+read line < up
+echo "{ \"child-pid\": $! }" 1>&8
+read line 0<&9
+echo ran > ran"#;
+
+    /// The first process a sandbox names is held when the command starts,
+    /// in a session of its own too. SIGKILL through its handle ends it, and
+    /// the handle says when it has ended.
+    #[test]
+    fn the_first_process_a_sandbox_names_is_held_and_ends_by_its_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = Reader(dir.path().join("first"));
+        let start = Start::new().unwrap();
+        let mut job = launched(&start, NAMES_FIRST, dir.path());
+        let first = start.hold(job.id() as i32);
+        // The command ran, and its process ended.
+        assert!(job.wait().unwrap().success());
+        assert!(dir.path().join("ran").exists());
+        let first = first.expect("the first process is held");
+        assert!(reader.is_there() && !first.ended());
+        first.kill();
+        assert!(first.ended_within(LONG));
+        assert!(!reader.is_there());
+    }
+
+    /// A stand-in for `bwrap` that names itself as the first process: a
+    /// process of another parent than the job's own process.
+    const NAMES_ITSELF: &str = r#"echo "{ \"child-pid\": $$ }" 1>&8
+read line 0<&9
+echo ran > ran"#;
+
+    /// A named process that is no child of the job's process is not held:
+    /// the job's process group gets SIGKILL, and the command does not start.
+    #[test]
+    fn a_named_process_of_another_parent_is_not_held_and_the_command_does_not_start() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let start = Start::new().unwrap();
+        let mut job = launched(&start, NAMES_ITSELF, dir.path());
+        let why = start.hold(job.id() as i32).err().unwrap_or_default();
+        assert!(why.contains("is no child of the job's process"), "{why}");
+        let killed = nix::sys::signal::Signal::SIGKILL as i32;
+        assert_eq!(job.wait().unwrap().signal(), Some(killed));
+        assert!(!dir.path().join("ran").exists());
+    }
+
+    /// A sandbox whose process ends before it named a first process is not
+    /// held.
+    #[test]
+    fn a_sandbox_that_ends_before_it_names_its_first_process_is_not_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = Start::new().unwrap();
+        let mut job = launched(&start, "exit 3", dir.path());
+        let why = start.hold(job.id() as i32).err().unwrap_or_default();
+        assert!(why.contains("ended before"), "{why}");
+        assert_eq!(job.wait().unwrap().code(), Some(3));
     }
 }
