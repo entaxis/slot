@@ -841,7 +841,9 @@ with these differences:
   image ends the sandbox through the handle when the job ends, is cancelled or runs past its
   limit, as the old one would. A handover that is read and not used (the pool differs) sends
   SIGKILL through the handle beside the signal to the job's process group. A record that
-  names no handle is a job that ends by its process group.
+  names no handle is a job that ends by its process group. With a state file that cannot be
+  read, the handles are closed with every other inherited descriptor: such a job ends by its
+  process group alone.
 - Running jobs enter the table before the first client is accepted, so the idle reconcile
   cannot take the tokens they hold. Queued jobs keep their id and queue time.
 - The headroom of a call in progress is not carried: the new process starts from the saved
