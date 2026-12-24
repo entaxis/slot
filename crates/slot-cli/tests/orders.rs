@@ -2210,6 +2210,9 @@ fn assert_a_link_of_the_commit_is_refused(target: &str) {
     assert_eq!(s.sandbox_calls(), Vec::<String>::new(), "{}", s.log());
     assert_eq!(s.lines("runs"), 0);
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    // The check did not run: it has no result, and no output to show.
+    let want = refused("show", "o-1", "check-without-result");
+    assert_eq!(parsed(&s.ask(&show("o-1"))), want, "{}", s.log());
 }
 
 /// Whether a sandbox can be made on this machine. Where none can, the line
@@ -3557,4 +3560,295 @@ fn a_service_on_port_0_says_the_port_the_system_gave_it() {
     let answer = s.ask(&check("o-1", "t1", &s.commit, "noted"));
     let want = ended("check", "o-1", 1, &s.commit, 0, 0, 0);
     assert_eq!(parsed(&answer), want, "{}", s.log());
+}
+
+/// The line of the order that asks for the output of an ended check.
+fn show(id: &str) -> String {
+    format!(r#"{{"version":1,"order":"show","id":"{id}"}}"#) + "\n"
+}
+
+/// The SHA-256 of the file `path` as the program `sha256sum` says it;
+/// empty without the file.
+fn sha256_of(path: &Path) -> String {
+    let mut sum = Command::new("sha256sum");
+    let out = sum.arg(path).stderr(Stdio::null()).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    let sum = said.split_whitespace().next();
+    sum.unwrap_or_default().to_string()
+}
+
+/// The file the daemon of `s` keeps the output of the order `id` in.
+fn output_of(s: &Service, id: &str) -> PathBuf {
+    s.root().join("state/orders-1/output").join(id)
+}
+
+/// The line that answers the order `show` of the id `id` with the file
+/// `path` as it is now, of whose output the limit left out `left_out`
+/// octets: the fields in their order, without a space.
+fn shown(id: &str, path: &Path, left_out: usize) -> String {
+    let length = std::fs::metadata(path).map_or(0, |meta| meta.len());
+    let (at, sha256) = (path.display(), sha256_of(path));
+    let head = format!(r#"{{"version":1,"service":"slot","ok":true,"order":"show","id":"{id}","#);
+    let file = format!(r#""state":"shown","path":"{at}","length":{length},"sha256":"{sha256}","#);
+    format!("{head}{file}\"left_out\":{left_out}}}\n")
+}
+
+/// The command of a check that notes its run in the file `runs`, says two
+/// lines on its standard output and the name of a case that failed on its
+/// standard error, and ends with 1.
+const SAID: &str = r#"echo run >> "$d/runs"; echo "first line"; echo "second line"
+echo "test cases::red ... FAILED" >&2; exit 1"#;
+
+/// What [`SAID`] says on its two outputs, line for line.
+const SAID_LINES: [&str; 3] = [
+    "first line\n",
+    "second line\n",
+    "test cases::red ... FAILED\n",
+];
+
+#[test]
+fn the_show_of_an_ended_check_names_the_file_of_its_output_and_holds_none_of_its_text() {
+    let s = Service::start(&[("said", SAID)]);
+    let first = s.ask(&check("o-1", "t1", &s.commit, "said"));
+    let want = ended("check", "o-1", 1, &s.commit, 0, 0, 1);
+    assert_eq!(parsed(&first), want, "{}", s.log());
+    // The answer names the file, its length and its SHA-256, and how many
+    // octets the limit left out: one line, the fields in their order.
+    let path = output_of(&s, "o-1");
+    let answer = s.ask(&show("o-1"));
+    assert_eq!(answer, shown("o-1", &path, 0), "{}", s.log());
+    assert!(answer.len() <= 4096, "{answer}");
+    // The file is below the daemon's state directory, outside the tree and
+    // the copy of its commit, a regular file for its owner alone.
+    let meta = std::fs::symlink_metadata(&path).unwrap();
+    assert!(meta.is_file(), "{meta:?}");
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
+    // It holds what the command said on its two outputs, each in its order.
+    let text = std::fs::read_to_string(&path).unwrap();
+    let at = SAID_LINES.map(|line| text.find(line));
+    assert!(at.iter().all(Option::is_some), "{text:?}");
+    assert!(at[0] < at[1], "{text:?}");
+    assert_eq!(text.len(), SAID_LINES.concat().len(), "{text:?}");
+    // No text of the output is in an answer or in what the daemon says.
+    let said = s.log();
+    for word in ["first line", "second line", "cases::red", "FAILED"] {
+        assert!(!answer.contains(word), "{answer}");
+        assert!(!first.contains(word), "{first}");
+        assert!(!said.contains(word), "{said}");
+    }
+    // The same order again reads the same answer, octet for octet, on a
+    // connection of its own and on one that had another order before.
+    assert_eq!(s.ask(&show("o-1")), answer);
+    let mut caller = s.caller();
+    caller.ask(&look("o-1"));
+    assert_eq!(caller.ask(&show("o-1")), answer);
+    assert_eq!(s.lines("runs"), 1);
+}
+
+/// The command of a check that says 100 numbered lines and the name of a
+/// case that failed on its standard output, and ends with 1.
+const LONG: &str = r#"i=0; while [ $i -lt 100 ]; do echo "line $i of the output"; i=$((i+1)); done
+echo "test cases::red ... FAILED"; exit 1"#;
+
+#[test]
+fn an_output_over_the_limit_of_the_settings_keeps_its_end_and_says_what_was_left_out() {
+    let limit = Options::first("output_octets = 64\n");
+    let s = Service::start_with(&[("long", LONG)], limit, |_, _| {});
+    s.ready();
+    let first = s.ask(&check("o-1", "t1", &s.commit, "long"));
+    let want = ended("check", "o-1", 1, &s.commit, 0, 0, 1);
+    assert_eq!(parsed(&first), want, "{}", s.log());
+    let mut all = String::new();
+    for i in 0..100 {
+        all.push_str("line ");
+        all.push_str(&i.to_string());
+        all.push_str(" of the output\n");
+    }
+    all.push_str("test cases::red ... FAILED\n");
+    // The file has the last 64 octets of the output: the name of the case
+    // that failed stands at its end. The answer says how many were left out.
+    let path = output_of(&s, "o-1");
+    let answer = s.ask(&show("o-1"));
+    assert_eq!(answer, shown("o-1", &path, all.len() - 64), "{}", s.log());
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text, all[all.len() - 64..]);
+    assert!(text.ends_with("test cases::red ... FAILED\n"), "{text:?}");
+}
+
+#[test]
+fn the_same_show_after_a_kill_of_the_daemon_gives_the_same_answer_and_the_same_file() {
+    let mut s = Service::start(&[("said", SAID)]);
+    let first = s.ask(&check("o-1", "t1", &s.commit, "said"));
+    let path = output_of(&s, "o-1");
+    let answer = s.ask(&show("o-1"));
+    assert_eq!(answer, shown("o-1", &path, 0), "{}", s.log());
+    let text = std::fs::read(&path).unwrap();
+    let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+    s.kill_and_start_again();
+    // The daemon that starts reads the same answer for the same order, and
+    // the file is the one that was written: nothing wrote it again.
+    assert_eq!(s.ask(&show("o-1")), answer, "{}", s.log());
+    assert_eq!(std::fs::read(&path).unwrap(), text);
+    let found = std::fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(found, written);
+    // The check did not run again, and its result reads as before.
+    assert_eq!(s.ask(&check("o-1", "t1", &s.commit, "said")), first);
+    assert_eq!(s.lines("runs"), 1);
+}
+
+#[test]
+fn an_output_that_somebody_changed_or_removed_is_gone_and_is_not_written_again() {
+    let mut s = Service::start(&[("said", SAID)]);
+    s.ask(&check("o-1", "t1", &s.commit, "said"));
+    let path = output_of(&s, "o-1");
+    let answer = s.ask(&show("o-1"));
+    assert_eq!(answer, shown("o-1", &path, 0), "{}", s.log());
+    let text = std::fs::read(&path).unwrap();
+    let gone = refused("show", "o-1", "output-gone");
+    // Other octets of the same length, and other octets of another length:
+    // the file is not the one of the answer, and it stays as it was left.
+    for other in ["x".repeat(text.len()), "another text\n".to_string()] {
+        std::fs::write(&path, &other).unwrap();
+        assert_eq!(parsed(&s.ask(&show("o-1"))), gone, "{}", s.log());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), other);
+    }
+    // With the octets of the answer in it again, it is that file again.
+    std::fs::write(&path, &text).unwrap();
+    assert_eq!(s.ask(&show("o-1")), answer, "{}", s.log());
+    // A file that is removed is gone, also for the daemon that starts next:
+    // the output cannot be made again, and no file is written.
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(parsed(&s.ask(&show("o-1"))), gone, "{}", s.log());
+    s.kill_and_start_again();
+    assert_eq!(parsed(&s.ask(&show("o-1"))), gone, "{}", s.log());
+    assert!(!path.exists(), "{}", s.log());
+    assert_eq!(s.lines("runs"), 1);
+}
+
+#[test]
+fn an_output_beyond_the_kept_outputs_of_the_settings_is_removed_and_its_show_is_refused() {
+    let kept = Options::first("kept_outputs = 2\n");
+    let mut s = Service::start_with(&[("said", SAID)], kept, |_, _| {});
+    s.ready();
+    for (id, job) in [("o-1", 1), ("o-2", 2)] {
+        let first = s.ask(&check(id, "t1", &s.commit, "said"));
+        let want = ended("check", id, job, &s.commit, 0, 0, 1);
+        assert_eq!(parsed(&first), want, "{}", s.log());
+        let path = output_of(&s, id);
+        assert_eq!(s.ask(&show(id)), shown(id, &path, 0), "{}", s.log());
+    }
+    // The third output is one more than the settings keep: the oldest goes.
+    s.ask(&check("o-3", "t1", &s.commit, "said"));
+    let gone = refused("show", "o-1", "output-gone");
+    for _ in 0..2 {
+        assert_eq!(parsed(&s.ask(&show("o-1"))), gone, "{}", s.log());
+        assert!(!output_of(&s, "o-1").exists(), "{}", s.log());
+        for id in ["o-2", "o-3"] {
+            let path = output_of(&s, id);
+            assert_eq!(s.ask(&show(id)), shown(id, &path, 0), "{}", s.log());
+        }
+        // The daemon that starts next reads the same.
+        s.kill_and_start_again();
+    }
+    // The result of the check whose output is gone reads as before.
+    let want = ended("look", "o-1", 1, &s.commit, 0, 0, 1);
+    assert_eq!(parsed(&s.ask(&look("o-1"))), want, "{}", s.log());
+}
+
+#[test]
+fn a_check_that_runs_an_unknown_id_and_another_caller_are_each_refused_by_name() {
+    let script = format!("echo \"a line of the output\"; {}", held("runs"));
+    let s = Service::start(&[("held", script.as_str())]);
+    // An id that no order had.
+    let unknown = refused("show", "o-0", "id-unknown");
+    assert_eq!(parsed(&s.ask(&show("o-0"))), unknown, "{}", s.log());
+    // A check that runs.
+    let mut first = s.caller();
+    first.send(&check("o-1", "t1", &s.commit, "held"));
+    s.until("the check to start", || s.lines("runs") == 1);
+    let runs = refused("show", "o-1", "check-not-ended");
+    assert_eq!(parsed(&s.ask(&show("o-1"))), runs, "{}", s.log());
+    // A caller with another certificate that the service takes: it did not
+    // order that check, while it runs and when it ended.
+    let capital = (&*s.tls.capital_certificate, &*s.tls.capital_key);
+    let other = refused("show", "o-1", "id-of-other-caller");
+    assert_eq!(parsed(&read_as(&s, capital, &show("o-1"))), other);
+    s.release();
+    let want = ended("check", "o-1", 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&first.line()), want, "{}", s.log());
+    assert_eq!(parsed(&read_as(&s, capital, &show("o-1"))), other);
+    // An id that no order had is unknown to that caller too.
+    assert_eq!(parsed(&read_as(&s, capital, &show("o-0"))), unknown);
+    // The caller that ordered the check reads the file, on the connection
+    // of its order and on another one.
+    let path = output_of(&s, "o-1");
+    let answer = shown("o-1", &path, 0);
+    assert_eq!(first.ask(&show("o-1")), answer, "{}", s.log());
+    assert_eq!(s.ask(&show("o-1")), answer, "{}", s.log());
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text, "a line of the output\n");
+    // The question about the id is every caller's, as before.
+    let looked = read_as(&s, capital, &look("o-1"));
+    assert_eq!(state_of(&looked), "ended", "{looked}");
+}
+
+#[test]
+fn a_check_without_a_result_has_no_output_to_show() {
+    let gone = ("gone", "program:no-such-program-of-a-test");
+    let s = Service::start(&[gone, ("noted", NOTED)]);
+    // A check whose command did not start: the order has no result.
+    let failed = refused("check", "o-1", "service-failed");
+    let answer = s.ask(&check("o-1", "t1", &s.commit, "gone"));
+    assert_eq!(parsed(&answer), failed, "{}", s.log());
+    let none = refused("show", "o-1", "check-without-result");
+    assert_eq!(parsed(&s.ask(&show("o-1"))), none, "{}", s.log());
+    // An order whose first answer is a lasting refusal: no check ran.
+    let lasting = refused("check", "o-2", "commit-not-held");
+    let answer = s.ask(&check("o-2", "t1", &s.parent, "noted"));
+    assert_eq!(parsed(&answer), lasting, "{}", s.log());
+    let none = refused("show", "o-2", "check-without-result");
+    assert_eq!(parsed(&s.ask(&show("o-2"))), none, "{}", s.log());
+    // No file is kept for either.
+    for id in ["o-1", "o-2"] {
+        assert!(!output_of(&s, id).exists(), "{id}");
+    }
+    assert_eq!(s.lines("runs"), 0);
+}
+
+#[test]
+fn the_output_of_a_check_that_a_reload_handed_over_is_shown_whole() {
+    let script = format!(
+        "echo \"before the reload\"; {}; echo \"after the reload\"; exit 1",
+        held("runs")
+    );
+    let s = Service::start(&[("held", script.as_str())]);
+    let mut caller = s.caller();
+    caller.send(&check("o-1", "t1", &s.commit, "held"));
+    s.until("the check to start", || s.lines("runs") == 1);
+    s.reload();
+    s.await_next();
+    let runs = refused("show", "o-1", "check-not-ended");
+    assert_eq!(parsed(&s.ask(&show("o-1"))), runs, "{}", s.log());
+    s.release();
+    s.await_state("o-1", "ended");
+    let want = ended("look", "o-1", 1, &s.commit, 0, 0, 1);
+    assert_eq!(parsed(&s.ask(&look("o-1"))), want, "{}", s.log());
+    // The file holds what the command said before the reload and after it.
+    let path = output_of(&s, "o-1");
+    assert_eq!(s.ask(&show("o-1")), shown("o-1", &path, 0), "{}", s.log());
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text, "before the reload\nafter the reload\n");
+    assert_eq!(s.lines("runs"), 1);
+}
+
+#[test]
+fn a_limit_of_the_outputs_that_keeps_none_leaves_the_listener_off() {
+    let limits = [
+        ("output_octets = 0\n", "output_octets: 0 keeps no output"),
+        ("kept_outputs = 0\n", "kept_outputs: 0 keeps no output"),
+    ];
+    for (line, why) in limits {
+        let s = Service::start_with(&[("noted", NOTED)], Options::first(line), |_, _| {});
+        s.assert_no_order_is_taken(why);
+    }
 }
