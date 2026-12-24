@@ -3,6 +3,7 @@
 //! The one integration-test binary of this crate: further checks are modules.
 
 mod ci;
+mod no_python;
 mod sync_default;
 mod ui_pages;
 
