@@ -692,6 +692,8 @@ mod tests {
             client_ca: PathBuf::new(),
             client_name: String::new(),
             open_orders: 1,
+            output_octets: 1,
+            kept_outputs: 1,
             repositories,
         }
     }

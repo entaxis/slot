@@ -22,6 +22,8 @@ struct Inner {
     chunks: VecDeque<Chunk>,
     /// Chunks written since the start, dropped ones included.
     written: u64,
+    /// Octets written since the start of the job, dropped ones included.
+    octets: u64,
     closed: bool,
     subs: Vec<mpsc::UnboundedSender<Chunk>>,
 }
@@ -35,6 +37,7 @@ impl Ring {
                 size: 0,
                 chunks: VecDeque::new(),
                 written: 0,
+                octets: 0,
                 closed: false,
                 subs: Vec::new(),
             }),
@@ -71,6 +74,20 @@ impl Ring {
         ring
     }
 
+    /// The octets written since the start of the job, those of dropped
+    /// chunks among them.
+    pub(super) fn octets(&self) -> u64 {
+        self.inner.lock().expect("ring lock").octets
+    }
+
+    /// The job wrote `octets` octets up to the tail this ring was made
+    /// from, as the process that kept that tail counted them. A count
+    /// below the octets of the tail changes nothing.
+    pub(super) fn counted(&self, octets: u64) {
+        let mut g = self.inner.lock().expect("ring lock");
+        g.octets = g.octets.max(octets);
+    }
+
     pub(super) fn snapshot(&self) -> Vec<Chunk> {
         self.inner
             .lock()
@@ -90,6 +107,7 @@ impl Ring {
         };
         g.size += c.b.len();
         g.written += 1;
+        g.octets += c.b.len() as u64;
         g.chunks.push_back(c.clone());
         while g.size > g.limit && g.chunks.len() > 1 {
             if let Some(old) = g.chunks.pop_front() {
@@ -176,5 +194,22 @@ mod tests {
             "dropped chunks are skipped"
         );
         assert_eq!(r.since(3).chunks, []);
+    }
+
+    #[test]
+    fn the_octets_of_a_job_are_counted_past_the_chunks_that_are_kept() {
+        let r = Ring::new(10);
+        r.write("out", "12345".into());
+        r.write("err", "67890abc".into());
+        assert_eq!(r.snapshot().len(), 1, "the oldest chunk is dropped");
+        assert_eq!(r.octets(), 13);
+        // A ring made from that tail counts its octets, until it hears how
+        // many the job wrote before; a lower count changes nothing.
+        let next = Ring::from_tail(10, r.snapshot());
+        assert_eq!(next.octets(), 8);
+        next.counted(13);
+        next.counted(0);
+        next.write("out", "de".into());
+        assert_eq!(next.octets(), 15);
     }
 }

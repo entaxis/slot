@@ -2,9 +2,11 @@
 //!
 //! One row per id, saved before the service acts on its order: a line with
 //! the id, the tree, the commit, the name of the check, the job number
-//! kept for it and the time. When the order has its first answer, a second
-//! line has the id and the octets of that answer. An order that gets a
-//! lasting refusal has both in its one line, without a job number.
+//! kept for it, the caller that ordered it and the time. When the order
+//! has its first answer, a second line has the id and the octets of that
+//! answer, and with them what is saved of the file of the check's output
+//! ([`super::output`]). An order that gets a lasting refusal has both in
+//! its one line, without a job number.
 //!
 //! The file only grows: no order and no command deletes a row, so an id is
 //! never free again. Each line is written in one write and synced to disk
@@ -21,6 +23,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::frame::Check;
+use super::output::Kept;
 
 /// The name of the file in the state directory.
 pub const FILE: &str = "orders-1.jsonl";
@@ -36,6 +39,13 @@ pub struct Row {
     /// The octets of the first answer, without the line feed; `None` while
     /// the order has none.
     pub first: Option<String>,
+    /// The caller whose order saved the row: the SHA-256 of the
+    /// certificate it showed. `None` in a row of a release that saved
+    /// none.
+    pub caller: Option<String>,
+    /// What is saved of the file of the check's output; `None` without
+    /// such a file.
+    pub output: Option<Kept>,
 }
 
 /// One line of the file.
@@ -54,6 +64,10 @@ struct Line {
     at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    caller: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output: Option<Kept>,
 }
 
 /// The rows, in memory and in their file.
@@ -61,6 +75,8 @@ struct Line {
 pub struct Rows {
     file: File,
     by_id: BTreeMap<String, Row>,
+    /// The ids with a saved output, the oldest first.
+    outputs: Vec<String>,
     /// The octets of the file: where the next line starts.
     len: u64,
     /// A part of a line is in the file and could not be cut off: nothing
@@ -104,6 +120,7 @@ impl Rows {
             file.sync_data()?;
         }
         let mut rows = BTreeMap::new();
+        let mut outputs = Vec::new();
         for (n, line) in text.split_inclusive(|b| *b == b'\n').enumerate() {
             let line = &line[..line.len() - 1];
             let l = serde_json::from_slice::<Line>(line);
@@ -113,6 +130,8 @@ impl Rows {
                     check: Check { tree, commit, name },
                     job: l.job,
                     first: l.answer,
+                    caller: l.caller,
+                    output: None,
                 };
                 rows.entry(l.id).or_insert(row);
             } else {
@@ -121,12 +140,17 @@ impl Rows {
                 };
                 if row.first.is_none() {
                     row.first = l.answer;
+                    row.output = l.output;
+                    if row.output.is_some() {
+                        outputs.push(l.id);
+                    }
                 }
             }
         }
         Ok(Self {
             file,
             by_id: rows,
+            outputs,
             len: whole as u64,
             broken: false,
             #[cfg(test)]
@@ -154,22 +178,37 @@ impl Rows {
         open.filter_map(|(id, r)| Some((id.as_str(), &r.check, r.job?)))
     }
 
-    /// Saves the row of the id `id` before its order is carried out: what
-    /// it named and the job number kept for its check.
-    pub fn save(&mut self, id: &str, check: &Check, job: i64, at_ms: i64) -> io::Result<()> {
-        self.insert(id, check, Some(job), None, at_ms)
+    /// The ids whose saved output is older than the newest `kept` ones,
+    /// the oldest first: the files of these are not kept.
+    pub fn beyond(&self, kept: usize) -> &[String] {
+        &self.outputs[..self.outputs.len().saturating_sub(kept)]
     }
 
-    /// Saves the row of an id whose order got the lasting refusal that the
-    /// line `first` says.
+    /// Saves the row of the id `id` before its order is carried out: what
+    /// it named, the job number kept for its check, and the caller
+    /// `caller` that ordered it.
+    pub fn save(
+        &mut self,
+        id: &str,
+        check: &Check,
+        job: i64,
+        at_ms: i64,
+        caller: &str,
+    ) -> io::Result<()> {
+        self.insert(id, check, Some(job), None, at_ms, caller)
+    }
+
+    /// Saves the row of an id whose order, of the caller `caller`, got the
+    /// lasting refusal that the line `first` says.
     pub fn save_refused(
         &mut self,
         id: &str,
         check: &Check,
         first: &str,
         at_ms: i64,
+        caller: &str,
     ) -> io::Result<()> {
-        self.insert(id, check, None, Some(first), at_ms)
+        self.insert(id, check, None, Some(first), at_ms, caller)
     }
 
     fn insert(
@@ -179,6 +218,7 @@ impl Rows {
         job: Option<i64>,
         first: Option<&str>,
         at_ms: i64,
+        caller: &str,
     ) -> io::Result<()> {
         if self.by_id.contains_key(id) {
             return Err(io::Error::other("the id has a row"));
@@ -191,19 +231,31 @@ impl Rows {
             job,
             at_ms,
             answer: first.map(str::to_string),
+            caller: Some(caller.to_string()),
+            output: None,
         })?;
         let row = Row {
             check: check.clone(),
             job,
             first: first.map(str::to_string),
+            caller: Some(caller.to_string()),
+            output: None,
         };
         self.by_id.insert(id.to_string(), row);
         Ok(())
     }
 
     /// Saves the first answer `first` of the id `id`, whose row is there
-    /// and has none.
-    pub fn save_first(&mut self, id: &str, first: &str, at_ms: i64) -> io::Result<()> {
+    /// and has none, and with it what `output` says of the file of the
+    /// check's output: one line, so the answer and the file are saved
+    /// together or not at all.
+    pub fn save_first(
+        &mut self,
+        id: &str,
+        first: &str,
+        output: Option<&Kept>,
+        at_ms: i64,
+    ) -> io::Result<()> {
         if self.by_id.get(id).is_none_or(|r| r.first.is_some()) {
             return Err(io::Error::other("the id has no row without an answer"));
         }
@@ -215,9 +267,15 @@ impl Rows {
             job: None,
             at_ms,
             answer: Some(first.to_string()),
+            caller: None,
+            output: output.cloned(),
         })?;
         if let Some(row) = self.by_id.get_mut(id) {
             row.first = Some(first.to_string());
+            row.output = output.cloned();
+            if output.is_some() {
+                self.outputs.push(id.to_string());
+            }
         }
         Ok(())
     }
@@ -278,7 +336,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         {
             let mut rows = Rows::open(d.path()).unwrap();
-            rows.save("o-1", &check("a"), 1, 10).unwrap();
+            rows.save("o-1", &check("a"), 1, 10, "c-1").unwrap();
         }
         // Half a line, and a whole line written behind it.
         let path = d.path().join(FILE);
@@ -294,15 +352,15 @@ mod tests {
     fn a_line_whose_write_fails_is_cut_off_and_the_next_row_is_whole() {
         let d = tempfile::tempdir().unwrap();
         let mut rows = Rows::open(d.path()).unwrap();
-        rows.save("o-1", &check("a"), 1, 10).unwrap();
+        rows.save("o-1", &check("a"), 1, 10, "c-1").unwrap();
         rows.fail_after = Some(12);
-        assert!(rows.save("o-2", &check("a"), 2, 11).is_err());
+        assert!(rows.save("o-2", &check("a"), 2, 11, "c-1").is_err());
         assert_eq!(rows.get("o-2"), None);
-        rows.save("o-3", &check("a"), 3, 12).unwrap();
+        rows.save("o-3", &check("a"), 3, 12, "c-1").unwrap();
         rows.fail_after = Some(5);
-        assert!(rows.save_first("o-1", "{}", 13).is_err());
+        assert!(rows.save_first("o-1", "{}", None, 13).is_err());
         assert_eq!(rows.get("o-1").unwrap().first, None);
-        rows.save_first("o-1", "{\"ok\":true}", 14).unwrap();
+        rows.save_first("o-1", "{\"ok\":true}", None, 14).unwrap();
         drop(rows);
         let text = std::fs::read_to_string(d.path().join(FILE)).unwrap();
         assert_eq!(text.lines().count(), 3, "{text}");
@@ -318,21 +376,21 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join(FILE);
         let mut rows = Rows::open(d.path()).unwrap();
-        rows.save("o-1", &check("a"), 1, 10).unwrap();
+        rows.save("o-1", &check("a"), 1, 10, "c-1").unwrap();
         let whole = std::fs::read(&path).unwrap();
         // A write that fails after 12 octets, and a cut that fails too.
         rows.fail_after = Some(12);
         rows.fail_cut = true;
-        assert!(rows.save("o-2", &check("a"), 2, 11).is_err());
+        assert!(rows.save("o-2", &check("a"), 2, 11, "c-1").is_err());
         let half = std::fs::read(&path).unwrap();
         assert_eq!(half.len(), whole.len() + 12);
         // No save writes a line behind that part, and each says why.
         let why = "a part of a line could not be cut off";
-        let row = rows.save("o-3", &check("a"), 3, 12);
+        let row = rows.save("o-3", &check("a"), 3, 12, "c-1");
         assert_eq!(row.unwrap_err().to_string(), why);
-        let answer = rows.save_first("o-1", "{}", 13);
+        let answer = rows.save_first("o-1", "{}", None, 13);
         assert_eq!(answer.unwrap_err().to_string(), why);
-        let refused = rows.save_refused("o-4", &check("a"), "{}", 14);
+        let refused = rows.save_refused("o-4", &check("a"), "{}", 14, "c-1");
         assert_eq!(refused.unwrap_err().to_string(), why);
         assert_eq!(std::fs::read(&path).unwrap(), half);
         // In memory is the row that was saved, without an answer.
@@ -345,8 +403,8 @@ mod tests {
         // The rows that are opened again cut the part off and save.
         let mut rows = Rows::open(d.path()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), whole);
-        rows.save("o-2", &check("a"), 2, 15).unwrap();
-        rows.save_first("o-1", "{}", 16).unwrap();
+        rows.save("o-2", &check("a"), 2, 15, "c-1").unwrap();
+        rows.save_first("o-1", "{}", None, 16).unwrap();
         drop(rows);
         let rows = Rows::open(d.path()).unwrap();
         assert_eq!(rows.get("o-2").and_then(|r| r.job), Some(2));
@@ -367,15 +425,15 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut rows = Rows::open(d.path()).unwrap();
         assert_eq!(rows.highest_job(), 0);
-        rows.save("o-1", &check("unit"), 7, 1).unwrap();
-        rows.save("o-2", &check("unit"), 9, 2).unwrap();
-        rows.save_refused("o-3", &check("lint"), "{\"ok\":false}", 3)
+        rows.save("o-1", &check("unit"), 7, 1, "c-1").unwrap();
+        rows.save("o-2", &check("unit"), 9, 2, "c-1").unwrap();
+        rows.save_refused("o-3", &check("lint"), "{\"ok\":false}", 3, "c-1")
             .unwrap();
-        rows.save_first("o-1", "{\"ok\":true}", 4).unwrap();
+        rows.save_first("o-1", "{\"ok\":true}", None, 4).unwrap();
         // An id has one row, and a row one first answer.
-        assert!(rows.save("o-1", &check("lint"), 8, 5).is_err());
-        assert!(rows.save_first("o-1", "{}", 5).is_err());
-        assert!(rows.save_first("o-0", "{}", 5).is_err());
+        assert!(rows.save("o-1", &check("lint"), 8, 5, "c-1").is_err());
+        assert!(rows.save_first("o-1", "{}", None, 5).is_err());
+        assert!(rows.save_first("o-0", "{}", None, 5).is_err());
         drop(rows);
         let rows = Rows::open(d.path()).unwrap();
         let first = rows.get("o-1").unwrap();
@@ -392,10 +450,61 @@ mod tests {
     }
 
     #[test]
+    fn a_row_keeps_its_caller_and_what_is_saved_of_its_output() {
+        let d = tempfile::tempdir().unwrap();
+        let output = |length| Kept {
+            length,
+            sha256: "0".repeat(64),
+            left_out: 2,
+        };
+        let mut rows = Rows::open(d.path()).unwrap();
+        for (id, job) in [("o-3", 1), ("o-1", 2), ("o-2", 3), ("o-4", 4)] {
+            rows.save(id, &check("unit"), job, 1, "c-1").unwrap();
+        }
+        rows.save_refused("o-5", &check("unit"), "{}", 2, "c-2")
+            .unwrap();
+        // The outputs in the order they were saved, which is not that of
+        // the ids; an answer without an output is none of them.
+        rows.save_first("o-3", "{}", Some(&output(3)), 3).unwrap();
+        rows.save_first("o-4", "{}", None, 4).unwrap();
+        rows.save_first("o-1", "{}", Some(&output(1)), 5).unwrap();
+        assert_eq!(rows.beyond(2), [""; 0]);
+        rows.save_first("o-2", "{}", Some(&output(2)), 6).unwrap();
+        for _ in 0..2 {
+            assert_eq!(rows.beyond(4), [""; 0]);
+            assert_eq!(rows.beyond(2), ["o-3"]);
+            assert_eq!(rows.beyond(1), ["o-3", "o-1"]);
+            assert_eq!(rows.beyond(0), ["o-3", "o-1", "o-2"]);
+            let row = rows.get("o-3").unwrap();
+            assert_eq!(row.caller.as_deref(), Some("c-1"));
+            assert_eq!(row.output, Some(output(3)));
+            assert_eq!(rows.get("o-4").unwrap().output, None);
+            let refused = rows.get("o-5").unwrap();
+            assert_eq!(refused.caller.as_deref(), Some("c-2"));
+            assert_eq!(refused.output, None);
+            // The rows that are opened again read the same.
+            rows = Rows::open(d.path()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_row_of_a_release_that_saved_no_caller_and_no_output_is_read() {
+        let d = tempfile::tempdir().unwrap();
+        let lines = "{\"id\":\"o-1\",\"tree\":\"t1\",\"commit\":\"0\",\"name\":\"a\",\"job\":3,\
+                     \"at_ms\":1}\n{\"id\":\"o-1\",\"at_ms\":2,\"answer\":\"{}\"}\n";
+        std::fs::write(d.path().join(FILE), lines).unwrap();
+        let rows = Rows::open(d.path()).unwrap();
+        let row = rows.get("o-1").unwrap();
+        assert_eq!((row.job, row.first.as_deref()), (Some(3), Some("{}")));
+        assert_eq!((row.caller.as_deref(), row.output.as_ref()), (None, None));
+        assert_eq!(rows.beyond(0), [""; 0]);
+    }
+
+    #[test]
     fn a_last_line_that_was_not_written_to_its_end_is_no_row() {
         let d = tempfile::tempdir().unwrap();
         let mut rows = Rows::open(d.path()).unwrap();
-        rows.save("o-1", &check("unit"), 7, 1).unwrap();
+        rows.save("o-1", &check("unit"), 7, 1, "c-1").unwrap();
         drop(rows);
         let path = d.path().join(FILE);
         let mut text = std::fs::read(&path).unwrap();
@@ -403,11 +512,12 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         let mut rows = Rows::open(d.path()).unwrap();
         assert_eq!(rows.get("o-2"), None);
-        // The half line is cut off.
+        // The half line is cut off: the file ends with the row of `o-1`,
+        // whose last field is its caller.
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.ends_with("\"at_ms\":1}\n"), "{text}");
+        assert!(text.ends_with("\"at_ms\":1,\"caller\":\"c-1\"}\n"), "{text}");
         // The next row is on a line of its own.
-        rows.save("o-3", &check("unit"), 8, 2).unwrap();
+        rows.save("o-3", &check("unit"), 8, 2, "c-1").unwrap();
         drop(rows);
         let rows = Rows::open(d.path()).unwrap();
         assert_eq!(rows.get("o-2"), None);

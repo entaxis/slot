@@ -1,18 +1,20 @@
 //! The lines of an order and of its answer (`orders/1`).
 //!
 //! An order is one JSON object on one line: `version` (the number 1),
-//! `order` (`check` or `look`), `id` (1 to 64 of `a-z0-9-`, not starting
-//! with `-`) and the fields of that order. The order `check` has `tree` and
-//! `name` in the form of an id and `commit`, 40 or 64 of `0-9a-f`; the order
-//! `look` has none. A line with an unknown, a missing or a repeated field
-//! is refused.
+//! `order` (`check`, `look` or `show`), `id` (1 to 64 of `a-z0-9-`, not
+//! starting with `-`) and the fields of that order. The order `check` has
+//! `tree` and `name` in the form of an id and `commit`, 40 or 64 of
+//! `0-9a-f`; the orders `look` and `show` have none. A line with an
+//! unknown, a missing or a repeated field is refused.
 //!
 //! An answer is one JSON object on one line, written without a space and
 //! with its fields in one order: `version`, `service`, `ok`, `order` and
 //! `id` (each absent when the line held no readable one), then `state` and
 //! the fields of that state, or `refusal` and nothing else. An answer
 //! carries no free text: every string in it is a name of this module or a
-//! value the order had, in a form checked here.
+//! value the order had, in a form checked here. The one string beside
+//! those is the `path` of a shown output, which the daemon makes from its
+//! state directory and the id.
 
 use std::fmt::Write as _;
 
@@ -33,6 +35,12 @@ pub const CHECK: &str = "check";
 
 /// The order that asks what became of an id.
 pub const LOOK: &str = "look";
+
+/// The order that asks for the file with the output of an ended check.
+pub const SHOW: &str = "show";
+
+/// The state of the answer that names such a file.
+pub const SHOWN: &str = "shown";
 
 /// Refusal: the line is no order: not one JSON object, a field unknown,
 /// missing, repeated or of another type, or more than [`MAX_LINE`] octets.
@@ -85,6 +93,22 @@ pub const POOL_CANNOT_TAKE: &str = "pool-cannot-take";
 /// Refusal: the service could not carry the order out.
 pub const SERVICE_FAILED: &str = "service-failed";
 
+/// Refusal of `show`: a caller with another certificate ordered the check
+/// of this id.
+pub const ID_OF_OTHER_CALLER: &str = "id-of-other-caller";
+
+/// Refusal of `show`: the check of this id has not ended.
+pub const CHECK_NOT_ENDED: &str = "check-not-ended";
+
+/// Refusal of `show`: the check of this id has no result. Nothing works
+/// on its order, or the first answer of the id is a lasting refusal.
+pub const CHECK_WITHOUT_RESULT: &str = "check-without-result";
+
+/// Refusal of `show`: the daemon has not the output of the check as it
+/// wrote it. The bound of the settings removed the file, somebody removed
+/// or changed it, or none was written.
+pub const OUTPUT_GONE: &str = "output-gone";
+
 /// What the order of a check names beside its id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
@@ -111,6 +135,24 @@ pub enum Order {
         /// The id asked about.
         id: String,
     },
+    /// Name the file with the output of the ended check of this id.
+    Show {
+        /// The id of the order of the check.
+        id: String,
+    },
+}
+
+/// The file with the output of an ended check, as an answer names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown<'a> {
+    /// The path of the file.
+    pub path: &'a str,
+    /// Its length in octets.
+    pub length: u64,
+    /// Its SHA-256, 64 of `0-9a-f`.
+    pub sha256: &'a str,
+    /// The octets of the output that the limit left out of the file.
+    pub left_out: u64,
 }
 
 /// A line that is refused as it is read.
@@ -188,6 +230,7 @@ fn listed(name: &str) -> Option<&'static str> {
     match name {
         CHECK => Some(CHECK),
         LOOK => Some(LOOK),
+        SHOW => Some(SHOW),
         _ => None,
     }
 }
@@ -228,11 +271,16 @@ pub fn parse(line: &[u8]) -> Result<Order, Refused> {
     let fields = [&l.tree, &l.commit, &l.name].map(|f| f.as_ref().map(Value::as_str));
     match (listed(named), fields) {
         (None, _) => Err(refused(ORDER_UNKNOWN)),
-        (Some(LOOK), [None, None, None]) => {
+        (Some(asks @ (LOOK | SHOW)), [None, None, None]) => {
             if !is_id(id) {
                 return Err(refused(ID_NOT_ALLOWED));
             }
-            Ok(Order::Look { id: id.to_string() })
+            let id = id.to_string();
+            Ok(if asks == SHOW {
+                Order::Show { id }
+            } else {
+                Order::Look { id }
+            })
         }
         (Some(CHECK), [Some(Some(tree)), Some(Some(commit)), Some(Some(name))]) => {
             if !is_id(id) {
@@ -303,6 +351,21 @@ pub fn answer(order: &str, id: &str, state: &State) -> String {
     };
     s.push('}');
     s
+}
+
+/// The line that answers the order `show` of the id `id` with the file
+/// `shown`, without its line feed; `None` when the line would be longer
+/// than [`MAX_LINE`] with it. The path is written as JSON writes a string;
+/// the other fields are numbers and a name of hex digits.
+pub fn shown(id: &str, shown: &Shown<'_>) -> Option<String> {
+    let path = serde_json::to_string(shown.path).ok()?;
+    let mut s = head(true, Some(SHOW), Some(id));
+    let (length, sha256, left_out) = (shown.length, shown.sha256, shown.left_out);
+    let _ = write!(
+        s,
+        r#","state":"{SHOWN}","path":{path},"length":{length},"sha256":"{sha256}","left_out":{left_out}}}"#
+    );
+    (s.len() < MAX_LINE).then_some(s)
 }
 
 /// The fields of a first answer that say what became of its order.
@@ -478,5 +541,43 @@ mod tests {
             r#"{"version":1,"service":"slot","ok":false,"refusal":"order-not-readable"}"#
         );
         assert_eq!(first(&running), None);
+    }
+
+    #[test]
+    fn the_order_show_has_an_id_and_no_other_field() {
+        let show = parse(br#"{"version":1,"order":"show","id":"o-1"}"#).unwrap();
+        assert_eq!(show, Order::Show { id: "o-1".into() });
+        let more = refusal_of(r#"{"version":1,"order":"show","id":"o-1","tree":"t1"}"#);
+        assert_eq!((more.refusal, more.order), (ORDER_NOT_READABLE, Some(SHOW)));
+        let id = refusal_of(r#"{"version":1,"order":"show","id":"O-1"}"#);
+        assert_eq!((id.refusal, id.order), (ID_NOT_ALLOWED, Some(SHOW)));
+    }
+
+    #[test]
+    fn the_answer_of_a_show_names_the_file_and_is_one_line_of_the_frame() {
+        fn file<'a>(path: &'a str, sha256: &'a str) -> Shown<'a> {
+            Shown {
+                path,
+                length: 27,
+                sha256,
+                left_out: 3,
+            }
+        }
+        let sha256 = "0".repeat(64);
+        let line = shown("o-1", &file("/state/orders-1/output/o-1", &sha256)).unwrap();
+        let want = format!(
+            r#"{{"version":1,"service":"slot","ok":true,"order":"show","id":"o-1","state":"shown","path":"/state/orders-1/output/o-1","length":27,"sha256":"{sha256}","left_out":3}}"#
+        );
+        assert_eq!(line, want);
+        // A path is written as JSON writes a string: the line stays one
+        // object on one line.
+        let quoted = shown("o-1", &file("/a \"b\"\n/o-1", &sha256)).unwrap();
+        assert!(quoted.contains(r#""path":"/a \"b\"\n/o-1","#), "{quoted}");
+        assert!(!quoted.contains('\n'), "{quoted}");
+        // A line that would be longer than the frame has is not made.
+        let long = format!("/{}", "a".repeat(MAX_LINE));
+        assert_eq!(shown("o-1", &file(&long, &sha256)), None);
+        // The answer of a show is no first answer of an id.
+        assert_eq!(first(&line), None);
     }
 }

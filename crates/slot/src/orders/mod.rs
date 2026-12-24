@@ -14,12 +14,14 @@
 //! with other content is refused. The check runs as a job of the pool, in
 //! a copy of the commit ([`tree`]). Before the copy is brought back to
 //! its commit, the daemon's user gets the rights on the directories that
-//! are emptied ([`rights`]).
+//! are emptied ([`rights`]). The end of what the check's command says is
+//! kept in a file of its id, which the order `show` names ([`output`]).
 //!
 //! The daemon's side, which queues the job and answers the lines, is in
 //! [`crate::server`].
 
 pub mod frame;
+pub mod output;
 pub mod rights;
 pub mod rows;
 pub mod settings;

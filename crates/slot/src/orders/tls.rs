@@ -145,6 +145,13 @@ pub fn read_key(path: &Path) -> Result<Vec<u8>, String> {
     Ok(octets)
 }
 
+/// The name of a caller in the rows of the orders: the SHA-256 of the
+/// certificate it showed, 64 of `0-9a-f`. Every caller carries the DNS
+/// name of the settings; by this one the service tells them apart.
+pub fn caller(certificate: &CertificateDer<'_>) -> String {
+    super::output::sha256(certificate.as_ref())
+}
+
 /// The cryptography of the service: rustls with *ring*.
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     #[allow(deprecated)]

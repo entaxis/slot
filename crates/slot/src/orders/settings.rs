@@ -7,6 +7,8 @@
 //! client_ca = "/etc/slot/orders/callers-ca.pem"
 //! client_name = "checks.callers.example"
 //! open_orders = 16
+//! output_octets = 262144
+//! kept_outputs = 256
 //!
 //! [repository.app]
 //! trees = "/srv/trees/app"
@@ -44,6 +46,10 @@ struct FileTable {
     client_name: String,
     #[serde(default)]
     open_orders: Option<usize>,
+    #[serde(default)]
+    output_octets: Option<usize>,
+    #[serde(default)]
+    kept_outputs: Option<usize>,
     #[serde(default)]
     repository: BTreeMap<String, RepositoryTable>,
 }
@@ -90,6 +96,10 @@ pub struct Settings {
     /// The orders for a check the daemon carries out at a time, the ones
     /// that wait for their tree among them.
     pub open_orders: usize,
+    /// The most octets of the output of one check that are kept: its end.
+    pub output_octets: usize,
+    /// The outputs that are kept at a time; one more removes the oldest.
+    pub kept_outputs: usize,
     /// The repositories by name.
     pub repositories: BTreeMap<String, Repository>,
 }
@@ -140,6 +150,16 @@ pub fn owners_alone(meta: &std::fs::Metadata) -> Result<(), String> {
 /// The open orders of a settings file that names no number.
 pub const OPEN_ORDERS: usize = 16;
 
+/// The octets kept of one output when the settings file names no number.
+pub const OUTPUT_OCTETS: usize = 256 << 10;
+
+/// The most octets of one output a settings file may name: the daemon
+/// holds that many in memory for each check that runs.
+pub const OUTPUT_OCTETS_MOST: usize = 16 << 20;
+
+/// The outputs kept at a time when the settings file names no number.
+pub const KEPT_OUTPUTS: usize = 256;
+
 /// The default path: `orders.toml` in slot's configuration directory.
 pub fn default_path() -> PathBuf {
     crate::hostconfig::config_dir().join("orders.toml")
@@ -181,6 +201,19 @@ impl Settings {
         if open_orders == 0 {
             return Err("open_orders: 0 takes no order".into());
         }
+        let output_octets = file.output_octets.unwrap_or(OUTPUT_OCTETS);
+        if output_octets == 0 {
+            return Err("output_octets: 0 keeps no output".into());
+        }
+        if output_octets > OUTPUT_OCTETS_MOST {
+            return Err(format!(
+                "output_octets: {output_octets} is more than {OUTPUT_OCTETS_MOST}"
+            ));
+        }
+        let kept_outputs = file.kept_outputs.unwrap_or(KEPT_OUTPUTS);
+        if kept_outputs == 0 {
+            return Err("kept_outputs: 0 keeps no output".into());
+        }
         let mut repositories = BTreeMap::new();
         for (name, table) in file.repository {
             if !is_id(&name) {
@@ -208,6 +241,8 @@ impl Settings {
             client_ca: file.client_ca,
             client_name: file.client_name,
             open_orders,
+            output_octets,
+            kept_outputs,
             repositories,
         })
     }
@@ -312,6 +347,27 @@ mod tests {
         assert_eq!(unit.env, [""; 0]);
         assert_eq!((unit.timeout_s, unit.priority), (None, Priority::Normal));
         assert!(!unit.sandbox);
+    }
+
+    #[test]
+    fn the_limits_of_the_outputs_have_defaults_and_keep_at_least_one() {
+        let s = Settings::parse(HEAD).unwrap();
+        assert_eq!((s.output_octets, s.kept_outputs), (256 << 10, 256));
+        let named = format!("output_octets = 4096\nkept_outputs = 3\n{HEAD}");
+        let s = Settings::parse(&named).unwrap();
+        assert_eq!((s.output_octets, s.kept_outputs), (4096, 3));
+        let most = format!("output_octets = {OUTPUT_OCTETS_MOST}\n{HEAD}");
+        assert_eq!(Settings::parse(&most).unwrap().output_octets, 16 << 20);
+        let refused = [
+            ("output_octets = 0", "output_octets: 0 keeps no output"),
+            ("output_octets = 16777217", "is more than 16777216"),
+            ("output_octets = -1", "output_octets"),
+            ("kept_outputs = 0", "kept_outputs: 0 keeps no output"),
+        ];
+        for (line, why) in refused {
+            let said = Settings::parse(&format!("{line}\n{HEAD}")).unwrap_err();
+            assert!(said.contains(why), "{line}: {said}");
+        }
     }
 
     #[test]

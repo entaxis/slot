@@ -118,6 +118,11 @@ pub struct Running {
     /// Output already read from the job's pipes, kept for the dashboard.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub output: Vec<Chunk>,
+    /// The octets of all the output read from the job's pipes, those that
+    /// `output` does not keep among them. 0 from an older daemon: the
+    /// octets of `output` are counted then.
+    #[serde(default)]
+    pub output_octets: u64,
     /// Set when the old process reaped the job already.
     #[serde(default)]
     pub exited: Option<Exited>,

@@ -1627,6 +1627,7 @@ impl Server {
         let mut keep: Vec<OwnedFd> = firsts;
         for ((r, _, ring), ends) in running.iter_mut().zip(ends) {
             r.output = ring.snapshot();
+            r.output_octets = ring.octets();
             for (t, fd) in ends {
                 let n = fd.as_ref().map(handover::raw);
                 if t == "out" {
@@ -1798,6 +1799,7 @@ impl Server {
                         rewrite: l.rewrite.last().cloned().unwrap_or_default(),
                         rewrite_view: l.rewrite[..l.rewrite.len().saturating_sub(1)].to_vec(),
                         output: Vec::new(),
+                        output_octets: 0,
                         exited: l.exited,
                         conn: None,
                         tests_at: l.out.tests_at(),
@@ -1965,6 +1967,9 @@ impl Server {
             (tx, rx, Some(stop), Some(g))
         };
         let ring = Arc::new(Ring::from_tail(OUTPUT_KEEP, r.output));
+        // What the process before read of the job's output, beyond the
+        // end it kept.
+        ring.counted(r.output_octets);
         if let Some(at) = r.tests_at {
             ring.mark_tests(at);
         }
@@ -4372,10 +4377,13 @@ impl Server {
             let orders = self.orders.as_ref();
             let started = job.started_ms > 0;
             let order = orders.and_then(|o| o.job_ended(id, client_code, started));
+            // Of a check an earlier daemon made, the order has the end of
+            // the output that this ring took over and went on to keep.
+            let order = order.map(|order| (order, (live.out.snapshot(), live.out.octets())));
             (job, g.active.is_empty(), order)
         };
-        if let (Some(orders), Some(order)) = (&self.orders, order) {
-            orders.save_adopted(order, id, client_code);
+        if let (Some(orders), Some((order, said))) = (&self.orders, order) {
+            orders.save_adopted(order, id, client_code, said);
         }
         self.send(&Event::Job { job });
         if idle {
