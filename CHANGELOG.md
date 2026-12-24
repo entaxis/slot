@@ -10,6 +10,8 @@
   or `false`). The check runs as a job of the pool in a copy of the commit. The same order again
   reads the first answer, also after a kill of the caller or the daemon. Off without the file;
   needs git 2.45 or newer. See "A program orders a check" in the agent integration page.
+- The daemon says where the order service listens (`slot: orders: listening on <address>`). With
+  port 0 in `listen` that is the port the system gave the service.
 - A job's number is given once in a state directory. The daemon writes the highest number it gave
   to `<state-dir>/last-job-id` before the job uses it, and a daemon that starts gives numbers above
   it and above every number in the job log.

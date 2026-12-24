@@ -178,7 +178,9 @@ timeout = "45m"
 priority = "low"
 ```
 
-- `listen` is a loopback address; any other is refused. The service speaks TLS 1.3 alone, with the
+- `listen` is a loopback address; any other is refused. With port 0 the system gives the service
+  a free port. The daemon says on its standard error where the service listens (`slot: orders:
+  listening on 127.0.0.1:<port>`). The service speaks TLS 1.3 alone, with the
   certificate chain and key of `certificate` and `key`. A caller shows a certificate that an
   authority of `client_ca` signed and that carries the DNS name `client_name` as its text. A
   wildcard stands for no name: a certificate that carries one is refused. Without such a

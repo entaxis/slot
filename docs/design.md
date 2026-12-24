@@ -2649,6 +2649,8 @@ it was cancelled, read from the job's own stop signal and not from what the pool
 `ended` stands for a command that started, and the same order starts such
 a check again under its job number. The pool has no sign that the command behind a launcher
 began: under `--memory-max` or `--sandbox` the exit code of a result can be the launcher's. The
-listener stays up while the daemon drains and refuses checks by name.
+listener stays up while the daemon drains and refuses checks by name. The daemon says the
+address the listener has (`slot: orders: listening on <address>`): with port 0 in the settings
+that is the port the system gave it.
 
 **Not built.** An order that cancels a check; more than one listener.

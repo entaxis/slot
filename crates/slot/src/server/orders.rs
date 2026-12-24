@@ -1148,7 +1148,8 @@ impl Orders {
 
 /// Listens for orders on the address of the settings until the daemon
 /// ends, also while it stops: an order for a check is then refused by
-/// name.
+/// name. It says the address the listener has: with port 0 in the
+/// settings, the port the system gave it.
 pub(super) async fn serve(server: Arc<Server>, orders: Arc<Orders>) {
     let addr = orders.settings.listen;
     let listener = match TcpListener::bind(addr).await {
@@ -1158,7 +1159,8 @@ pub(super) async fn serve(server: Arc<Server>, orders: Arc<Orders>) {
             return;
         }
     };
-    eprintln!("slot: orders: listening on {addr}");
+    let bound = listener.local_addr().unwrap_or(addr);
+    eprintln!("slot: orders: listening on {bound}");
     loop {
         let Ok((tcp, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
