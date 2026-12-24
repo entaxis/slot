@@ -805,6 +805,29 @@ impl Service {
         git(&self.root().join("repo"), &args);
     }
 
+    /// One more commit of the repository, with what `change` does in its
+    /// directory, and the tree `name` that holds it: the commit.
+    fn tree_with(&self, name: &str, change: impl FnOnce(&Path)) -> String {
+        let repo = self.root().join("repo");
+        change(&repo);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", name]);
+        self.tree_named(name);
+        git(&repo, &["rev-parse", "HEAD"])
+    }
+
+    /// The arguments of each call [`SANDBOX`] noted from the copy of a
+    /// commit.
+    fn sandbox_calls(&self) -> Vec<String> {
+        let noted = std::fs::read_to_string(self.root().join("sandbox-calls"));
+        let noted = noted.unwrap_or_default();
+        let calls = noted.lines().filter_map(|line| {
+            let (dir, arguments) = line.split_once('\t')?;
+            dir.ends_with("/copy").then(|| arguments.to_string())
+        });
+        calls.collect()
+    }
+
     /// The processes [`GIT`] noted as waiting that are there.
     fn stalled(&self) -> usize {
         let noted = std::fs::read_to_string(self.root().join("git-stalled"));
@@ -2010,6 +2033,160 @@ fn a_check_for_a_sandbox_under_a_daemon_with_one_runs_in_it() {
     assert_eq!(said.trim(), "bwrap", "{}", s.log());
     // What it wrote outside its copy is not in the test's directory.
     assert!(!s.root().join("outside").exists(), "{}", s.log());
+}
+
+/// A program named `bwrap` for the daemon of a test. It notes its working
+/// directory and its arguments in the file `sandbox-calls`, one line for
+/// each call, and becomes the command behind its `--`, which it does not
+/// confine.
+const SANDBOX: &str = r#"#!/bin/sh
+printf '%s\t%s\n' "$PWD" "$(printf '%s ' "$@" | tr '\n' ' ')" >> 'ROOT/sandbox-calls'
+while [ "$1" != "--" ]; do shift; done
+shift
+exec "$@"
+"#;
+
+/// Puts [`SANDBOX`] as `bwrap` first on the `PATH` of the daemon of the
+/// test in `root`.
+fn own_sandbox(root: &Path) {
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = SANDBOX.replace("ROOT", root.to_str().unwrap());
+    std::fs::write(bin.join("bwrap"), script).unwrap();
+    let mode = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(bin.join("bwrap"), mode).unwrap();
+}
+
+/// Starts a daemon as `options` say that runs every job through
+/// [`SANDBOX`], and waits for its listener.
+fn with_sandbox(options: Options, checks: &[(&str, &str)]) -> Service {
+    // `--sandbox` and a view of trees do not go together.
+    let options = options.arg("--sandbox").without("SLOT_TREE_VIEW");
+    let s = Service::start_with(checks, options, |root, _| own_sandbox(root));
+    s.ready();
+    s
+}
+
+/// The lines of a check that runs in the sandbox and takes over the target
+/// directory the daemon's environment names.
+const IN_SANDBOX: &str = "sandbox = true\nenv = [\"PATH\", \"CARGO_TARGET_DIR\"]\n";
+
+/// The command of a check that writes the file `made` into its target
+/// directory and notes its run in the file `runs`.
+const BUILT: &str = r#"echo built > "$CARGO_TARGET_DIR/made" && echo run >> "$d/runs""#;
+
+/// Orders the check `build` twice for a commit that holds the link `out`
+/// to a directory of the test. The target directory of the check is
+/// `target`, a path in the copy of the commit that goes through the link.
+/// Each time the order is refused; the daemon names the link, the sandbox
+/// does not start, and nothing is made where the link leads.
+fn assert_a_link_of_the_commit_is_refused(target: &str) {
+    let options = Options::default()
+        .env("CARGO_TARGET_DIR", target)
+        .check("build", IN_SANDBOX);
+    let s = with_sandbox(options, &[("build", BUILT)]);
+    let elsewhere = s.root().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let commit = s.tree_with("linked", |repo| {
+        std::os::unix::fs::symlink(&elsewhere, repo.join("out")).unwrap();
+    });
+    let link = s.root().join("state/orders-1/trees/linked/copy/out");
+    let want = refused("check", "o-1", "service-failed");
+    for _ in 0..2 {
+        let answer = s.ask(&check("o-1", "linked", &commit, "build"));
+        assert_eq!(parsed(&answer), want, "{}", s.log());
+        // The link of the commit is in the copy as the commit has it.
+        assert_eq!(std::fs::read_link(&link).unwrap(), elsewhere);
+    }
+    // The daemon's log names the id and the link: the job ended before its
+    // command started.
+    let said = said_of(&s, "o-1");
+    let named = format!("`{}` is a symbolic link", link.display());
+    assert!(said.contains("ended before its command started"), "{said}");
+    assert!(said.contains(&named), "{said}");
+    assert_eq!(s.sandbox_calls(), Vec::<String>::new(), "{}", s.log());
+    assert_eq!(s.lines("runs"), 0);
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+}
+
+#[test]
+fn a_commit_with_a_link_as_its_target_directory_is_refused_each_time() {
+    assert_a_link_of_the_commit_is_refused("out");
+}
+
+#[test]
+fn a_commit_with_a_link_above_its_target_directory_is_refused_each_time() {
+    assert_a_link_of_the_commit_is_refused("out/target");
+}
+
+/// The command of a check that leaves the link `out` to a directory of the
+/// test in its copy.
+const LEFT_LINK: &str = r#"ln -s "$d/elsewhere" out"#;
+
+#[test]
+fn a_link_a_check_left_as_the_target_directory_is_removed_and_the_next_check_runs() {
+    let options = Options::default()
+        .env("CARGO_TARGET_DIR", "out")
+        .check("build", IN_SANDBOX)
+        .check("leave", "sandbox = true\n");
+    let s = with_sandbox(options, &[("build", BUILT), ("leave", LEFT_LINK)]);
+    let elsewhere = s.root().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("kept"), "theirs\n").unwrap();
+    // The commit ignores `out`: what a check leaves there stays in the copy.
+    let commit = s.tree_with("left", |repo| {
+        std::fs::write(repo.join(".gitignore"), "/out\n").unwrap();
+    });
+    let out = s.root().join("state/orders-1/trees/left/copy/out");
+    let answer = s.ask(&check("o-1", "left", &commit, "leave"));
+    let want = ended("check", "o-1", 1, &commit, 0, 0, 0);
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    assert_eq!(std::fs::read_link(&out).unwrap(), elsewhere);
+    // The next check of the tree runs, and its target directory is a
+    // directory of the copy.
+    let answer = s.ask(&check("o-2", "left", &commit, "build"));
+    let want = ended("check", "o-2", 2, &commit, 0, 0, 0);
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    let kind = std::fs::symlink_metadata(&out).unwrap().file_type();
+    assert!(kind.is_dir(), "{kind:?}\n{}", s.log());
+    let made = std::fs::read_to_string(out.join("made")).unwrap();
+    assert_eq!(made, "built\n");
+    // What the link named is as it was.
+    let there = std::fs::read_dir(&elsewhere).unwrap().flatten();
+    let there: Vec<String> = there
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(there, ["kept"], "{}", s.log());
+    let kept = std::fs::read_to_string(elsewhere.join("kept")).unwrap();
+    assert_eq!(kept, "theirs\n");
+}
+
+/// The command of a check that writes the file `made` into the download
+/// cache of the cargo home of its `HOME`.
+const FETCHED: &str = r#"echo fetched > "$HOME/.cargo/registry/made""#;
+
+#[test]
+fn a_cargo_home_behind_a_link_is_bound_as_named_and_the_check_writes_its_download_cache() {
+    let lines = "sandbox = true\nenv = [\"PATH\", \"HOME\"]\n";
+    let options = Options::default()
+        .env("HOME", "{root}/home")
+        .check("fetch", lines);
+    let s = with_sandbox(options, &[("fetch", FETCHED)]);
+    // The cargo home of the daemon's user is a link to a directory.
+    let (home, cargo) = (s.root().join("home"), s.root().join("cargo"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(cargo.join("registry")).unwrap();
+    std::os::unix::fs::symlink(&cargo, home.join(".cargo")).unwrap();
+    let answer = s.ask(&check("o-1", "t1", &s.commit, "fetch"));
+    let want = ended("check", "o-1", 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    let made = std::fs::read_to_string(cargo.join("registry/made"));
+    assert_eq!(made.unwrap(), "fetched\n", "{}", s.log());
+    // The sandbox got the download cache by the path through the link.
+    let registry = home.join(".cargo/registry");
+    let bound = format!("--bind-try {0} {0} ", registry.display());
+    let calls = s.sandbox_calls();
+    assert!(calls.len() == 1 && calls[0].contains(&bound), "{calls:?}");
 }
 
 /// A program named `git` for the daemon of a test that says it is git
