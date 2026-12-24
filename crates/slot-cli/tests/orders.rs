@@ -2039,10 +2039,49 @@ fn a_check_for_a_sandbox_under_a_daemon_with_one_runs_in_it() {
 /// directory and its arguments in the file `sandbox-calls`, one line for
 /// each call, and becomes the command behind its `--`, which it does not
 /// confine.
+///
+/// Like `bwrap` it starts a first process before the command, and that
+/// process leads a session of its own. With `--info-fd` the program writes
+/// the number of that process there as `child-pid`. With `--block-fd` the
+/// first process waits for a line from there, and the program becomes the
+/// command when the first process says that the line came.
+///
+/// While the FIFO `first` is in the test's directory ([`KeptFirst`]), the
+/// first process of a call from the copy of a commit holds that FIFO open
+/// from its start and stays when the command ended, as the first process of
+/// a sandbox stays while a process runs there. It ends when a line comes
+/// through the FIFO. While the file `other-first` is there, the program
+/// names itself as the first process: a process of another parent.
 const SANDBOX: &str = r#"#!/bin/sh
 printf '%s\t%s\n' "$PWD" "$(printf '%s ' "$@" | tr '\n' ' ')" >> 'ROOT/sandbox-calls'
-while [ "$1" != "--" ]; do shift; done
+info= block=
+while [ "$1" != "--" ]; do
+  case "$1" in
+    --info-fd) info=$2 ;;
+    --block-fd) block=$2 ;;
+  esac
+  shift
+done
 shift
+kept=
+case "$PWD" in */copy) if [ -p 'ROOT/first' ]; then kept='ROOT/first'; fi ;; esac
+mkfifo "ROOT/sandbox-go-$$"
+exec 7<>"ROOT/sandbox-go-$$"
+rm -f "ROOT/sandbox-go-$$"
+setsid sh -c '
+  if [ -n "$2" ]; then exec 3<>"$2"; fi
+  if [ -n "$1" ]; then read line 0<&"$1"; fi
+  echo go 1>&7
+  exec 7>&-
+  if [ -n "$2" ]; then exec > /dev/null 2>&1; read line 0<&3; fi
+' sh "$block" "$kept" &
+named=$!
+if [ -e 'ROOT/other-first' ]; then named=$$; fi
+if [ -n "$info" ]; then printf '{ "child-pid": %s }\n' "$named" 1>&"$info"; fi
+read line 0<&7
+exec 7>&-
+if [ -n "$info" ]; then eval "exec $info>&-"; fi
+if [ -n "$block" ]; then eval "exec $block<&-"; fi
 exec "$@"
 "#;
 
@@ -2118,9 +2157,15 @@ fn can_sandbox(test: &str) -> bool {
     if slot::sandbox::Sandbox::find(Vec::new(), false).is_ok() {
         return true;
     }
-    let line = format!("test {test} did not run: no sandbox can be made on this machine\n");
-    let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    did_not_run(test, "no sandbox can be made on this machine");
     false
+}
+
+/// Says that the test `test` did not run and why, on the standard error of
+/// the test program itself, past what is kept of a test's output.
+fn did_not_run(test: &str, why: &str) {
+    let line = format!("test {test} did not run: {why}\n");
+    let _ = std::io::stderr().lock().write_all(line.as_bytes());
 }
 
 #[test]
@@ -2245,6 +2290,191 @@ fn a_process_a_check_left_in_the_real_sandbox_ends_before_the_answer() {
     let mut open = std::fs::OpenOptions::new();
     open.write(true).custom_flags(O_NONBLOCK);
     let go = open.open(copy.join("go"));
+    let no_reader = go.as_ref().err().and_then(std::io::Error::raw_os_error);
+    // A process that still reads gets its line and ends.
+    if let Ok(mut go) = go {
+        let _ = go.write_all(b"go\n");
+    }
+    assert_eq!(no_reader, Some(ENXIO), "{}", s.log());
+    assert!(!copy.join("late").exists(), "{}", s.log());
+}
+
+/// Opens the FIFO `fifo` for writing without waiting for a reader: the
+/// error `ENXIO` says that no process has it open for reading.
+fn no_wait_writer(fifo: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).custom_flags(O_NONBLOCK);
+    open.open(fifo)
+}
+
+/// The FIFO `first` in the directory of a test. While it is there, the
+/// first process of [`SANDBOX`] for a check holds it open for reading and
+/// stays when its command ended. A process that holds it when the test ends
+/// gets a line there, and ends.
+struct KeptFirst(PathBuf);
+
+impl KeptFirst {
+    /// Makes the FIFO in the test's directory `root`.
+    fn in_dir(root: &Path) -> Self {
+        let first = root.join("first");
+        let made = Command::new("mkfifo").arg(&first).status();
+        assert!(made.unwrap().success(), "mkfifo");
+        Self(first)
+    }
+
+    /// Whether a first process is there: a writer that does not wait finds
+    /// a process that has the FIFO open for reading.
+    fn is_held(&self) -> bool {
+        let found = no_wait_writer(&self.0);
+        let no_reader = found.as_ref().err().and_then(std::io::Error::raw_os_error);
+        no_reader != Some(ENXIO)
+    }
+}
+
+impl Drop for KeptFirst {
+    fn drop(&mut self) {
+        if let Ok(mut first) = no_wait_writer(&self.0) {
+            let _ = first.write_all(b"end\n");
+        }
+    }
+}
+
+#[test]
+fn the_first_process_of_a_sandbox_in_a_session_of_its_own_ends_with_the_job() {
+    let options = Options::default().check("noted", "sandbox = true\n");
+    let s = with_sandbox(options, &[("noted", NOTED)]);
+    let first = KeptFirst::in_dir(&s.root());
+    let answer = s.ask(&check("o-1", "t1", &s.commit, "noted"));
+    let want = ended("check", "o-1", 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    assert!(!first.is_held(), "the first process stays\n{}", s.log());
+}
+
+/// Cancels the job `job` as the daemon's user does, with `slot cancel` at
+/// the socket and the web view of the daemon of the test.
+fn cancel(s: &Service, job: i64) {
+    let http = s.options.http.expect("the web view").to_string();
+    let mut slot = Command::new(SLOT);
+    slot.args(["cancel", &job.to_string(), "--http", &http])
+        .env("SLOT_SOCKET", s.socket())
+        .env("SLOT_CLUSTER_FILE", "off")
+        .env_remove("SLOT_JOB")
+        .env_remove("SLOT_HOST")
+        .env_remove("SLOT_NODE")
+        .env_remove("SLOT_PLACED")
+        .stdin(Stdio::null());
+    let cancelled = slot.output().unwrap();
+    assert_eq!(cancelled.status.code(), Some(0), "{cancelled:?}");
+}
+
+#[test]
+fn a_cancelled_check_in_a_sandbox_ends_with_the_first_process_of_its_sandbox() {
+    let run = held("runs");
+    let options = Options::default().web().check("held", "sandbox = true\n");
+    let s = with_sandbox(options, &[("held", run.as_str())]);
+    let first = KeptFirst::in_dir(&s.root());
+    let mut caller = s.caller();
+    caller.send(&check("o-1", "t1", &s.commit, "held"));
+    s.until("the check to start", || s.lines("runs") == 1);
+    cancel(&s, job_of(&s.ask(&look("o-1"))));
+    // The answer comes when the job is finished: 130 is a cancelled job.
+    let answer = parsed(&caller.line());
+    assert_eq!(answer["exit"], 130, "{answer}\n{}", s.log());
+    assert!(!first.is_held(), "the first process stays\n{}", s.log());
+}
+
+#[test]
+fn a_check_in_a_sandbox_past_its_time_ends_with_the_first_process_of_its_sandbox() {
+    let run = held("runs");
+    let lines = "sandbox = true\ntimeout = \"2s\"\n";
+    let options = Options::default().check("held", lines);
+    let s = with_sandbox(options, &[("held", run.as_str())]);
+    let first = KeptFirst::in_dir(&s.root());
+    // The answer comes when the job is finished: 124 is a job past its time.
+    let answer = parsed(&s.ask(&check("o-1", "t1", &s.commit, "held")));
+    assert_eq!(answer["exit"], 124, "{answer}\n{}", s.log());
+    assert!(!first.is_held(), "the first process stays\n{}", s.log());
+}
+
+#[test]
+fn a_handed_over_check_in_a_sandbox_ends_with_the_first_process_of_its_sandbox() {
+    let run = held("runs");
+    let options = Options::default().check("held", "sandbox = true\n");
+    let s = with_sandbox(options, &[("held", run.as_str())]);
+    let first = KeptFirst::in_dir(&s.root());
+    let mut caller = s.caller();
+    caller.send(&check("o-1", "t1", &s.commit, "held"));
+    s.until("the check to start", || s.lines("runs") == 1);
+    s.reload();
+    s.await_next();
+    // The command ends under the daemon that took the job over.
+    s.release();
+    s.await_state("o-1", "ended");
+    assert!(!first.is_held(), "the first process stays\n{}", s.log());
+}
+
+#[test]
+fn a_check_does_not_start_when_the_first_process_of_its_sandbox_has_another_parent() {
+    let options = Options::default().check("noted", "sandbox = true\n");
+    let s = with_sandbox(options, &[("noted", NOTED)]);
+    std::fs::write(s.root().join("other-first"), "").unwrap();
+    let answer = s.ask(&check("o-1", "t1", &s.commit, "noted"));
+    let want = refused("check", "o-1", "service-failed");
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    assert_eq!(s.lines("runs"), 0, "the command ran\n{}", s.log());
+    // The daemon's log says why the sandbox did not start.
+    let said = "is no child of the job's process";
+    assert!(s.log().contains(said), "{}", s.log());
+}
+
+/// The command of a check that makes the first process of its sandbox lead
+/// a session of its own, with a debugger, and then leaves a process as
+/// [`LEFT_PROCESS`] does. It ends with 3 where it cannot trace the first
+/// process.
+const TRACED: &str = r"gdb -q -batch -p 1 -ex 'call (int)setsid()' > /dev/null 2>&1
+[ $(cut -d ' ' -f 6 /proc/1/stat) = 1 ] || exit 3
+mkfifo go ready
+setsid sh -c 'exec 3<>go; echo up > ready; read line <&3; echo late > late' > /dev/null 2>&1 &
+read line < ready";
+
+#[test]
+fn a_traced_first_process_of_the_real_sandbox_ends_before_the_answer() {
+    let test = "a_traced_first_process_of_the_real_sandbox_ends_before_the_answer";
+    if !can_sandbox(test) {
+        return;
+    }
+    // A process traces one that is not its descendant where the system has
+    // no rule against it, and the command does it with a debugger.
+    let scope = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope");
+    if scope.is_ok_and(|scope| scope.trim() != "0") {
+        let why = "here a process traces its descendants alone";
+        did_not_run(test, why);
+        return;
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if !std::env::split_paths(&path).any(|dir| dir.join("gdb").is_file()) {
+        did_not_run(test, "no gdb is on the PATH");
+        return;
+    }
+    // `--sandbox` and a view of trees do not go together.
+    let wanted = Options::default()
+        .arg("--sandbox")
+        .check("traced", "sandbox = true\nenv = [\"PATH\"]\n")
+        .without("SLOT_TREE_VIEW");
+    let s = Service::start_with(&[("traced", TRACED)], wanted, |_, _| {});
+    s.ready();
+    let answer = parsed(&s.ask(&check("o-1", "t1", &s.commit, "traced")));
+    if answer["exit"] == 3 {
+        let why = "the command could not trace the first process of its sandbox";
+        did_not_run(test, why);
+        return;
+    }
+    assert_eq!(answer["exit"], 0, "{answer}\n{}", s.log());
+    // No process of the check has the FIFO open: a writer that does not
+    // wait finds no reader.
+    let copy = s.root().join("state/orders-1/trees/t1/copy");
+    let go = no_wait_writer(&copy.join("go"));
     let no_reader = go.as_ref().err().and_then(std::io::Error::raw_os_error);
     // A process that still reads gets its line and ends.
     if let Ok(mut go) = go {
