@@ -1202,7 +1202,9 @@ mod tests {
             let left = (at_the_pool.ending(), at_the_pool.unanswered());
             let _ = said.send((ended, at_the_pool.runs(7), left));
         });
-        let seen = pool.recv_timeout(Duration::from_secs(5));
+        // The thread has as long as git has on the copy to say it: one
+        // that waits for the rows has said nothing by then.
+        let seen = pool.recv_timeout(tree::Limits::default().copy);
         drop(saving);
         let (ended, runs, left) = seen.expect("the pool waited for the rows");
         assert_eq!(ended, Some(("o-1".to_string(), check)));
