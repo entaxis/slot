@@ -701,6 +701,11 @@ fn after_no_room(e: &std::io::Error) -> &'static str {
     }
 }
 
+/// Called for a job in a sandbox when its own process has ended and is not
+/// reaped yet: `group` is its process group, and `asked` says whether the
+/// daemon asked the group to end.
+fn end_left(_group: i32, _asked: &AtomicBool) {}
+
 /// The highest job number written to `path`; 0 without one.
 fn read_last_id(path: &Path) -> i64 {
     std::fs::read_to_string(path)
@@ -3495,6 +3500,9 @@ impl Server {
             waitid(Id::Pid(p), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT)
         {}
         let cpu = procstat::total_cpu_seconds(pid);
+        if self.cfg.sandbox.is_some() {
+            end_left(pid, &AtomicBool::new(false));
+        }
         let mut g = self.inner.lock().expect("server lock");
         if g.handing_over {
             return None;

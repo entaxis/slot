@@ -8673,3 +8673,37 @@ fn the_journal_says_whether_a_connection_that_was_not_taken_waits_or_is_closed()
     // Without memory either step may have failed.
     assert_eq!(said(ENOMEM), "the connection waits or is closed");
 }
+
+/// What a command left in its process group ends before the command is
+/// reaped. The process it left holds the FIFO `go` open and would write the
+/// file `late` when a line came through it; the command ends when that
+/// process holds the FIFO.
+#[test]
+fn what_a_job_left_in_its_process_group_ends_before_the_job_is_reaped() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let script = "mkfifo go ready\n\
+                  (exec 3<>go; echo up > ready; read line <&3; echo late > late) &\n\
+                  read line < ready";
+    let mut job = Command::new("sh");
+    job.args(["-c", script]).current_dir(dir.path());
+    let mut job = job.stdin(Stdio::null()).process_group(0).spawn().unwrap();
+    let group = i32::try_from(job.id()).unwrap();
+    // The command has ended and is not reaped: its number names its group.
+    let ended = Id::Pid(Pid::from_raw(group));
+    waitid(ended, WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT).unwrap();
+    end_left(group, &AtomicBool::new(false));
+    // A writer that does not wait finds no reader of the FIFO.
+    let no_wait = nix::fcntl::OFlag::O_NONBLOCK.bits();
+    let mut open = OpenOptions::new();
+    open.write(true).custom_flags(no_wait);
+    let go = open.open(dir.path().join("go"));
+    let no_reader = go.as_ref().err().and_then(std::io::Error::raw_os_error);
+    // A process that still reads gets its line and ends.
+    if let Ok(mut go) = go {
+        let _ = go.write_all(b"go\n");
+    }
+    assert_eq!(job.wait().unwrap().code(), Some(0));
+    assert_eq!(no_reader, Some(nix::errno::Errno::ENXIO as i32));
+    assert!(!dir.path().join("late").exists());
+}

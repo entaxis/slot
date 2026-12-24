@@ -2208,6 +2208,52 @@ fn a_check_in_the_real_sandbox_writes_nothing_beside_its_copy_in_a_checkout() {
     assert!(!home.join("beside").exists(), "{}", s.log());
 }
 
+/// The command of a check that leaves a process in a session of its own.
+/// That process holds the FIFO `go` of the copy open and would write the
+/// file `late` there when a line came through it. The command ends when the
+/// process holds the FIFO.
+const LEFT_PROCESS: &str = r"mkfifo go ready
+setsid sh -c 'exec 3<>go; echo up > ready; read line <&3; echo late > late' > /dev/null 2>&1 &
+read line < ready";
+
+/// `O_NONBLOCK` of Linux, where the sandbox is: a FIFO that is opened for
+/// writing with it is not waited for.
+const O_NONBLOCK: i32 = 0o4000;
+
+/// `ENXIO`: no process has the FIFO open for reading.
+const ENXIO: i32 = 6;
+
+#[test]
+fn a_process_a_check_left_in_the_real_sandbox_ends_before_the_answer() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if !can_sandbox("a_process_a_check_left_in_the_real_sandbox_ends_before_the_answer") {
+        return;
+    }
+    // `--sandbox` and a view of trees do not go together.
+    let wanted = Options::default()
+        .arg("--sandbox")
+        .check("leave", "sandbox = true\nenv = [\"PATH\"]\n")
+        .without("SLOT_TREE_VIEW");
+    let s = Service::start_with(&[("leave", LEFT_PROCESS)], wanted, |_, _| {});
+    s.ready();
+    let answer = parsed(&s.ask(&check("o-1", "t1", &s.commit, "leave")));
+    assert_eq!(answer["state"], "ended", "{answer}\n{}", s.log());
+    assert_eq!(answer["exit"], 0, "{answer}\n{}", s.log());
+    // No process of the check has the FIFO open: a writer that does not
+    // wait finds no reader.
+    let copy = s.root().join("state/orders-1/trees/t1/copy");
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).custom_flags(O_NONBLOCK);
+    let go = open.open(copy.join("go"));
+    let no_reader = go.as_ref().err().and_then(std::io::Error::raw_os_error);
+    // A process that still reads gets its line and ends.
+    if let Ok(mut go) = go {
+        let _ = go.write_all(b"go\n");
+    }
+    assert_eq!(no_reader, Some(ENXIO), "{}", s.log());
+    assert!(!copy.join("late").exists(), "{}", s.log());
+}
+
 /// The command of a check that leaves the link `out` to a directory of the
 /// test in its copy.
 const LEFT_LINK: &str = r#"ln -s "$d/elsewhere" out"#;
