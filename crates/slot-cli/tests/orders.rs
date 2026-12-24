@@ -2159,6 +2159,55 @@ fn a_commit_with_a_link_above_its_target_directory_is_refused_each_time() {
     assert_a_link_of_the_commit_is_refused("out/target");
 }
 
+#[test]
+fn a_check_under_a_state_directory_in_a_checkout_has_its_copy_as_its_tree() {
+    let options = Options::default().check("noted", "sandbox = true\n");
+    let s = with_sandbox(options, &[("noted", NOTED)]);
+    // The daemon's state directory lies in a git checkout.
+    let root = s.root();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let answer = s.ask(&check("o-1", "t1", &s.commit, "noted"));
+    let want = ended("check", "o-1", 1, &s.commit, 0, 0, 0);
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    // The sandbox got the copy to write, and not the checkout around it.
+    let copy = root.join("state/orders-1/trees/t1/copy");
+    let bound = |dir: &Path| format!("--bind-try {0} {0} ", dir.display());
+    let calls = s.sandbox_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].contains(&bound(&copy)), "{calls:?}");
+    assert!(!calls[0].contains(&bound(&root)), "{calls:?}");
+}
+
+/// The command of a check that tries to write the file `beside` next to its
+/// copy, and notes its run in the file `ran` of the copy.
+const BESIDE: &str = "echo x > ../beside 2>/dev/null\necho ran > ran";
+
+#[test]
+fn a_check_in_the_real_sandbox_writes_nothing_beside_its_copy_in_a_checkout() {
+    if !can_sandbox("a_check_in_the_real_sandbox_writes_nothing_beside_its_copy_in_a_checkout") {
+        return;
+    }
+    // `--sandbox` and a view of trees do not go together.
+    let wanted = Options::default()
+        .arg("--sandbox")
+        .check("in", "sandbox = true\n")
+        .without("SLOT_TREE_VIEW");
+    // The daemon's state directory lies in a git checkout.
+    let s = Service::start_with(&[("in", BESIDE)], wanted, |root, _| {
+        std::fs::create_dir(root.join(".git")).unwrap();
+    });
+    s.ready();
+    // The file the command left in its copy is one changed file.
+    let answer = s.ask(&check("o-1", "t1", &s.commit, "in"));
+    let want = ended("check", "o-1", 1, &s.commit, 0, 1, 0);
+    assert_eq!(parsed(&answer), want, "{}", s.log());
+    let home = s.root().join("state/orders-1/trees/t1");
+    let ran = std::fs::read_to_string(home.join("copy/ran")).unwrap();
+    assert_eq!(ran, "ran\n", "{}", s.log());
+    // What it wrote beside its copy is not in the checkout.
+    assert!(!home.join("beside").exists(), "{}", s.log());
+}
+
 /// The command of a check that leaves the link `out` to a directory of the
 /// test in its copy.
 const LEFT_LINK: &str = r#"ln -s "$d/elsewhere" out"#;
