@@ -1,7 +1,7 @@
 {
   "format": "b10x-status/1",
-  "asOf": "2026-12-23",
-  "source": "CHANGELOG.md 0.1.0 to 0.66.1 and docs/design.md sections 10 to 26",
+  "asOf": "2026-12-24",
+  "source": "CHANGELOG.md 0.1.0 to 0.67.0 and docs/design.md sections 10 to 26",
   "items": [
     {
       "area": "Pool",
@@ -284,6 +284,13 @@
       "href": "/docs/claude-code-plugin"
     },
     {
+      "area": "Agents",
+      "label": "A program orders a check",
+      "status": "shipped",
+      "detail": "A program that can only open a TLS connection orders a named check on one commit of a tree by an id of its own and reads the result with the job; the check runs as a job of the pool in a copy of the commit, and the same order again reads the first answer. The service listens on a loopback address, asks every caller for a certificate, says on the daemon's standard error where it listens, and is off unless its settings file is there: orders.toml, or the file slot serve --orders-file names (0.67.0).",
+      "href": "/docs/agent-integration#a-program-orders-a-check"
+    },
+    {
       "area": "Observation",
       "label": "Where a job's time went",
       "status": "shipped",
@@ -378,7 +385,7 @@
       "area": "Remote",
       "label": "Workspace roots go with a job",
       "status": "shipped",
-      "detail": "A job names more roots than its repository with slot --root or .slot.toml roots (trees before 0.48.0); a remote job syncs each to its own path on the node by the same sync and rules as its own tree (0.41.0, 0.48.0); a root named through a symbolic link is also at that path on the node, and slot nodes forget removes a stale link (0.56.0); a root brings the roots its own .slot.toml names, and those bring theirs, while the job stays the job of the tree it was started in (0.61.0); slot --root-from PATH=DIR gives the root at PATH the files of DIR for one job on a same-path node, and keeps any other job from syncing other files to PATH meanwhile (0.63.0); such a job waits in the queue for the path, in its turn, instead of failing (0.64.0); a node keeps a checkout while a worktree of it is on the node, and the other roots of a queued or running job (0.66.0).",
+      "detail": "A job names more roots than its repository with slot --root or .slot.toml roots (trees before 0.48.0); a remote job syncs each to its own path on the node by the same sync and rules as its own tree (0.41.0, 0.48.0); a root named through a symbolic link is also at that path on the node, and slot nodes forget removes a stale link (0.56.0); a root brings the roots its own .slot.toml names, and those bring theirs, while the job stays the job of the tree it was started in (0.61.0); slot --root-from PATH=DIR gives the root at PATH the files of DIR for one job on a same-path node, and keeps any other job from syncing other files to PATH meanwhile (0.63.0); such a job waits in the queue for the path, in its turn, instead of failing (0.64.0); a node keeps a checkout while a worktree of it is on the node, and the other roots of a queued or running job (0.66.0); while a job runs on a node, a sync by another job of this machine keeps the node's extra files in the job's tree and in every other root its workspace is synced by (0.67.0).",
       "href": "/docs/remote-builds#workspace-roots"
     },
     {

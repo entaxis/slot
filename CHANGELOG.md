@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.67.0 — 2026-12-24
+
 - A program can order a named check on one commit of a tree and read the result with the job:
   `slot serve` with a settings file `orders.toml` (`--orders-file`, `SLOT_ORDERS_FILE`) listens on
   a loopback address, TLS 1.3 with a certificate asked of every caller. An order is one line with
