@@ -631,6 +631,18 @@ impl First {
         pid.trim().parse().ok().filter(|pid| *pid > 0)
     }
 
+    /// The process behind `handle`, the descriptor a handover passed on to
+    /// this process: the handle the process before it held.
+    pub fn adopted(handle: OwnedFd) -> Self {
+        Self { handle }
+    }
+
+    /// A second descriptor of the handle, for the process a handover goes
+    /// to.
+    pub fn duplicate(&self) -> std::io::Result<OwnedFd> {
+        self.handle.try_clone()
+    }
+
     /// Sends the process SIGKILL. With it ends every process of its pid
     /// namespace.
     pub fn kill(&self) {

@@ -5,6 +5,8 @@
 //! unsent byte on, writes [`State`] to a file, clears `FD_CLOEXEC` on the
 //! descriptors it lists and re-executes with [`ENV`] naming the file. The
 //! job processes stay children of the same pid, so the new image reaps them.
+//! The handle of the first process of a job's sandbox is one of the
+//! descriptors, so the new image ends that sandbox as the old one would.
 //!
 //! The new process calls [`take_inherited`] before it opens anything. When
 //! the file cannot be read it closes every inherited descriptor and kills the
@@ -130,6 +132,11 @@ pub struct Running {
     /// variables of `pid` tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_target: Option<PathBuf>,
+    /// The handle of the first process of the job's sandbox
+    /// ([`crate::sandbox::First`]), as its descriptor. Absent for a job
+    /// without one, which ends by its process group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<i32>,
 }
 
 /// Exit of a job the old process reaped.
@@ -196,6 +203,7 @@ impl State {
         for r in &self.running {
             v.extend(r.stdout);
             v.extend(r.stderr);
+            v.extend(r.first);
         }
         v.extend(self.tracked.iter().filter_map(|t| t.fd));
         v
@@ -341,11 +349,16 @@ pub fn take_inherited() -> Option<Inherited> {
 }
 
 /// Gives up a handover that was read but cannot be used (the pool differs):
-/// kills the listed jobs' process groups and closes every descriptor, so
-/// clients see the connection end.
+/// kills the listed jobs' process groups, and the first process of a job's
+/// sandbox through its handle, and closes every descriptor, so clients see
+/// the connection end.
 pub fn abandon(h: Inherited) {
     for r in &h.state.running {
         kill_group(r.pid);
+        // The first process of the job's sandbox, in whatever group it is.
+        if let Some(first) = r.first.and_then(|n| h.fds.get(&n)) {
+            let _ = rustix::process::pidfd_send_signal(first, rustix::process::Signal::KILL);
+        }
     }
     drop(h);
 }
@@ -422,7 +435,8 @@ mod fd {
     }
 
     /// Takes ownership of inherited descriptor `n` and sets `FD_CLOEXEC` on
-    /// it again. Only sockets, pipes and named FIFOs are taken.
+    /// it again. Only sockets, pipes, named FIFOs and handles of processes
+    /// (pidfds) are taken.
     pub fn adopt(n: i32) -> Result<OwnedFd> {
         if n <= 2 {
             bail!("refusing standard descriptor {n}");
@@ -433,7 +447,9 @@ mod fd {
         let fifo = t.starts_with('/')
             && std::fs::metadata(&t)
                 .is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_fifo(&m.file_type()));
-        if !(t.starts_with("socket:") || t.starts_with("pipe:") || fifo) {
+        // The link of a pidfd, as the kernel names it.
+        let process = t.starts_with("anon_inode:[pidfd]") || t.starts_with("pidfd:");
+        if !(t.starts_with("socket:") || t.starts_with("pipe:") || fifo || process) {
             bail!("unexpected kind {t}");
         }
         // SAFETY: `n` is open (its /proc link exists), was inherited across

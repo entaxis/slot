@@ -8561,7 +8561,7 @@ fn a_reload_keeps_the_target_directory_of_a_gated_job() {
     let _in = rt.enter();
     let _kept = f
         .server
-        .adopt_running(kept, None, None, None, &Snapshot::scan());
+        .adopt_running(kept, None, None, None, None, &Snapshot::scan());
     let target = f
         .server
         .inner

@@ -834,6 +834,14 @@ with these differences:
   closes every other inherited descriptor. An unreadable state file closes all of them and kills
   the process group of every child of the daemon. That and the adoption are the only `unsafe`
   code in slot.
+- The first process of a job's sandbox (§ 27). The handle by which the daemon holds it goes
+  over as a second descriptor of the same handle (`Running.first`), kept open across `exec`
+  like the ends of the job's output. The new process adopts it by number after checking that
+  `/proc/self/fd/<n>` is a handle of a process, and puts it into the job's row. So the new
+  image ends the sandbox through the handle when the job ends, is cancelled or runs past its
+  limit, as the old one would. A handover that is read and not used (the pool differs) sends
+  SIGKILL through the handle beside the signal to the job's process group. A record that
+  names no handle is a job that ends by its process group.
 - Running jobs enter the table before the first client is accepted, so the idle reconcile
   cannot take the tokens they hold. Queued jobs keep their id and queue time.
 - The headroom of a call in progress is not carried: the new process starts from the saved
@@ -2009,8 +2017,8 @@ checkout that holds the workspace root does not bring the other workspaces back.
   the handle end them, and the daemon waits the same way. The wait has no bound; after 10 s
   the daemon's log says once `slot: job <id>: what it left in its sandbox has not ended after
   10 s; the job ends when it has`. A daemon whose jobs a handover took signals none: the
-  job's process stays an unreaped child of the same pid, and the next image does this when it
-  reaps it, by the job's group.
+  job's process stays an unreaped child of the same pid, the handle goes over with the job
+  (§ 15.2), and the next image does this when it reaps it.
 - `SLOT_SANDBOX=bwrap` in the job's environment says it is sandboxed.
 
 **Fixed paths** (`--sandbox-fixed-paths`, off by default). A compile cache keys a unit by what

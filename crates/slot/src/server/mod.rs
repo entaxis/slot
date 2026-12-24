@@ -727,8 +727,9 @@ const LEFT_SAID: Duration = Duration::from_secs(10);
 ///
 /// Beside it, every other process of the group that has not ended is taken
 /// by its open directory in `/proc` ([`procstat::Held`]), the group gets
-/// SIGKILL, and the taken processes are waited for too. A job without a
-/// handle, which a daemon that took none started, ends by its group alone.
+/// SIGKILL, and the taken processes are waited for too. A handover passes
+/// the handle on with its job; a job that came without one ends by its
+/// group alone.
 ///
 /// With `asked` the daemon asked the group to end, for a cancel or the
 /// run-time limit, and sends both signals itself when its grace is over:
@@ -1603,6 +1604,7 @@ impl Server {
             pumps,
             mut next_id,
             done_output,
+            firsts,
         } = taken;
         let ends = tokio::task::spawn_blocking(move || {
             pumps
@@ -1616,7 +1618,9 @@ impl Server {
         })
         .await
         .map_err(|e| Abort::Fatal(anyhow!("join output pumps: {e}")))?;
-        let mut keep: Vec<OwnedFd> = Vec::new();
+        // The handles of the first processes of the jobs' sandboxes go over
+        // with the ends of the jobs' output.
+        let mut keep: Vec<OwnedFd> = firsts;
         for ((r, _, ring), ends) in running.iter_mut().zip(ends) {
             r.output = ring.snapshot();
             for (t, fd) in ends {
@@ -1764,6 +1768,22 @@ impl Server {
         for (id, l) in &mut g.active {
             if let Some(pid) = l.pid {
                 t.pumps.push(std::mem::take(&mut l.pumps));
+                // The handle of the first process of the job's sandbox goes
+                // over as a second descriptor of it: this process keeps its
+                // own until it is replaced.
+                let first = match l.first.as_deref().map(First::duplicate) {
+                    Some(Ok(fd)) => Some(fd),
+                    Some(Err(e)) => {
+                        eprintln!(
+                            "slot: handover: job {id}: no second handle of its sandbox ({e}); \
+                             the next process ends the job by its process group"
+                        );
+                        None
+                    }
+                    None => None,
+                };
+                let first_fd = first.as_ref().map(handover::raw);
+                t.firsts.extend(first);
                 t.running.push((
                     handover::Running {
                         job: l.job.clone(),
@@ -1778,6 +1798,7 @@ impl Server {
                         conn: None,
                         tests_at: l.out.tests_at(),
                         env_target: l.env_target.clone(),
+                        first: first_fd,
                     },
                     l.conn,
                     Arc::clone(&l.out),
@@ -1848,8 +1869,11 @@ impl Server {
             let conn = r.conn.and_then(|i| conns.get_mut(i).and_then(Option::take));
             let out = h.take(r.stdout);
             let err = h.take(r.stderr);
+            // The handle of the first process of the job's sandbox, as the
+            // process before this one held it.
+            let first = h.take(r.first).map(First::adopted);
             let (id, pid) = (r.job.id, r.pid);
-            let (tx, gone, keep) = self.adopt_running(r, out, err, conn.as_ref(), &snap);
+            let (tx, gone, keep) = self.adopt_running(r, out, err, first, conn.as_ref(), &snap);
             adopted.push((id, pid, tx, gone, keep, conn));
         }
         for (id, pid, tx, gone, keep, conn) in adopted {
@@ -1903,13 +1927,16 @@ impl Server {
     }
 
     /// Puts a job a handover passed on into the table and restarts its
-    /// pumps. Returns the frame sender, the gone signal and, for a job
-    /// whose client is gone, the signal's sender to keep alive.
+    /// pumps. `first` is the handle of the first process of its sandbox,
+    /// when the handover passed one on. Returns the frame sender, the gone
+    /// signal and, for a job whose client is gone, the signal's sender to
+    /// keep alive.
     fn adopt_running(
         &self,
         mut r: handover::Running,
         out: Option<OwnedFd>,
         err: Option<OwnedFd>,
+        first: Option<First>,
         conn: Option<&Attached>,
         snap: &Snapshot,
     ) -> (
@@ -1980,7 +2007,7 @@ impl Server {
                     pumps,
                     rewrite,
                     exited: r.exited,
-                    first: None,
+                    first: first.map(Arc::new),
                     conn: conn.map(|a| a.id),
                     target_wait: false,
                     // The job record carries its limit and its start: the
@@ -6816,6 +6843,9 @@ struct Table {
     pumps: Vec<Vec<std::thread::JoinHandle<PumpEnd>>>,
     next_id: i64,
     done_output: Vec<(i64, Arc<Ring>)>,
+    /// A second descriptor of each handle of the first process of a running
+    /// job's sandbox, by the number its job's record names.
+    firsts: Vec<OwnedFd>,
 }
 
 /// How a job ends: what is logged and what the client is told.
