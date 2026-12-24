@@ -178,15 +178,20 @@ timeout = "45m"
 priority = "low"
 ```
 
-- `listen` is a loopback address; any other is refused. With port 0 the system gives the service
-  a free port. The daemon says on its standard error where the service listens (`slot: orders:
-  listening on 127.0.0.1:<port>`). The service speaks TLS 1.3 alone, with the
-  certificate chain and key of `certificate` and `key`. A caller shows a certificate that an
-  authority of `client_ca` signed and that carries the DNS name `client_name` as its text. A
-  wildcard stands for no name: a certificate that carries one is refused. Without such a
-  certificate the handshake fails and the caller reads no line. The service has 16 connections at
-  a time, gives a handshake 10 s, waits 10 min for the line of an order and gives a caller 10 min
-  to take an answer; after that it closes the connection.
+- `listen` is a loopback address; any other is refused. The daemon says on its standard error
+  where the service listens: `slot: orders: listening on 127.0.0.1:7412`. The service speaks
+  TLS 1.3 alone, with the certificate chain and key of `certificate` and `key`. A caller shows a
+  certificate that an authority of `client_ca` signed and that carries the DNS name `client_name`
+  as its text. A wildcard stands for no name: a certificate that carries one is refused. Without
+  such a certificate the handshake fails and the caller reads no line. The service has 16
+  connections at a time, gives a handshake 10 s, waits 10 min for the line of an order and gives
+  a caller 10 min to take an answer; after that it closes the connection.
+- With port 0 in `listen` the system gives the service a free port, and that line is the only
+  place that names it. It ends in `127.0.0.1:<port>`, and in `[::1]:<port>` for
+  `listen = "[::1]:0"`. The system picks the port anew at each start and each reload of the
+  daemon; the port of before is not kept. So a caller reads the address again after each of
+  them and checks the service's certificate at every connection: at an address it kept from
+  before another program may answer, and that check alone tells the caller so.
 - The key file is refused unread when others than its owner and its group may read or write it,
   and when it is no regular file. The settings file and the file of `client_ca` are refused when
   others may write them, and when they are no regular files.
