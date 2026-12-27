@@ -14,11 +14,6 @@ and remote build nodes (`entaxis/slot`, public, `adr-0004`).
 | `spec/` | ESS specification of the compute cluster |
 | `ui/`, `website/` | Live web view and documentation site |
 | `plugin/` | Claude Code and Codex plugin |
-| `docs/` | Design, operation, upgrade and `docs/agent-reference.md` |
-
-## Docs
-
-- `docs/agent-reference.md` — full boundary, ESS, UX gate rounds, daemon upgrade, delivery, release and open work reference.
 
 ## Commands
 
